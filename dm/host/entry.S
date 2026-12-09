@@ -59,6 +59,136 @@ _dm_gate:
     sub x30, x30, #800
     stp x0, x1, [x30, #0]
     stp x2, x3, [x30, #16]
+    mrs x0, nzcv
+    str x0, [x30, #768]
+
+    // Fast path for cntpct / cntvct gates (regs 0..28, excluding x18):
+    // bypasses q0..q31, fpcr/fpsr, x19..x28, and the full gate hash table when the clock is running freely.
+    lsr x0, x29, #2
+    movz x1, #0x7C15
+    movk x1, #0x7F4A, lsl #16
+    movk x1, #0x79B9, lsl #32
+    movk x1, #0x9E37, lsl #48
+    mul x0, x0, x1
+    lsr x0, x0, #55
+    adrp x1, _dm_cntpct_fast@PAGE
+    add x1, x1, _dm_cntpct_fast@PAGEOFF
+    add x1, x1, x0, lsl #4
+    ldp x2, x3, [x1]          // x2 = entry.ret, x3 = entry.reg
+    cmp x2, x29
+    b.ne Lgate_full
+    adrp x1, _dm_clock_fast@PAGE
+    add x1, x1, _dm_clock_fast@PAGEOFF
+    ldar w2, [x1]             // w2 = dm_clock_fast.mode (acquire pairs with hle_os.c release)
+    cbz w2, Lgate_full
+    ldr x0, [x1, #8]          // x0 = dm_clock_fast.lag_ns
+
+    stp x4, x5, [x30, #32]
+    stp x6, x7, [x30, #48]
+    stp x8, x9, [x30, #64]
+    stp x10, x11, [x30, #80]
+    stp x12, x13, [x30, #96]
+    stp x14, x15, [x30, #112]
+    stp x16, x17, [x30, #128]
+    mov x4, sp
+    stp x0, x4, [x30, #160]   // +160 = lag_ns, +168 = guest sp
+    stp x2, x3, [x30, #176]   // +176 = mode, +184 = target reg (0..28, !=18)
+    str x29, [x30, #240]      // +240 = return point
+    ldr x29, [x4]             // guest frame pointer for stack walkers
+    mov sp, x30
+
+    // dm_clock_reads++ (TLV slot is instantiated at thread start, so _tlv_get_addr takes its 8-insn integer fast path)
+    adrp x0, _dm_clock_reads@TLVPPAGE
+    ldr x0, [x0, _dm_clock_reads@TLVPPAGEOFF]
+    ldr x8, [x0]
+    blr x8
+    ldr x8, [x0]
+    add x8, x8, #1
+    str x8, [x0]
+
+    bl _mach_absolute_time
+
+    // Host ticks -> ns (mode 1/2: *125/3 via exact umulh; mode 3/4: 1:1)
+    ldp x2, x3, [sp, #176]
+    cmp x2, #2
+    b.hi Lcntpct_ns_ready
+    mov x1, #125
+    mul x0, x0, x1
+    movz x1, #0xAAAB
+    movk x1, #0xAAAA, lsl #16
+    movk x1, #0xAAAA, lsl #32
+    movk x1, #0xAAAA, lsl #48
+    umulh x0, x0, x1
+    lsr x0, x0, #1
+Lcntpct_ns_ready:
+    ldr x1, [sp, #160]        // lag_ns
+    subs x0, x0, x1
+    csel x0, x0, xzr, hs
+
+    // ns -> guest ticks (odd mode = Switch 1 19.2 MHz: *12/625; even mode = Switch 2 31.25 MHz: >>5)
+    tbz x2, #0, Lcntpct_ounce
+    mov x1, #12
+    mul x0, x0, x1
+    movz x1, #0x652C
+    movk x1, #0xE219, lsl #16
+    movk x1, #0x1758, lsl #32
+    movk x1, #0xD1B7, lsl #48
+    umulh x0, x0, x1
+    lsr x0, x0, #9
+    b Lcntpct_store
+Lcntpct_ounce:
+    lsr x0, x0, #5
+
+Lcntpct_store:
+    cmp x3, #18
+    b.hs Lcntpct_hi
+    str x0, [sp, x3, lsl #3]
+Lcntpct_ret:
+    ldr x9, [sp, #768]
+    msr nzcv, x9
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #168]
+    mov sp, x29
+    ret
+
+Lcntpct_hi:
+    sub x1, x3, #19
+    adr x2, Lcntpct_hi_tab
+    add x2, x2, x1, lsl #3
+    br x2
+Lcntpct_hi_tab:
+    mov x19, x0
+    b Lcntpct_ret
+    mov x20, x0
+    b Lcntpct_ret
+    mov x21, x0
+    b Lcntpct_ret
+    mov x22, x0
+    b Lcntpct_ret
+    mov x23, x0
+    b Lcntpct_ret
+    mov x24, x0
+    b Lcntpct_ret
+    mov x25, x0
+    b Lcntpct_ret
+    mov x26, x0
+    b Lcntpct_ret
+    mov x27, x0
+    b Lcntpct_ret
+    mov x28, x0
+    b Lcntpct_ret
+
+Lgate_full:
+    // x0..x3 (+0..+31) and nzcv (+768) are already saved above.
     stp x4, x5, [x30, #32]
     stp x6, x7, [x30, #48]
     stp x8, x9, [x30, #64]
@@ -88,8 +218,6 @@ _dm_gate:
     stp q26, q27, [x30, #672]
     stp q28, q29, [x30, #704]
     stp q30, q31, [x30, #736]
-    mrs x9, nzcv
-    str x9, [x30, #768]
     mrs x9, fpsr
     str x9, [x30, #776]
     mrs x9, fpcr
@@ -113,11 +241,18 @@ _dm_gate:
     ldr x0, [sp, #240]        // Return point = gate identifier
     mov x1, sp                // regs
     bl _gate_dispatch
+    // Only write fpcr / fpsr when the handler actually changed them: unconditional msr fpcr / fpsr flushes the Apple Silicon FP pipeline on every gate.
     ldr x9, [sp, #784]
+    mrs x10, fpcr
+    cmp x9, x10
+    b.eq 2f
     msr fpcr, x9
-    ldr x9, [sp, #776]
+2:  ldr x9, [sp, #776]
+    mrs x10, fpsr
+    cmp x9, x10
+    b.eq 3f
     msr fpsr, x9
-    ldr x9, [sp, #768]
+3:  ldr x9, [sp, #768]
     msr nzcv, x9
     ldp q0, q1, [sp, #256]
     ldp q2, q3, [sp, #288]

@@ -118,6 +118,12 @@ static void gate_grow(void) {
     free(g_gate); g_gate = tab; g_gate_cap = cap; g_gate_bits = bits;
 }
 
+// Direct-mapped L1-resident fast table for entry.S cntpct / cntvct gates (target registers 0..28 excluding x18).
+// 512 entries * 16 bytes = 8 KiB. Collisions, x18 targets, or paused/frozen clocks fall through to full dm_gate -> gate_dispatch.
+#define CNTPCT_FAST_BITS 9
+#define CNTPCT_FAST_SIZE (1u << CNTPCT_FAST_BITS)
+struct { uint64_t ret; uint64_t reg; } dm_cntpct_fast[CNTPCT_FAST_SIZE];
+
 void gate_register(uint64_t ret_abs, const char *kind, int arg, uint64_t orig) {
     int k = !strcmp(kind, "svc") ? G_SVC : !strcmp(kind, "cntpct") ? G_CNTPCT : !strcmp(kind, "cntvct") ? G_CNTVCT : !strcmp(kind, "obs") ? G_OBS : !strcmp(kind, "spin") ? G_SPIN : -1;
     if (k < 0) die("unknown gate kind %s", kind);
@@ -126,6 +132,10 @@ void gate_register(uint64_t ret_abs, const char *kind, int arg, uint64_t orig) {
     size_t i = gate_h(ret_abs, g_gate_bits) & (g_gate_cap - 1);
     while (g_gate[i].ret) { if (g_gate[i].ret == ret_abs) die("gate registered twice %#llx", ret_abs); i = (i + 1) & (g_gate_cap - 1); }
     g_gate[i] = (gate_t){ret_abs, k, arg, orig}; g_ngate++;
+    if ((k == G_CNTPCT || k == G_CNTVCT) && arg >= 0 && arg <= 28 && arg != 18) {
+        size_t s = gate_h(ret_abs, CNTPCT_FAST_BITS) & (CNTPCT_FAST_SIZE - 1);
+        if (!dm_cntpct_fast[s].ret) { dm_cntpct_fast[s].reg = (uint64_t)arg; dm_cntpct_fast[s].ret = ret_abs; }
+    }
 }
 
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr);   // hle_svc.c

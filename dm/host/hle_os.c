@@ -44,10 +44,28 @@ void *objmap_del(const void *k) {
     pthread_mutex_unlock(&g_om_lock);
     return r;
 }
+static mach_timebase_info_data_t g_tb;
+static _Atomic int g_tb_kind;   // 0 = uninit, 1 = 125/3 (Apple Silicon 24 MHz), 2 = 1/1, 3 = generic
+static int tb_init(void) {
+    mach_timebase_info(&g_tb);
+    int k = (g_tb.numer == 125 && g_tb.denom == 3) ? 1 : (g_tb.numer == 1 && g_tb.denom == 1) ? 2 : 3;
+    atomic_store_explicit(&g_tb_kind, k, memory_order_release);
+    return k;
+}
+static inline uint64_t ticks_to_ns_fast(uint64_t raw, int k) {
+    // 125/3: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB; exact for all uint64_t products (raw < 2^57, >190 years at 24 MHz).
+    if (__builtin_expect(k == 1, 1)) return (uint64_t)(((__uint128_t)(raw * 125ull) * 0xAAAAAAAAAAAAAAABull) >> 65);
+    if (k == 2) return raw;
+    return raw * g_tb.numer / g_tb.denom;
+}
+static inline uint64_t ns_to_nx_ticks(uint64_t ns) {
+    // 12/625: ceil(2^73 / 625) = 0xD1B71758E219652C; exact for all uint64_t products (ns < 2^60, >36 years).
+    return (uint64_t)(((__uint128_t)(ns * 12ull) * 0xD1B71758E219652Cull) >> 73);
+}
 uint64_t now_ns(void) {
-    static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
-    return mach_absolute_time() * tb.numer / tb.denom;
+    int k = atomic_load_explicit(&g_tb_kind, memory_order_acquire);
+    if (__builtin_expect(!k, 0)) k = tb_init();
+    return ticks_to_ns_fast(mach_absolute_time(), k);
 }
 // Guest clock: the system counters the guest can read (mrs cntpct gate, svc GetSystemTick) all go through here. Default = now_ns().
 // Freeze (only for the test driver DM_TICK_HOLD): while frozen the guest clock does not advance ⇒ the game's next tick never comes due; after unfreezing the frozen duration is subtracted, the guest clock is continuous with no jump
@@ -55,13 +73,32 @@ uint64_t now_ns(void) {
 // the client's per-frame dt and the server tick catch-up snapshots are both determined by the present count, so frame N in a run is byte-for-byte comparable between two passes of the same replay (the foundation of byte-for-byte picture proof).
 // Before the first frame the wall clock is still used (the boot period has waits that poll by time, freezing would hang them); at the switch it continues from the guest clock value at that time, no jump. It does not advance while frozen.
 static _Atomic uint64_t g_gfrozen, g_glag, g_gdet, g_guest_frame; static _Atomic int g_gfz, g_gdet_on; static uint64_t g_gdet_step = 1;
+static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
+static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
+dm_clock_fast_t dm_clock_fast;
+_Static_assert(sizeof(dm_clock_fast_t) == 16 && __builtin_offsetof(dm_clock_fast_t, mode) == 0 && __builtin_offsetof(dm_clock_fast_t, lag_ns) == 8, "entry.S dm_clock_fast layout");
+static void clock_fast_refresh(void) {   // called with g_gfz_mu held
+    int k = atomic_load_explicit(&g_tb_kind, memory_order_acquire);
+    if (!k) k = tb_init();
+    if (atomic_load_explicit(&g_gdet_on, memory_order_acquire) ||
+        atomic_load_explicit(&g_gfz, memory_order_acquire) ||
+        atomic_load_explicit(&g_gfz_wait, memory_order_acquire) ||
+        (k != 1 && k != 2)) {
+        atomic_store_explicit((_Atomic uint32_t *)&dm_clock_fast.mode, 0, memory_order_release);
+        return;
+    }
+    uint32_t m = (k == 1 ? 1u : 3u) + (dm_sdk_ounce() ? 1u : 0u);
+    atomic_store_explicit((_Atomic uint64_t *)&dm_clock_fast.lag_ns,
+                          atomic_load_explicit(&g_glag, memory_order_relaxed), memory_order_relaxed);
+    atomic_store_explicit((_Atomic uint32_t *)&dm_clock_fast.mode, m, memory_order_release);
+}
 uint64_t dm_guest_frame(void) { return atomic_load(&g_guest_frame); }
 static int detclock_cfg(void) {
     static int c = -1; if (c < 0) { const char *e = getenv("DM_DETCLOCK"); g_gdet_step = e ? strtoull(e, 0, 0) : 0; c = g_gdet_step > 0; }
     return c;
 }
-static uint64_t wall_guest_ns(void) { return atomic_load(&g_gfz) ? atomic_load(&g_gfrozen) : now_ns() - atomic_load(&g_glag); }
-uint64_t guest_ns(void) { return atomic_load(&g_gdet_on) ? atomic_load(&g_gdet) : wall_guest_ns(); }
+static uint64_t wall_guest_ns(void) { return atomic_load_explicit(&g_gfz, memory_order_acquire) ? atomic_load_explicit(&g_gfrozen, memory_order_acquire) : now_ns() - atomic_load_explicit(&g_glag, memory_order_relaxed); }
+uint64_t guest_ns(void) { return atomic_load_explicit(&g_gdet_on, memory_order_acquire) ? atomic_load_explicit(&g_gdet, memory_order_acquire) : wall_guest_ns(); }
 int guest_clock_pinned(void) { return atomic_load(&g_gdet_on) || atomic_load(&g_gfz); }
 int guest_clock_frozen(void) { return atomic_load(&g_gfz); }
 uint64_t guest_ns_at_host_time(uint64_t host_ns) {
@@ -73,7 +110,24 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) {
 // The system counter on that clock: 19.2 MHz on the Switch, 31.25 MHz (32 ns a tick) on the Switch 2, whose SDK reads cntpct_el0 and converts with that rate
 // (nn::os::GetSystemTickFrequency answers 0x1dcd650, sdk 20.5.19 Ounce). Read at 19.2 MHz, every tick span a Switch 2 game measured came out 1.63 times too short, and the
 // same clock's GPU timestamps 1.63 times too late: Donkey Kong Bananza's frame-rate controller took its frame for seconds long and held it at 20 fps (present interval 3)
-uint64_t guest_ticks(void) { return dm_sdk_ounce() ? guest_ns() / 32 : guest_ns() * 12 / 625; }
+uint64_t guest_ticks(void) {
+    uint32_t m = atomic_load_explicit((_Atomic uint32_t *)&dm_clock_fast.mode, memory_order_acquire);
+    if (__builtin_expect(m != 0, 1)) {
+        uint64_t ns = ticks_to_ns_fast(mach_absolute_time(), m <= 2 ? 1 : 2);
+        uint64_t lag = atomic_load_explicit((_Atomic uint64_t *)&dm_clock_fast.lag_ns, memory_order_relaxed);
+        ns = ns >= lag ? ns - lag : 0;
+        return (m & 1u) ? ns_to_nx_ticks(ns) : (ns >> 5);
+    }
+    if (!atomic_load_explicit(&g_gdet_on, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_gfz, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_gfz_wait, memory_order_relaxed)) {
+        pthread_mutex_lock(&g_gfz_mu);
+        clock_fast_refresh();
+        pthread_mutex_unlock(&g_gfz_mu);
+    }
+    uint64_t ns = guest_ns();
+    return dm_sdk_ounce() ? (ns >> 5) : ns_to_nx_ticks(ns);
+}
 __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in hle_cheats.c; standalone tests linking hle_os.c without cheats stay no-ops
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
@@ -82,7 +136,10 @@ void dm_guest_frame_tick(void) {
     dm_cheats_present();   // apply enabled cheats once per presented guest frame across NVN, Vulkan, and OpenGL
     if (!detclock_cfg()) return;
     if (!atomic_load(&g_gdet_on)) {
+        pthread_mutex_lock(&g_gfz_mu);
+        atomic_store_explicit((_Atomic uint32_t *)&dm_clock_fast.mode, 0, memory_order_release);
         atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);
+        pthread_mutex_unlock(&g_gfz_mu);
         LOG("DM_DETCLOCK: from the first present on, the guest clock advances by presents, step %llu ns", (unsigned long long)g_gdet_step); return;
     }
     if (!atomic_load(&g_gfz)) atomic_fetch_add(&g_gdet, g_gdet_step);
@@ -94,7 +151,6 @@ static void guest_clock_freeze_apply(int on) {
 // Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet, 6 Mac focus pause):
 // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
 // would release the clock early
-static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
 // A suspended application does not run: Horizon suspends the whole process out of focus, iOS suspends a background app. The host freezes the guest clock in the background but its
 // guest threads go on until they block, so a guest reading the clock twice there saw no time pass. Super Mario Galaxy 2's frame pacing (main+0x5926a8) took the interval between two
 // frames as its period, got 0, and the next frame's loop that steps by it (main+0x9abd0) never ended. The same stall on the render thread during the host's first-submission prepare
@@ -107,7 +163,6 @@ enum {
     GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
     GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
 };
-static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
 static void guest_wait_for(unsigned mask) {
     pthread_mutex_lock(&g_gfz_mu);
     while (g_gfz_reasons & mask) pthread_cond_wait(&g_gfz_cv, &g_gfz_mu);
@@ -117,8 +172,8 @@ static void guest_wait_for(unsigned mask) {
 __thread uint64_t dm_clock_reads;
 void guest_clock_read_wait(void) {
     dm_clock_reads++;
-    if (!atomic_load(&g_gfz_wait)) return;
-    guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
+    if (__builtin_expect(!atomic_load_explicit(&g_gfz_wait, memory_order_relaxed), 1)) return;
+    guest_wait_for(atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
 void guest_applet_wait(void) {
     unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
@@ -129,10 +184,14 @@ void guest_applet_wait(void) {
 }
 void guest_clock_freeze_for(int reason, int on) {
     pthread_mutex_lock(&g_gfz_mu);
-    if (on) g_gfz_reasons |= 1u << reason; else g_gfz_reasons &= ~(1u << reason);
+    if (on) {
+        atomic_store_explicit((_Atomic uint32_t *)&dm_clock_fast.mode, 0, memory_order_release);
+        g_gfz_reasons |= 1u << reason;
+    } else g_gfz_reasons &= ~(1u << reason);
     guest_clock_freeze_apply(g_gfz_reasons != 0);
     unsigned wait = g_gfz_reasons & GFZ_WAIT_MASK;
     unsigned old = atomic_exchange(&g_gfz_wait, wait);
+    if (!g_gfz_reasons) clock_fast_refresh();
     if (old & ~wait) pthread_cond_broadcast(&g_gfz_cv);   // applet waiters can also resume when another clock freeze still holds
     pthread_mutex_unlock(&g_gfz_mu);
 }

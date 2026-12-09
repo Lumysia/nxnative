@@ -202,6 +202,12 @@ void *guest_module_sym(uintptr_t base, const char *name);
 module_t *module_of(const void *p);
 // Gate dispatch: rewritten svc / timer reads come in through the common entry, ret_addr = the return point of that gate block, regs points to the saved x0..x30
 uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs);
+// Fast-path clock state read directly by entry.S for cntpct / cntvct gates (updated by hle_os.c).
+// mode: 0 = slow path (uninitialized, frozen, wait, detclock, or non-standard timebase);
+//       1 = 125/3 timebase + Switch 1 (19.2 MHz); 2 = 125/3 + Switch 2 (31.25 MHz);
+//       3 = 1/1 timebase + Switch 1; 4 = 1/1 + Switch 2.
+typedef struct { uint32_t mode; uint32_t pad; uint64_t lag_ns; } dm_clock_fast_t;
+extern dm_clock_fast_t dm_clock_fast;
 // Observation gates (rewriter OBS tables in the profiles' patches.py, applied by patch_nso.py; numbering matches): read-only callbacks, called on a gate hit once attached
 // IDs 19 / 20 belonged to the removed movie request-ring workaround. Old rewritten modules may still contain them; without callbacks those gates are harmless passes through.
 enum { OBS_UE_MALLOC = 21,                                       // Unreal's FMallocBinned3 constructor call, cut: the object in the register its upper bits name (patch_nso.py, hle_uemalloc.c)
