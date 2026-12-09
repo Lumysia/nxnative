@@ -3,6 +3,7 @@
 #include "hle_haptics.h"
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 _Static_assert(sizeof(dm_vibration) == 16, "VibrationValue");
@@ -13,7 +14,14 @@ static void (*output)(dm_haptic_state);
 static uint32_t available;
 static unsigned suspended;
 static int enabled;
+static _Atomic uint32_t g_avail_mask;
+static _Atomic int g_enabled_sink;
 
+static inline void haptics_sync_atomic(void) {
+    int on = enabled && output != NULL;
+    atomic_store_explicit(&g_enabled_sink, on, memory_order_release);
+    atomic_store_explicit(&g_avail_mask, on ? available : 0u, memory_order_release);
+}
 static int valid(int p) { return p >= 0 && p < DM_PLAYERS; }
 static void clear_locked(int p) {
     states[p].player = p; states[p].epoch++;
@@ -23,18 +31,20 @@ static void clear_locked(int p) {
 void dm_haptics_init(void (*sink)(dm_haptic_state), int on) {
     pthread_mutex_lock(&lock);
     output = sink; enabled = on; available = 0; suspended = 0;
+    haptics_sync_atomic();
     for (int p = 0; p < DM_PLAYERS; p++) clear_locked(p);
     pthread_mutex_unlock(&lock);
 }
 void dm_haptics_set_enabled(int on) {   // the player's rumble switch while the game runs (the iOS in-game menu): off stops every motor at once
     pthread_mutex_lock(&lock);
-    if (enabled != !!on) { enabled = !!on; for (int p = 0; p < DM_PLAYERS; p++) clear_locked(p); }
+    if (enabled != !!on) { enabled = !!on; haptics_sync_atomic(); for (int p = 0; p < DM_PLAYERS; p++) clear_locked(p); }
     pthread_mutex_unlock(&lock);
 }
 void dm_haptics_route(int p, int on) {
     if (!valid(p)) return;
     pthread_mutex_lock(&lock);
     if (on) available |= 1u << p; else available &= ~(1u << p);
+    haptics_sync_atomic();
     clear_locked(p);
     pthread_mutex_unlock(&lock);
 }
@@ -48,14 +58,10 @@ uint64_t dm_haptics_epoch(int p) {
     pthread_mutex_unlock(&lock); return e;
 }
 int dm_haptics_enabled(void) {
-    pthread_mutex_lock(&lock);
-    int on = enabled && output != NULL;
-    pthread_mutex_unlock(&lock); return on;
+    return atomic_load_explicit(&g_enabled_sink, memory_order_acquire);
 }
 uint32_t dm_haptics_available(void) {
-    pthread_mutex_lock(&lock);
-    uint32_t m = enabled && output ? available : 0;
-    pthread_mutex_unlock(&lock); return m;
+    return atomic_load_explicit(&g_avail_mask, memory_order_acquire);
 }
 void dm_haptics_suspend(unsigned reason, int on) {
     pthread_mutex_lock(&lock);

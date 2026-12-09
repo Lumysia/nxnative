@@ -3975,23 +3975,61 @@ int nvn_host_readable(uint64_t a, uint64_t n);   // hle_nvn.c: guest memory and 
 // Only read copy sources that the command stream proves, or memory with no
 // unfinished GPU writer. Never use stale mapped bytes to replace an unknown copy.
 static uint8_t rc_source(uint64_t a, unsigned n, uint8_t *out, int *unreliable) {
-    uint8_t known=0; uint64_t done=atomic_load_explicit(&g_rc_complete,memory_order_acquire);
-    for (unsigned b=0;b<n;b++) {
-        uint64_t p=a+b; rc_report *r=rc_containing(p);
+    if (!n) return 0;
+    int has_rc = 0;
+    if (g_rc_reports.n) {
+        uint64_t first = (a > 7 ? a - 7 : 0) >> 12, last = (a + n - 1) >> 12;
+        for (uint64_t page = first; page <= last && !has_rc; page++)
+            for (rc_report *r = nvn_hm_get(&g_rc_pages, &page); r; r = r->page_next)
+                if (r->addr < a + n && a < r->addr + 8) { has_rc = 1; break; }
+    }
+    if (!has_rc) {
+        int e = pend_last(a, n);
+        if (e == -1) {
+            if (!g_sbw_over && !sbw_hits(a, a + n)) {
+                int hw_hit = 0;
+                if (g_nhw_sub && a < g_hw_sub_hi && a + n > g_hw_sub_lo) {
+                    uint64_t p0 = a >> 12, p1 = (a + n - 1) >> 12;
+                    for (uint64_t pg = p0; pg <= p1; pg++) {
+                        int slot = sbw_slot(pg, 0);
+                        if (slot >= 0 && (g_sbwp[slot].src & SBW_REPORT)) { hw_hit = hw_sub_hits(a, a + n); break; }
+                    }
+                }
+                if (!hw_hit && !gw_live(a, a + n) && nvn_host_readable(a, n)) {
+                    memcpy(out, (const void *)(uintptr_t)a, n);
+                    return (uint8_t)((1u << n) - 1u);
+                }
+            }
+        } else if (e >= 0 && g_pend_upd[e] && a >= g_pend_lo[e] && a + n <= g_pend_hi[e]) {
+            const upd_ent *u = &g_upd[g_pend_upd[e] - 1];
+            memcpy(out, (const uint8_t *)u->buf.contents + u->off + (a - u->lo), n);
+            return (uint8_t)((1u << n) - 1u);
+        }
+    }
+    uint8_t known = 0; uint64_t done = atomic_load_explicit(&g_rc_complete, memory_order_acquire);
+    for (unsigned b = 0; b < n; b++) {
+        uint64_t p = a + b; rc_report *r = has_rc ? rc_containing(p) : NULL;
         if (r) {
-            unsigned off=(unsigned)(p-r->addr);
-            if (r->unreliable || r->opaque_unreliable || (r->reported && (r->report_dirty || r->report_fence>done))) *unreliable=1;
+            unsigned off = (unsigned)(p - r->addr);
+            if (r->unreliable || r->opaque_unreliable || (r->reported && (r->report_dirty || r->report_fence > done))) *unreliable = 1;
             if (r->opaque_later) continue;
-            if ((r->reported && r->gpu_epoch!=g_rc_gpu_epoch) || rc_gpu_unknown(r,done)) { *unreliable=1; continue; }
-            if (!r->dirty && r->fence<=done) {
-                if (r->readable && !r->unreliable && !r->opaque_unreliable) { out[b]=*(const volatile uint8_t *)p; known|=(uint8_t)(1u<<b); }
-            } else if (r->known>>off&1) { out[b]=((const uint8_t *)&r->value)[off]; known|=(uint8_t)(1u<<b); }
+            if ((r->reported && r->gpu_epoch != g_rc_gpu_epoch) || rc_gpu_unknown(r, done)) { *unreliable = 1; continue; }
+            if (!r->dirty && r->fence <= done) {
+                if (r->readable && !r->unreliable && !r->opaque_unreliable) { out[b] = *(const volatile uint8_t *)p; known |= (uint8_t)(1u << b); }
+            } else if (r->known >> off & 1) { out[b] = ((const uint8_t *)&r->value)[off]; known |= (uint8_t)(1u << b); }
             continue;
         }
-        int kind, page=sbw_slot(p>>12,0);
-        if (pend_read(p,1,&out[b],&kind)) known|=(uint8_t)(1u<<b);
-        else if (!pend_hits(p,1) && !g_sbw_over && !sbw_hits(p,p+1) && !(page>=0 && (g_sbwp[page].src & SBW_REPORT) && hw_sub_hits(p,p+1)) && !gw_live(p,p+1) && nvn_host_readable(p,1)) {
-            out[b]=*(const uint8_t *)p; known|=(uint8_t)(1u<<b);
+        int kind;
+        if (pend_read(p, 1, &out[b], &kind)) known |= (uint8_t)(1u << b);
+        else if (!pend_hits(p, 1) && !g_sbw_over && !sbw_hits(p, p + 1)) {
+            int hw_hit = 0;
+            if (g_nhw_sub && p < g_hw_sub_hi && p + 1 > g_hw_sub_lo) {
+                int page = sbw_slot(p >> 12, 0);
+                if (page >= 0 && (g_sbwp[page].src & SBW_REPORT)) hw_hit = hw_sub_hits(p, p + 1);
+            }
+            if (!hw_hit && !gw_live(p, p + 1) && nvn_host_readable(p, 1)) {
+                out[b] = *(const uint8_t *)p; known |= (uint8_t)(1u << b);
+            }
         }
     }
     return known;
@@ -28175,6 +28213,7 @@ static int bc_alias_copy(const p_copy_t2t *c, id<MTLTexture> s, unsigned sl, uns
 @interface NvUaStamp : NSObject { @public const void *mem; uint64_t gen; } @end
 @implementation NvUaStamp @end
 static char g_ua_stamp_key;
+static _Atomic uint32_t g_ua_stamps;   // non-zero once any texture has an NvUaStamp associated object (skips global ObjC association table lookup on untouched textures)
 typedef struct {
     const void *mem, *pool;
     tex_t t;
@@ -28182,7 +28221,8 @@ typedef struct {
     int bpp;             // bytes per texel: 1, 2, 4, 8 or 16
     uint64_t gen;
     uint64_t bar, sub;   // g_fb_bar and g_sub_serial at write time (~0ull bar for CPU uploads, visible immediately)
-    uint8_t is_clear, zero_clear, bdirty, bsynced;
+    uint64_t hot_gen;    // g_ua_reg_seen when ua_hot_add_locked last evaluated this entry's compat descriptor
+    uint8_t is_clear, zero_clear, bdirty, bsynced, hot_valid, hot_alias;
 } ua_entry;
 typedef struct { int id; int bpp; nvn_texdesc d; } ua_reg_ent;
 typedef struct { uint32_t n, cap; ua_reg_ent e[]; } ua_reg_cell;
@@ -28276,15 +28316,17 @@ static int ua_compat_desc(const nvn_texdesc *a, int ba, const nvn_texdesc *b, in
 }
 // An ID is registered at one storage address (ua_reg_idx takes it out of the old one first), so the writer at that address alone decides its bit: a registration that
 // does not match the latest writer has its bit cleared, which also drops the bit of a texture whose storage was written again in its own format.
-static int ua_hot_add_locked(const ua_entry *w) {   // caller holds g_ua_reg_lk; returns 1 if any registered compatible alias exists at w->mem
+static int ua_hot_add_locked(ua_entry *w) {   // caller holds g_ua_reg_lk; returns 1 if any registered compatible alias exists at w->mem
     const ua_reg_cell *c = nvn_hm_get(&g_ua_reg, &w->mem);
-    if (!c) return 0;
     int any = 0;
-    for (uint32_t k = 0; k < c->n; k++) {
-        if (!ua_compat_desc(&w->t.d, w->bpp, &c->e[k].d, c->e[k].bpp)) { ua_hot_clear(c->e[k].id); continue; }
-        ua_hot_mark(c->e[k].id);
-        any = 1;
+    if (c) {
+        for (uint32_t k = 0; k < c->n; k++) {
+            if (!ua_compat_desc(&w->t.d, w->bpp, &c->e[k].d, c->e[k].bpp)) { ua_hot_clear(c->e[k].id); continue; }
+            ua_hot_mark(c->e[k].id);
+            any = 1;
+        }
     }
+    w->hot_gen = g_ua_reg_seen; w->hot_valid = 1; w->hot_alias = (uint8_t)any;
     return any;
 }
 static void ua_bdirty_push(ua_entry *e) {
@@ -28386,7 +28428,11 @@ static void ua_upgrade(id<MTLTexture> old_base, id<MTLTexture> new_base) {
 }
 static void ua_stamp_set(id<MTLTexture> rm, const void *mem, uint64_t gen) {
     NvUaStamp *st = objc_getAssociatedObject(rm, &g_ua_stamp_key);
-    if (!st) { st = [NvUaStamp new]; objc_setAssociatedObject(rm, &g_ua_stamp_key, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    if (!st) {
+        st = [NvUaStamp new];
+        objc_setAssociatedObject(rm, &g_ua_stamp_key, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_fetch_add_explicit(&g_ua_stamps, 1, memory_order_release);
+    }
     st->mem = mem; st->gen = gen;
 }
 enum { UA_PEND = 64 };
@@ -28475,28 +28521,42 @@ static void ua_before_write_only(const tex_t *t, id<MTLTexture> mt) {
     ua_sync_tex(t, rm, &ws, UA_RSN_CLEAR);
 }
 static void ua_note_write_ex(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear, uint64_t bar) {
-    if (!bcp_on() || !t || !t->mem || !mt0) return;
-    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return;
+    if (!bcp_on() || !t || !t->mem || !mt0 || !on_sub_thread()) return;
     ua_drain_drops();
     int bpp = ua_kind(t); if (!bpp) return;
-    id<MTLTexture> mt = mt0; while (mt.parentTexture) mt = mt.parentTexture;
     ua_entry *e = nvn_hm_get(&g_ua_wr, &t->mem);
+    int same_compat = 0;
+    id<MTLTexture> mt = mt0;
     if (!e) {
+        while (mt.parentTexture) mt = mt.parentTexture;
         e = calloc(1, sizeof *e);
         if (!e) MDIE("uncompressed alias writer entry");
         e->mem = t->mem;
         nvn_hm_put(&g_ua_wr, &e->mem, e);
         ua_bit_set(e->mem);
+    } else {
+        if (e->root != (__bridge void *)mt0) { while (mt.parentTexture) mt = mt.parentTexture; }
+        if (e->hot_valid && e->bpp == bpp && e->t.d.format == t->d.format && e->t.d.width == t->d.width && e->t.d.height == t->d.height
+            && ((e->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) == (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)))
+            same_compat = 1;
     }
     e->pool = t->pool; e->t = *t; e->root = (__bridge void *)mt; e->bpp = bpp; e->gen = ++g_ua_gen;
     e->bar = bar; e->sub = g_sub_serial;
     e->is_clear = (uint8_t)(is_clear != 0); e->zero_clear = (uint8_t)(is_clear && zero_clear); e->bsynced = 0;
-    NvUaStamp *st = objc_getAssociatedObject(mt, &g_ua_stamp_key);
-    if (st) { st->mem = e->mem; st->gen = e->gen; }
-    os_unfair_lock_lock(&g_ua_reg_lk);
-    if (g_nua_reg_ev || g_ua_reg_ev_over || g_ua_reg_seen == ~0ull) ua_hot_catch_up_locked();
-    int has_alias = ua_hot_add_locked(e);
-    os_unfair_lock_unlock(&g_ua_reg_lk);
+    if (atomic_load_explicit(&g_ua_stamps, memory_order_acquire)) {
+        NvUaStamp *st = objc_getAssociatedObject(mt, &g_ua_stamp_key);
+        if (st) { st->mem = e->mem; st->gen = e->gen; }
+    }
+    uint64_t cur_reg_gen = atomic_load_explicit(&g_ua_reg_gen, memory_order_acquire);
+    int has_alias;
+    if (same_compat && g_ua_reg_seen != ~0ull && g_ua_reg_seen == cur_reg_gen && e->hot_gen == cur_reg_gen) {
+        has_alias = e->hot_alias;
+    } else {
+        os_unfair_lock_lock(&g_ua_reg_lk);
+        if (g_nua_reg_ev || g_ua_reg_ev_over || g_ua_reg_seen == ~0ull) ua_hot_catch_up_locked();
+        has_alias = ua_hot_add_locked(e);
+        os_unfair_lock_unlock(&g_ua_reg_lk);
+    }
     if (has_alias) ua_bdirty_push(e);
 }
 static void ua_note_write(const tex_t *t, id<MTLTexture> mt0, int is_clear, int zero_clear) { ua_note_write_ex(t, mt0, is_clear, zero_clear, g_fb_bar); }
