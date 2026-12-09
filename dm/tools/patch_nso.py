@@ -462,6 +462,7 @@ _RE_BRK_X18 = re.compile(r'\[\s*x18\b')
 def x18_rw(ins):
     """Conservatively classify whether ins (reads_x18, writes_x18) by ARM64 mnemonic and operand roles."""
     m = ins.mnemonic
+    if m in ('adr', 'adrp'): return False, True
     op = ins.op_str
     wb = bool(ins.writeback) or ']!' in op or '],' in op
     if m in X18_NO_WRITE:
@@ -494,30 +495,36 @@ def x18_rw(ins):
         return reads, writes
     return True, True
 
-def dead_temps(at, by_address, function_end, exclude, budget=48):
-    """Sorted dead AAPCS64 temporary registers in x9..x17 after `at` (excluding `exclude`)."""
-    rem = budget
-    def dead_after(pc, pending):
-        nonlocal rem
-        if not pending or rem == 0 or pc >= function_end or (ins := by_address.get(pc)) is None: return set()
-        rem -= 1
-        m = ins.mnemonic
-        if m == 'ret' and not ins.op_str: return pending
-        if m == 'b': return dead_after(ins.operands[-1].imm, pending)
-        if m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
-            pending = pending - regs_in(ins)
-            return dead_after(pc + 4, pending) & dead_after(ins.operands[-1].imm, pending)
-        if m not in SELECT_WRITES and m not in SELECT_READS: return set()
-        dead = set()
-        if m in SELECT_WRITES and not ins.writeback:
-            dst, _, sources = ins.op_str.partition(',')
-            dst_n = num(dst)
-            if dst_n in pending:
-                reads, _ = regset(ins)
-                if not any(num(name) == dst_n for name in reads | set(re.findall(r'\b[xw]\d+\b', sources))):
-                    dead.add(dst_n)
-        return dead | dead_after(pc + 4, pending - regs_in(ins))
-    return sorted(dead_after(at + 4, set(range(9, 18)) - exclude))
+def dead_temps(at, by_address, function_end, exclude, budget=48, target=None):
+    """Sorted dead AAPCS64 temporary registers in x9..x17 after `at` (and at `target` too when given, e.g. for conditional branches)."""
+    def dead_from(start_pc, init_pending):
+        rem = budget
+        def dead_after(pc, pending):
+            nonlocal rem
+            if not pending or rem == 0 or pc >= function_end or (ins := by_address.get(pc)) is None: return set()
+            rem -= 1
+            m = ins.mnemonic
+            if m == 'ret' and not ins.op_str: return pending
+            if m == 'b': return dead_after(ins.operands[-1].imm, pending)
+            if m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+                pending = pending - regs_in(ins)
+                return dead_after(pc + 4, pending) & dead_after(ins.operands[-1].imm, pending)
+            if m not in SELECT_WRITES and m not in SELECT_READS: return set()
+            dead = set()
+            if m in SELECT_WRITES and not ins.writeback:
+                dst, _, sources = ins.op_str.partition(',')
+                dst_n = num(dst)
+                if dst_n in pending:
+                    reads, _ = regset(ins)
+                    if not any(num(name) == dst_n for name in reads | set(re.findall(r'\b[xw]\d+\b', sources))):
+                        dead.add(dst_n)
+            return dead | dead_after(pc + 4, pending - regs_in(ins))
+        return dead_after(start_pc, init_pending)
+    init = set(range(9, 18)) - exclude
+    res = dead_from(at + 4, init)
+    if target is not None:
+        res &= dead_from(target, res)
+    return sorted(res)
 
 def site_plain_run(ins_list, dead=()):
     """Emit one trampoline for 1+ consecutive plain x18 instructions, pruning dead K18 load/store and using proven dead temps to avoid red-zone spills."""
@@ -567,7 +574,13 @@ def site_plain_run(ins_list, dead=()):
         emit(STP(S, T, 31, save))
     emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')
     if run_reads: emit(LDRX(S, T))
-    for ins in ins_list: emit(subst(ins, S))
+    for ins in ins_list:
+        if ins.mnemonic in ('adr', 'adrp'):
+            tgt = ins.operands[1].imm
+            pc = here(); emit(ADRP(S, pc, tgt))
+            if ins.mnemonic == 'adr': emit(ADDI(S, S, tgt & 0xFFF))
+        else:
+            emit(subst(ins, S))
     if run_writes: emit(STRX(S, T))
     if spill == 1: emit(LDUR(S, 31, -16))
     elif spill == 2: emit(LDP(S, T, 31, (-16 if dlt == 0 else -112) - dlt))
@@ -688,21 +701,38 @@ def site_sp_align(ins, n):
     emit(struct.unpack('<I', ins.bytes)[0]); emit(BX(here(), ins.address + 4))
     return start
 
-def site_cond(ins):
+def site_cond(ins, dead=()):
     w = struct.unpack('<I', ins.bytes)[0]
-    S, T = pick(regs_in(ins))
+    used = regs_in(ins)
+    dead_ok = [r for r in dead if r not in used]
     tgt = ins.operands[-1].imm
     start = here()
-    emit(STP(S, T, 31, -16)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
+    if len(dead_ok) >= 2:
+        S, T = dead_ok[0], dead_ok[1]
+        spill = 0
+    elif len(dead_ok) == 1:
+        T = dead_ok[0]
+        (S,) = pick(used | {T}, 1)
+        spill = 1
+        emit(STUR(S, 31, -16))
+    else:
+        S, T = pick(used)
+        spill = 2
+        emit(STP(S, T, 31, -16))
+    emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
     m = ins.mnemonic
-    taken = here() + 4 * 3
+    taken = here() + 4 * (2 if spill == 0 else 3)
     off = (taken - here()) >> 2
     nw = ((w & 0xFF000000) | ((off & 0x7FFFF) << 5) | S) if m in ('cbz', 'cbnz') else ((w & 0xFFF80000) | ((off & 0x3FFF) << 5) | S)
     pc = here(); emit(nw)
     dd = dis(nw, pc); assert dd.mnemonic == m and dd.operands[-1].imm == taken
-    emit(LDP(S, T, 31, -16)); emit(BX(here(), ins.address + 4))
+    if spill == 1: emit(LDUR(S, 31, -16))
+    elif spill == 2: emit(LDP(S, T, 31, -16))
+    emit(BX(here(), ins.address + 4))
     assert here() == taken
-    emit(LDP(S, T, 31, -16)); emit(BX(here(), tgt))
+    if spill == 1: emit(LDUR(S, 31, -16))
+    elif spill == 2: emit(LDP(S, T, 31, -16))
+    emit(BX(here(), tgt))
     return start
 
 def site_pcrel(ins, dead=()):
@@ -1540,7 +1570,8 @@ for fa, fb in funcs:
                     if temp is not None: selects[ins.address] = args, temp
             if kk in ('x18', 'tpidr_r', 'tpidrro_r'):
                 if by_address is None: by_address = {p.address: p for p in insl}
-                dt = dead_temps(ins.address, by_address, function_ends[fa], set())
+                tgt = ins.operands[-1].imm if kk == 'x18' and ins.mnemonic in ('cbz', 'cbnz', 'tbz', 'tbnz') else None
+                dt = dead_temps(ins.address, by_address, function_ends[fa], set(), target=tgt)
                 if dt: dead_by_addr[ins.address] = tuple(dt)
         if ins.mnemonic == 'br' and ins.op_str == 'x18':
             base = width = None
@@ -1675,7 +1706,7 @@ no_fuse_targets = all_branch_targets()
 
 def is_plain_x18(a, ins):
     m = ins.mnemonic
-    if m in ('br', 'blr', 'cbz', 'cbnz', 'tbz', 'tbnz', 'adr', 'adrp', 'ret', 'b', 'bl'): return False
+    if m in ('br', 'blr', 'cbz', 'cbnz', 'tbz', 'tbnz', 'ret', 'b', 'bl'): return False
     if m == 'ldr' and '[' not in ins.op_str: return False
     if re.match(r'(sp|wsp),', ins.op_str) or casp_pair18(ins) or a in selects: return False
     return True
@@ -1694,8 +1725,7 @@ for a in sorted(kinds):
         m = ins.mnemonic
         if m == 'br' and a in tailcalls: st = site_br_call(ins); stat('br_call')
         elif m == 'br': st = site_br_tab(ins, tabjumps[a]) if a in tabjumps else site_br(ins, *jumps[a]); stat('br')
-        elif m in ('cbz', 'cbnz', 'tbz', 'tbnz'): st = site_cond(ins); stat('cond')
-        elif m in ('adr', 'adrp'): st = site_pcrel(ins, dead_by_addr.get(a, ())); stat('pcrel')
+        elif m in ('cbz', 'cbnz', 'tbz', 'tbnz'): st = site_cond(ins, dead_by_addr.get(a, ())); stat('cond')
         elif m == 'blr': st = site_blr(ins); stat('blr')
         elif re.match(r'(sp|wsp),', ins.op_str): st = site_sp(ins); stat('sp')
         elif casp_pair18(ins): st = site_casp(ins); stat('casp')
@@ -1715,13 +1745,16 @@ for a in sorted(kinds):
                     u2 = used | regs_in(nins)
                     if len([r for r in range(18) if r not in u2]) < 2: break
                     run.append(nins); used = u2; nxt += 4
-            st, info = site_plain_run(run, dead_by_addr.get(run[-1].address, ()))
-            stat('plain')
-            if len(run) > 1:
-                stat('plain_fused')
-                for r_ins in run[1:]:
-                    done.add(r_ins.address)
-                    struct.pack_into('<I', IMG, r_ins.address, BRK(0x18))
+            if len(run) == 1 and m in ('adr', 'adrp'):
+                st = site_pcrel(ins, dead_by_addr.get(a, ())); stat('pcrel')
+            else:
+                st, info = site_plain_run(run, dead_by_addr.get(run[-1].address, ()))
+                stat('pcrel' if m in ('adr', 'adrp') else 'plain')
+                if len(run) > 1:
+                    stat('plain_fused')
+                    for r_ins in run[1:]:
+                        done.add(r_ins.address)
+                        struct.pack_into('<I', IMG, r_ins.address, BRK(0x18))
     elif k == 'tpidr_r':
         N = ins.bytes[0] & 31
         dt = next((r for r in dead_by_addr.get(a, ()) if r != N), None)
