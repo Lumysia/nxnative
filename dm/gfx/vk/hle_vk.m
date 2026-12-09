@@ -211,7 +211,8 @@ typedef struct {
 } shinfo;
 enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_COUNT };
 static int compute_encoder_stage(int st) { return st == ST_COMP || st == ST_TESS_VERT || st == ST_TESS_CTRL; }
-static int is_arg(char k) { return k && strchr("UBTS", k); }
+static inline int is_arg(char k) { return k == 'U' || k == 'B' || k == 'T' || k == 'S'; }
+static inline int is_direct_res(char k) { return k == 'u' || k == 'b' || k == 't' || k == 'c' || k == 's'; }
 static shinfo *g_sh; static int g_nsh;
 static id<MTLLibrary> g_lib;
 static int sh_cmp(const void *a, const void *b) { return memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); }
@@ -1766,8 +1767,8 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         if (p->vs) for (int i = 0; i < p->vs->nres; i++) {
             const shres *r = &p->vs->res[i];
             if (r->slot >= 31) continue;
-            if (strchr("UBTS", r->kind) || r->kind == 'p' || r->kind == 'q') buffer_used |= 1u << r->slot;
-            else if (strchr("ub", r->kind)) for (uint32_t k = 0; k < r->count && r->slot + k < 31; k++) buffer_used |= 1u << (r->slot + k);
+            if (is_arg(r->kind) || r->kind == 'p' || r->kind == 'q') buffer_used |= 1u << r->slot;
+            else if (r->kind == 'u' || r->kind == 'b') for (uint32_t k = 0; k < r->count && r->slot + k < 31; k++) buffer_used |= 1u << (r->slot + k);
         }
         for (uint32_t i = 0; vi && i < vi->vertexAttributeDescriptionCount; i++) {
             const VkVertexInputAttributeDescription *at = &vi->pVertexAttributeDescriptions[i]; const fmt_t *f = fmt_of(at->format);
@@ -2523,7 +2524,7 @@ static void bind_res(rs_t *s, VkPipeline p, const shinfo *si, int st) {
     __typeof__(s->set[0]) *sets = st == ST_COMP ? s->cset : s->set;
     for (int i = 0; i < si->nres; i++) {
         const shres *r = &si->res[i];
-        if (!strchr("ubtcs", r->kind) || !r->kind) continue;   // p: bind_push; argument buffers (upper case, o, q): bind_args
+        if (!is_direct_res(r->kind)) continue;   // p: bind_push; argument buffers (upper case, o, q): bind_args
         VkDescriptorSet ds = shader_set(sets, p, r->set);
         if (!ds) { RED1("shader %s: set %u is not bound", si->key, r->set); continue; }
         const VkDescriptorSetLayout L = ds->L; int bi = r->binding < 128 ? L->idx[r->binding] : -1;
@@ -2884,24 +2885,34 @@ static int fan_scan_passes(uint32_t op) {   // commands that never end a render 
 }
 static id<MTLBuffer> fan_convert(id<MTLCommandBuffer> cb, const fan_job *jobs, uint32_t n, uint64_t size) {
     if (!n) return nil;
-    static id<MTLComputePipelineState> ps; static int failed;
+    static id<MTLComputePipelineState> ps, ps_restart; static int failed;
     if (!ps && !failed) {
         NSError *e = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "vk_fan", &e);
         id<MTLFunction> fn = [lib newFunctionWithName:@"vk_fan"];
+        id<MTLFunction> fn_r = [lib newFunctionWithName:@"vk_fan_restart"];
         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+        ps_restart = fn_r ? [g_dev newComputePipelineStateWithFunction:fn_r error:&e] : nil;
         if (!ps) { failed = 1; LOG("[vk] [RED] cannot build the triangle fan conversion (indexed fans are not drawn): %s", e.localizedDescription.UTF8String); }
     }
     if (!ps) return nil;
-    id<MTLBuffer> out = size <= g_dev.maxBufferLength ? [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared] : nil;
+    id<MTLBuffer> out = size <= g_dev.maxBufferLength ? [g_dev newBufferWithLength:size options:MTLResourceStorageModePrivate] : nil;
     if (!out) { RED1("cannot allocate triangle fan indices (%llu bytes)", (unsigned long long)size); return nil; }
-    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce setComputePipelineState:ps];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoderWithDispatchType:n > 1 ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+    id<MTLComputePipelineState> cur_ps = nil;
     for (uint32_t i = 0; i < n; i++) {
         const fan_job *j = &jobs[i];
+        int use_par = j->p.restart && ps_restart && ps_restart.maxTotalThreadsPerThreadgroup >= 1024 && ps_restart.threadExecutionWidth == 32;
+        id<MTLComputePipelineState> want = use_par ? ps_restart : ps;
+        if (cur_ps != want) { [ce setComputePipelineState:want]; cur_ps = want; }
         [ce setBuffer:mem_buf(j->ib->mem) offset:0 atIndex:0]; [ce setBuffer:out offset:j->at + 32 atIndex:1]; [ce setBuffer:out offset:j->at atIndex:2];
         [ce setBytes:&j->p length:sizeof j->p atIndex:3];
-        NSUInteger threads = j->p.restart ? 1 : j->p.count - 2;   // restart compacts the runs without crossing a marker
-        [ce dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN(threads, ps.threadExecutionWidth), 1, 1)];
+        if (use_par) {
+            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        } else {
+            NSUInteger threads = j->p.restart ? 1 : j->p.count - 2;
+            NSUInteger tg = MIN(threads, MIN((NSUInteger)256, ps.maxTotalThreadsPerThreadgroup));
+            [ce dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
     }
     [ce endEncoding];
     return out;
