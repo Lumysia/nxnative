@@ -1377,6 +1377,11 @@ check_t_depth_mode: t_depth_mode
 # Indirect conversion cache across native task/mesh draws, sb_ro storage buffers, draw shader writes + barriers, and sparse aliases
 t_ixc_mesh: $(OBJ_DIR)/t/t_ixc_mesh.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_prim_expand: $(OBJ_DIR)/t/t_prim_expand.m.o $(OBJ_DIR)/up/nvn/host_msl.m.o $(OBJ_DIR)/t/t_host_stubs.c.o
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_prim_expand
+check_t_prim_expand: t_prim_expand
+	MTL_DEBUG_LAYER=1 ./t_prim_expand
 .PHONY: check_t_ixc_mesh
 check_t_ixc_mesh: t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
