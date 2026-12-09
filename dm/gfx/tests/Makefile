@@ -360,6 +360,11 @@ t_link_ticks: $(OBJ_DIR)/t/t_link_ticks.m.o $(OBJ_DIR)/t/t_link_ticks_screen.c.o
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_cpu_tex: $(OBJ_DIR)/t/t_cpu_tex.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_ft_index: $(OBJ_DIR)/t/t_ft_index.m.o $(MTL_T_NOHLE_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_ft_index
+check_t_ft_index: t_ft_index
+	MTL_DEBUG_LAYER=1 ./t_ft_index
 .PHONY: check_t_cpu_tex
 check_t_cpu_tex: t_cpu_tex
 	MTL_DEBUG_LAYER=1 ./t_cpu_tex --metal

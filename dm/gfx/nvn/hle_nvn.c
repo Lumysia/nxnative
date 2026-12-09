@@ -21,6 +21,7 @@
 #include "nvn_timestamp.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
+#include "nvn_hmap.h"
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -538,10 +539,132 @@ NVN(nvnTextureBuilderGetSparseTileLayout, void, const NVNtextureBuilder *b, NVNt
 // the CPU can write) are registered by address range; a flush that covers part of one marks it CPU-written (mtl_tex_cpu_written: uploaded from guest memory, re-uploaded
 // when its pages change). Off by default: in another game a flushed range could cover an image a shader writes, whose GPU content the upload would replace
 // stamp: dirty-page generation at registration (tex_dirty_upload); span: its tracked range (nvn_dirty_span), so a check needs no search over every pool; edge_h: hashes of its bytes in its edge pages at the stamp (ft_edges_take), edged = they hold
-typedef struct { const uint8_t *mem; uint64_t size; tex_t t; uint64_t stamp; const void *span; uint64_t edge_h[2]; int edged; } flush_tex;
+enum { FT_LV = 5, FT_GSPAN = 4, FT_HB_BITS = 14, FT_HB_SIZE = 1u << FT_HB_BITS };
+typedef struct {
+    const uint8_t *mem; uint64_t size; tex_t t; uint64_t stamp; const void *span; uint64_t edge_h[2]; int edged;
+    uint32_t pslot, flush_mark;
+    uint16_t gbkt[FT_GSPAN];
+    int32_t gprev[FT_GSPAN], gnext[FT_GSPAN];
+    uint8_t ngran, glv;   // glv: 0..FT_LV-1 spatial level (shift 12 + 4*lv), FT_LV = wide (>768 MB)
+} flush_tex;
+typedef struct { uint32_t *idx; uint32_t n, cap; } ft_pool;
 static flush_tex *g_ft; static size_t g_nft, g_cft; static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t g_nft_live;
+static _Atomic uint64_t g_ft_poll_done_gen;
+static nvn_hmap g_ft_smap = {.klen = 8};                  // serial → (g_ft index + 1)
+static nvn_hmap g_ft_pmap = {.klen = sizeof(uintptr_t)};  // pool ptr → ft_pool *
+static int32_t *g_ft_head;                                // FT_HB_SIZE intrusive bucket heads (-1 = empty), lazily allocated
+static size_t g_ft_lv_cnt[FT_LV], g_ft_nwide;
+static uint32_t g_ft_lv_mask, g_ft_flush_seq;
+static int g_ft_added;                                    // set when ft_add inserts a texture whose stamp is already behind nvn_dirty_now()
 // Serializes nvn_ft_poll's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a poll never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
 static pthread_mutex_t g_ft_poll_mu = PTHREAD_MUTEX_INITIALIZER;
+static inline uint16_t ft_gbucket(uint64_t g, unsigned lv) {
+    return (uint16_t)((((g * FT_LV + lv) * 0x9E3779B97F4A7C15ull) >> (64 - FT_HB_BITS)) & (FT_HB_SIZE - 1));
+}
+static inline int ft_find_serial(uint64_t serial, size_t *idx_out) {
+    if (!g_nft) return 0;
+    void *v = nvn_hm_get(&g_ft_smap, &serial);
+    if (!v) return 0;
+    *idx_out = (size_t)(uintptr_t)v - 1;
+    return 1;
+}
+static void ft_link_grid(size_t idx) {   // g_ft_mu held
+    flush_tex *f = &g_ft[idx];
+    uint64_t lo = (uint64_t)(uintptr_t)f->mem;
+    uint64_t last = f->size ? (lo + f->size - 1) : lo;
+    unsigned lv = 0;
+    if (last < lo) lv = FT_LV;
+    else while (lv < FT_LV && (last >> (12u + 4u * lv)) - (lo >> (12u + 4u * lv)) >= FT_GSPAN) lv++;
+    f->glv = (uint8_t)lv;
+    if (lv == FT_LV) { f->ngran = 0; g_ft_nwide++; return; }
+    if (!g_ft_head) {
+        g_ft_head = malloc(FT_HB_SIZE * sizeof *g_ft_head);
+        if (!g_ft_head) die("flush_tex grid allocation failed");
+        memset(g_ft_head, 0xff, FT_HB_SIZE * sizeof *g_ft_head);
+    }
+    unsigned s = 12u + 4u * lv;
+    uint64_t g0 = lo >> s, g1 = last >> s;
+    uint8_t ng = (uint8_t)(g1 - g0 + 1);
+    f->ngran = ng;
+    for (uint8_t k = 0; k < ng; k++) {
+        uint16_t b = ft_gbucket(g0 + k, lv);
+        int32_t nid = (int32_t)((idx << 2) | k);
+        int32_t old_h = g_ft_head[b];
+        f->gbkt[k] = b; f->gprev[k] = -1; f->gnext[k] = old_h;
+        if (old_h >= 0) g_ft[old_h >> 2].gprev[old_h & 3] = nid;
+        g_ft_head[b] = nid;
+    }
+    if (!g_ft_lv_cnt[lv]++) g_ft_lv_mask |= 1u << lv;
+}
+static void ft_unlink_grid(size_t idx) {   // g_ft_mu held
+    flush_tex *f = &g_ft[idx];
+    if (f->glv == FT_LV) { if (g_ft_nwide) g_ft_nwide--; return; }
+    for (uint8_t k = 0; k < f->ngran; k++) {
+        int32_t p = f->gprev[k], nx = f->gnext[k];
+        if (p >= 0) g_ft[p >> 2].gnext[p & 3] = nx;
+        else g_ft_head[f->gbkt[k]] = nx;
+        if (nx >= 0) g_ft[nx >> 2].gprev[nx & 3] = p;
+    }
+    if (!--g_ft_lv_cnt[f->glv]) g_ft_lv_mask &= ~(1u << f->glv);
+}
+static void ft_relink_moved(size_t old_idx, size_t new_idx) {   // g_ft_mu held; g_ft[new_idx] already holds the moved entry
+    flush_tex *m = &g_ft[new_idx];
+    if (m->glv == FT_LV) return;
+    for (uint8_t k = 0; k < m->ngran; k++) {
+        int32_t nid = (int32_t)((new_idx << 2) | k);
+        int32_t p = m->gprev[k], nx = m->gnext[k];
+        if (p >= 0) {
+            size_t pi = (size_t)(p >> 2);
+            if (pi == old_idx) pi = new_idx;
+            g_ft[pi].gnext[p & 3] = nid;
+        } else g_ft_head[m->gbkt[k]] = nid;
+        if (nx >= 0) {
+            size_t ni = (size_t)(nx >> 2);
+            if (ni == old_idx) ni = new_idx;
+            g_ft[ni].gprev[nx & 3] = nid;
+        }
+    }
+}
+static void ft_pool_add_idx(size_t idx) {   // g_ft_mu held
+    uintptr_t pk = (uintptr_t)g_ft[idx].t.pool;
+    ft_pool *fp = nvn_hm_get(&g_ft_pmap, &pk);
+    if (!fp) {
+        fp = calloc(1, sizeof *fp);
+        if (!fp) die("flush_tex pool allocation failed");
+        nvn_hm_put(&g_ft_pmap, &pk, fp);
+    }
+    if (fp->n == fp->cap) {
+        uint32_t nc = fp->cap ? fp->cap * 2 : 16;
+        uint32_t *ni = realloc(fp->idx, (size_t)nc * sizeof *ni);
+        if (!ni) die("flush_tex pool index allocation failed");
+        fp->idx = ni; fp->cap = nc;
+    }
+    g_ft[idx].pslot = fp->n;
+    fp->idx[fp->n++] = (uint32_t)idx;
+}
+static void ft_erase_at(size_t i) {   // g_ft_mu held
+    ft_unlink_grid(i);
+    nvn_hm_del(&g_ft_smap, &g_ft[i].t.serial);
+    uintptr_t pk = (uintptr_t)g_ft[i].t.pool;
+    ft_pool *fp = nvn_hm_get(&g_ft_pmap, &pk);
+    if (fp) {
+        uint32_t ps = g_ft[i].pslot;
+        uint32_t last_idx = fp->idx[--fp->n];
+        if (ps < fp->n) { fp->idx[ps] = last_idx; g_ft[last_idx].pslot = ps; }
+        if (!fp->n) { nvn_hm_del(&g_ft_pmap, &pk); free(fp->idx); free(fp); }
+    }
+    size_t last = --g_nft;
+    if (i < last) {
+        g_ft[i] = g_ft[last];
+        nvn_hm_put(&g_ft_smap, &g_ft[i].t.serial, (void *)(uintptr_t)(i + 1));
+        uintptr_t mpk = (uintptr_t)g_ft[i].t.pool;
+        ft_pool *mfp = nvn_hm_get(&g_ft_pmap, &mpk);
+        if (mfp) mfp->idx[g_ft[i].pslot] = (uint32_t)i;
+        ft_relink_moved(last, i);
+    }
+    atomic_store_explicit(&g_nft_live, g_nft, memory_order_release);
+}
 // Writes beside a registered texture (tex_dirty_upload). The tracker marks whole host pages (16 KB) dirty, and a texture's storage need not start or end on one: its first and last pages
 // are shared with whatever lies beside it, as for the packaged textures' re-uploads (pkg_edges_clean in nvn_mtl.m). The Great Ace Attorney Chronicles keeps its window textures and render
 // targets in its 1000 MB CPU_CACHED pool at 0x200 past a page, beside textures it fills from the CPU (ser=262, 256x256, shares the first window texture's last page): every 1920x1080 one,
@@ -555,7 +678,26 @@ static void ft_edge_ranges(const uint8_t *mem, uint64_t size, uintptr_t r[2][2],
     r[0][0] = a; r[0][1] = *ia; r[1][0] = *ie; r[1][1] = e;
 }
 static uint64_t ft_hash(uintptr_t lo, uintptr_t hi) {
-    const uint8_t *p = (const uint8_t *)lo; size_t n = hi - lo, i = 0; uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
+    const uint8_t *p = (const uint8_t *)lo; size_t n = hi - lo, i = 0;
+    if (n >= 32) {
+        uint64_t h0 = 0x9e3779b97f4a7c15ull ^ n;
+        uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ n;
+        uint64_t h2 = 0x94d049bb133111ebull ^ n;
+        uint64_t h3 = 0x2545f4914f6cdd1dull ^ n;
+        for (; i + 32 <= n; i += 32) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + i, 8); memcpy(&w1, p + i + 8, 8); memcpy(&w2, p + i + 16, 8); memcpy(&w3, p + i + 24, 8);
+            h0 ^= w0 * 0x87c37b91114253d5ull; h0 = ((h0 << 31) | (h0 >> 33)) * 0x4cf5ad432745937full;
+            h1 ^= w1 * 0x87c37b91114253d5ull; h1 = ((h1 << 31) | (h1 >> 33)) * 0x4cf5ad432745937full;
+            h2 ^= w2 * 0x87c37b91114253d5ull; h2 = ((h2 << 31) | (h2 >> 33)) * 0x4cf5ad432745937full;
+            h3 ^= w3 * 0x87c37b91114253d5ull; h3 = ((h3 << 31) | (h3 >> 33)) * 0x4cf5ad432745937full;
+        }
+        uint64_t h = (h0 ^ (h1 * 0x9e3779b97f4a7c15ull)) ^ ((h2 * 0xbf58476d1ce4e5b9ull) ^ (h3 * 0x94d049bb133111ebull));
+        for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h ^= w * 0x87c37b91114253d5ull; h = ((h << 31) | (h >> 33)) * 0x4cf5ad432745937full; }
+        for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+        return h ^ (h >> 29);
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n, w;
     for (; i + 8 <= n; i += 8) { memcpy(&w, p + i, 8); h ^= w * 0x87c37b91114253d5ull; h = ((h << 31) | (h >> 33)) * 0x4cf5ad432745937full; }
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
     return h ^ (h >> 29);
@@ -587,29 +729,44 @@ static void ft_add(const tex_t *t) {
     // use in a profile with tex_dirty_upload. What the CPU wrote into the physical pages behind one is seen through the page table instead (tex_from_storage, sparse_look)
     if (!DM_GAME_TEX_FLUSH_UPLOAD || !t->mem || !t->pool || t->pool->vp || t->has_layout || t->d.target == NVN_TEXTURE_TARGET_BUFFER || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return;
-    flush_tex f = {t->mem, t->L.size, *t, nvn_dirty_now(), NULL, {0, 0}, 0};
+    flush_tex f = {.mem = t->mem, .size = t->L.size, .t = *t, .stamp = nvn_dirty_now()};
     if (DM_GAME_TEX_DIRTY_UPLOAD) nvn_dirty_protect(t->mem, t->L.size);   // see nvn_ft_written
     f.span = nvn_dirty_span(t->mem, t->L.size);
     if (DM_GAME_TEX_DIRTY_UPLOAD) ft_edges_take(&f);
     pthread_mutex_lock(&g_ft_mu);
+    size_t old_i;
+    if (ft_find_serial(f.t.serial, &old_i)) ft_erase_at(old_i);
     if (g_nft == g_cft && !(g_ft = realloc(g_ft, (g_cft = g_cft ? 2 * g_cft : 1024) * sizeof *g_ft))) die("flush_tex allocation failed");
-    g_ft[g_nft++] = f;
+    size_t idx = g_nft++;
+    g_ft[idx] = f;
+    nvn_hm_put(&g_ft_smap, &g_ft[idx].t.serial, (void *)(uintptr_t)(idx + 1));
+    ft_pool_add_idx(idx);
+    ft_link_grid(idx);
+    if (f.stamp != nvn_dirty_now()) { g_ft_added = 1; atomic_store_explicit(&g_ft_poll_done_gen, 0, memory_order_release); }
+    atomic_store_explicit(&g_nft_live, g_nft, memory_order_release);
     pthread_mutex_unlock(&g_ft_mu);
 }
 static void ft_del(uint64_t serial) {
-    if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial) return;
+    if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { g_ft[i] = g_ft[--g_nft]; break; }
+    size_t i;
+    if (ft_find_serial(serial, &i)) ft_erase_at(i);
     pthread_mutex_unlock(&g_ft_mu);
 }
 // A memory pool's Finalize ends every texture made on its storage, whether or not its texture objects have been finalized yet: drop them from g_ft before the pool's dirty range and
 // backing memory go, so nvn_ft_poll never hashes unmapped edge pages (ft_hash) or hands a dangling t->pool to mtl_tex_cpu_rewritten, and ft_flush never matches reused addresses
 static void ft_drop_pool(const void *pool) {
-    if (!DM_GAME_TEX_FLUSH_UPLOAD || !pool) return;
+    if (!DM_GAME_TEX_FLUSH_UPLOAD || !pool || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ft_poll_mu);
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].t.pool == pool) g_ft[i] = g_ft[--g_nft]; else i++;
+    uintptr_t pk = (uintptr_t)pool;
+    ft_pool *fp = nvn_hm_get(&g_ft_pmap, &pk);
+    while (fp && fp->n) {
+        uint32_t idx = fp->idx[fp->n - 1];
+        int last_one = fp->n == 1;
+        ft_erase_at(idx);
+        if (last_one) break;
+    }
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
 }
@@ -617,19 +774,19 @@ static void ft_drop_pool(const void *pool) {
 // natively; its 121-layer ASTC terrain material arrays, 42 MB each). They stayed GPU-only textures with content 0, which ASTC decodes as the error colour, and the cave came out magenta.
 // ft_add write-protects a registered texture's pages, and on its first resolution (tex_mtl, submit thread) a write since then makes it CPU-written like a flushed one
 int nvn_ft_written(const tex_t *t) {
-    if (!DM_GAME_TEX_DIRTY_UPLOAD || !t->serial) return 0;
+    if (!DM_GAME_TEX_DIRTY_UPLOAD || !t->serial || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return 0;
     int r = 0; pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == t->serial) {
-        if (ft_written(&g_ft[i])) { r = 1; g_ft[i] = g_ft[--g_nft]; }
-        break; }
+    size_t i;
+    if (ft_find_serial(t->serial, &i) && ft_written(&g_ft[i])) { r = 1; ft_erase_at(i); }
     pthread_mutex_unlock(&g_ft_mu);
     if (r) mtl_tex_cpu_written(t);
     return r;
 }
 int nvn_ft_tracked(uint64_t serial) {   // registered and not resolved yet: its storage holds whatever the CPU has written, and the GPU's writes (nvn_mtl.m gsb_store)
-    if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial) return 0;
-    int r = 0; pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft; i++) if (g_ft[i].t.serial == serial) { r = 1; break; }
+    if (!DM_GAME_TEX_FLUSH_UPLOAD || !serial || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return 0;
+    size_t i;
+    pthread_mutex_lock(&g_ft_mu);
+    int r = ft_find_serial(serial, &i);
     pthread_mutex_unlock(&g_ft_mu);
     return r;
 }
@@ -644,23 +801,26 @@ int nvn_ft_tracked(uint64_t serial) {   // registered and not resolved yet: its 
 // Checking every texture at every submission cost TOTK 0.4 ms of submit CPU per frame on the Mac; this way a texture is picked up a few submissions later at most
 enum { FT_POLL_BYTES = 128 << 20 };
 void nvn_ft_poll(void) {
-    if (!DM_GAME_TEX_DIRTY_UPLOAD) return;
+    if (!DM_GAME_TEX_DIRTY_UPLOAD || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return;
+    uint64_t now0 = nvn_dirty_now();
+    if (now0 && atomic_load_explicit(&g_ft_poll_done_gen, memory_order_acquire) == now0) return;
     pthread_mutex_lock(&g_ft_poll_mu);
     static uint64_t gen; static size_t cur, left;
-    static struct { tex_t t; size_t at; int how; } *hit; static size_t chit; size_t nhit = 0;
+    static struct { tex_t t; int how; } *hit; static size_t chit; size_t nhit = 0;
     uint64_t now = nvn_dirty_now(), scanned = 0;
     pthread_mutex_lock(&g_ft_mu);
-    if (now != gen) { gen = now; left = g_nft; }   // guest memory changed: every entry gets one more look
+    if (now != gen || g_ft_added) { gen = now; left = g_nft; g_ft_added = 0; }   // guest memory changed: every entry gets one more look
     if (left > g_nft) left = g_nft;
     while (left && g_nft && scanned < FT_POLL_BYTES) {
         if (cur >= g_nft) cur = 0;
         scanned += g_ft[cur].size; left--;
         if (ft_written(&g_ft[cur])) {   // writes beside it only (its edge pages, its bytes there unchanged) restamp it and are no hit
             if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
-            hit[nhit].t = g_ft[cur].t; hit[nhit++].at = cur;
+            hit[nhit++].t = g_ft[cur].t;
         }
         cur++;
     }
+    atomic_store_explicit(&g_ft_poll_done_gen, left == 0 ? gen : 0, memory_order_release);
     pthread_mutex_unlock(&g_ft_mu);
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
     uint64_t st = nvn_dirty_now();
@@ -677,22 +837,64 @@ void nvn_ft_poll(void) {
                 (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, (unsigned long long)t->L.size, (unsigned long long)kept, (unsigned long long)up);
     }
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < nhit; i++) {   // where the scan saw it, unless an entry was removed meanwhile (a removal moves the last entry into its place)
-        size_t j = hit[i].at;
-        if (j >= g_nft || g_ft[j].t.serial != hit[i].t.serial)
-            for (j = 0; j < g_nft && g_ft[j].t.serial != hit[i].t.serial; j++) {}
-        if (j == g_nft) continue;
+    for (size_t i = 0; i < nhit; i++) {
+        size_t j;
+        if (!ft_find_serial(hit[i].t.serial, &j)) continue;
         if (hit[i].how == MTL_REWRITE_GPU_NOW) { g_ft[j].stamp = st; ft_edges_take(&g_ft[j]); }   // its edges as they are now, read after st's protection
-        else g_ft[j] = g_ft[--g_nft];
+        else ft_erase_at(j);
     }
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
 }
 static void ft_flush(const uint8_t *a, uint64_t n) {
-    if (!DM_GAME_TEX_FLUSH_UPLOAD || !a || !n) return;
+    if (!DM_GAME_TEX_FLUSH_UPLOAD || !a || !n || !atomic_load_explicit(&g_nft_live, memory_order_acquire)) return;
     pthread_mutex_lock(&g_ft_mu);
-    for (size_t i = 0; i < g_nft;)
-        if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); g_ft[i] = g_ft[--g_nft]; } else i++;
+    if (!g_nft) { pthread_mutex_unlock(&g_ft_mu); return; }
+    uint64_t lo = (uint64_t)(uintptr_t)a, hi = lo + n, last = hi - 1;
+    uint64_t probes = 0;
+    int use_grid = !g_ft_nwide && g_ft_head && hi > lo;
+    if (use_grid) {
+        for (uint32_t m = g_ft_lv_mask; m; m &= m - 1) {
+            unsigned lv = (unsigned)__builtin_ctz(m), s = 12u + 4u * lv;
+            probes += (last >> s) - (lo >> s) + 1;
+            if (probes > 64 || probes * 4 >= g_nft) { use_grid = 0; break; }
+        }
+    }
+    if (use_grid) {
+        uint32_t mark = ++g_ft_flush_seq;
+        if (!mark) { for (size_t i = 0; i < g_nft; i++) g_ft[i].flush_mark = 0; mark = ++g_ft_flush_seq; }
+        uint64_t stack_ser[64]; uint64_t *ser = stack_ser; size_t nser = 0, cser = 64;
+        for (uint32_t m = g_ft_lv_mask; m; m &= m - 1) {
+            unsigned lv = (unsigned)__builtin_ctz(m), s = 12u + 4u * lv;
+            for (uint64_t g = lo >> s, g1 = last >> s; g <= g1; g++) {
+                uint16_t b = ft_gbucket(g, lv);
+                for (int32_t node = g_ft_head[b]; node >= 0; node = g_ft[node >> 2].gnext[node & 3]) {
+                    size_t idx = (size_t)(node >> 2);
+                    flush_tex *f = &g_ft[idx];
+                    if (f->flush_mark == mark) continue;
+                    if (f->mem < a + n && a < f->mem + f->size) {
+                        f->flush_mark = mark;
+                        if (nser == cser) {
+                            size_t nc = cser * 2;
+                            uint64_t *ns = ser == stack_ser ? malloc(nc * sizeof *ns) : realloc(ser, nc * sizeof *ns);
+                            if (!ns) die("ft_flush serial buffer allocation failed");
+                            if (ser == stack_ser) memcpy(ns, stack_ser, nser * sizeof *ns);
+                            ser = ns; cser = nc;
+                        }
+                        ser[nser++] = f->t.serial;
+                    }
+                }
+            }
+        }
+        for (size_t k = 0; k < nser; k++) {
+            size_t idx;
+            if (ft_find_serial(ser[k], &idx)) { mtl_tex_cpu_written(&g_ft[idx].t); ft_erase_at(idx); }
+        }
+        if (ser != stack_ser) free(ser);
+    } else {
+        for (size_t i = 0; i < g_nft;)
+            if (g_ft[i].mem < a + n && a < g_ft[i].mem + g_ft[i].size) { mtl_tex_cpu_written(&g_ft[i].t); ft_erase_at(i); } else i++;
+    }
     pthread_mutex_unlock(&g_ft_mu);
 }
 // Flushed ranges (every game): what the CPU published with nvnMemoryPoolFlushMappedRange, as disjoint [lo, hi) spans sorted by start (touching spans merge), dropped with their pool.
