@@ -39,32 +39,86 @@ static float fgw_sad(texture2d<float> cur, texture2d<float> prev, int2 q, int2 d
     return c;
 }
 
+static inline float fgw_sad_c2(thread const float (&cp)[25], texture2d<float> prev, int2 q, int2 d, int2 lim) {
+    float c = 0;
+    #pragma unroll
+    for (int y = -2; y <= 2; y++) {
+        #pragma unroll
+        for (int x = -2; x <= 2; x++)
+            c += fabs(cp[(y + 2) * 5 + (x + 2)] - fgw_px(prev, q + d + int2(x, y), lim));
+    }
+    return c;
+}
+
+static inline float fgw_sad_c1(thread const float (&cp)[9], texture2d<float> prev, int2 q, int2 d, int2 lim) {
+    float c = 0;
+    #pragma unroll
+    for (int y = -1; y <= 1; y++) {
+        #pragma unroll
+        for (int x = -1; x <= 1; x++)
+            c += fabs(cp[(y + 1) * 3 + (x + 1)] - fgw_px(prev, q + d + int2(x, y), lim));
+    }
+    return c;
+}
+
+static inline float fgw_sad_any(texture2d<float> cur, texture2d<float> prev, int2 q, int2 d, int r, int2 lim,
+                                thread const float (&cp2)[25], thread const float (&cp1)[9]) {
+    if (r == 2) return fgw_sad_c2(cp2, prev, q, d, lim);
+    if (r == 1) return fgw_sad_c1(cp1, prev, q, d, lim);
+    return fgw_sad(cur, prev, q, d, r, lim);
+}
+
 kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]], texture2d<float> coarse [[texture(2)]],
                        texture2d<float, access::write> mv [[texture(3)]], constant FgwParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     int2 lim = int2(cur.get_width(), cur.get_height()) - 1;
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
     int2 q = int2(g); int r = p.patch;
+    float cp2[25], cp1[9];
+    if (r == 2) {
+        #pragma unroll
+        for (int y = -2; y <= 2; y++) {
+            #pragma unroll
+            for (int x = -2; x <= 2; x++) cp2[(y + 2) * 5 + (x + 2)] = fgw_px(cur, q + int2(x, y), lim);
+        }
+    } else if (r == 1) {
+        #pragma unroll
+        for (int y = -1; y <= 1; y++) {
+            #pragma unroll
+            for (int x = -1; x <= 1; x++) cp1[(y + 1) * 3 + (x + 1)] = fgw_px(cur, q + int2(x, y), lim);
+        }
+    }
     float2 base = 0;
     if (p.coarse) {
-        float bc = fgw_sad(cur, prev, q, int2(0), r, lim);
+        float bc0 = fgw_sad_any(cur, prev, q, int2(0), r, lim, cp2, cp1);
+        float bc = bc0;
         int2 cl = int2(coarse.get_width(), coarse.get_height()) - 1, cq = q / 2;
+        int2 prev_rd = int2(0);
+        float prev_s = bc0;
         for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
             float2 v = coarse.read(uint2(clamp(cq + int2(x, y), int2(0), cl))).xy * 2.0f;
-            float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
+            int2 rd = int2(round(v));
+            float s;
+            if (all(rd == int2(0))) s = bc0;
+            else if (all(rd == prev_rd)) s = prev_s;
+            else { s = fgw_sad_any(cur, prev, q, rd, r, lim, cp2, cp1); prev_rd = rd; prev_s = s; }
+            float c = s + p.zbias * length(v);
             if (c < bc) { bc = c; base = v; }
         }
     }
-    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f;
+    int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f, best_raw = 0.0f;
     for (int y = -p.R; y <= p.R; y++) for (int x = -p.R; x <= p.R; x++) {
         int2 d = b0 + int2(x, y);
-        float c = fgw_sad(cur, prev, q, d, r, lim) + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
-        if (c < bestc) { bestc = c; best = d; }
+        float raw = fgw_sad_any(cur, prev, q, d, r, lim, cp2, cp1);
+        float c = raw + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
+        if (c < bestc) { bestc = c; best = d; best_raw = raw; }
     }
     float2 v = float2(best);
     if (p.sub) {
-        float c0 = fgw_sad(cur, prev, q, best, r, lim);
-        float cl = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
-        float cu = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
+        float c0 = best_raw;
+        float cl = fgw_sad_any(cur, prev, q, best + int2(-1, 0), r, lim, cp2, cp1);
+        float cr = fgw_sad_any(cur, prev, q, best + int2(1, 0), r, lim, cp2, cp1);
+        float cu = fgw_sad_any(cur, prev, q, best + int2(0, -1), r, lim, cp2, cp1);
+        float cd = fgw_sad_any(cur, prev, q, best + int2(0, 1), r, lim, cp2, cp1);
         float dx = cl - 2.0f * c0 + cr, dy = cu - 2.0f * c0 + cd;
         if (dx > 1e-4f) v.x += clamp(0.5f * (cl - cr) / dx, -0.5f, 0.5f);
         if (dy > 1e-4f) v.y += clamp(0.5f * (cu - cd) / dy, -0.5f, 0.5f);
@@ -72,40 +126,71 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
     mv.write(float4(v, 0, 0), g);
 }
 
-static inline float fgw_med9(thread float *a) {
-    for (int i = 0; i < 5; i++) for (int j = i + 1; j < 9; j++) if (a[j] < a[i]) { float t = a[i]; a[i] = a[j]; a[j] = t; }
-    return a[4];
+#define FGW_SW(a, b) do { float lo = min(a, b), hi = max(a, b); a = lo; b = hi; } while (0)
+static inline float fgw_med9(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8) {
+    FGW_SW(v1, v2); FGW_SW(v4, v5); FGW_SW(v7, v8);
+    FGW_SW(v0, v1); FGW_SW(v3, v4); FGW_SW(v6, v7);
+    FGW_SW(v1, v2); FGW_SW(v4, v5); FGW_SW(v7, v8);
+    v3 = max(v0, v3); v6 = max(v3, v6);
+    v5 = min(v2, v5); v5 = min(v5, v8);
+    FGW_SW(v4, v7); v4 = max(v1, v4); v4 = min(v4, v7);
+    FGW_SW(v6, v4); FGW_SW(v4, v5);
+    return max(v6, v4);
 }
+#undef FGW_SW
 
 kernel void fgw_median(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
     int2 lim = int2(src.get_width(), src.get_height()) - 1;
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
-    float ax[9], ay[9]; int n = 0;
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-        float2 v = src.read(uint2(clamp(int2(g) + int2(x, y), int2(0), lim))).xy;
-        ax[n] = v.x; ay[n] = v.y; n++;
+    float2 v[9]; int n = 0;
+    #pragma unroll
+    for (int y = -1; y <= 1; y++) {
+        #pragma unroll
+        for (int x = -1; x <= 1; x++)
+            v[n++] = src.read(uint2(clamp(int2(g) + int2(x, y), int2(0), lim))).xy;
     }
-    dst.write(float4(fgw_med9(ax), fgw_med9(ay), 0, 0), g);
+    float mx = fgw_med9(v[0].x, v[1].x, v[2].x, v[3].x, v[4].x, v[5].x, v[6].x, v[7].x, v[8].x);
+    float my = fgw_med9(v[0].y, v[1].y, v[2].y, v[3].y, v[4].y, v[5].y, v[6].y, v[7].y, v[8].y);
+    dst.write(float4(mx, my, 0, 0), g);
 }
 
 kernel void fgw_conf(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]], texture2d<float> mv [[texture(2)]],
                      texture2d<float, access::write> dst [[texture(3)]], device FgwParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     int2 lim = int2(cur.get_width(), cur.get_height()) - 1;
-    if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
-    float2 vf = mv.read(g).xy;
-    int2 d = int2(round(vf));
-    atomic_fetch_add_explicit((device atomic_int *)&p.gx, int(clamp(vf.x, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    atomic_fetch_add_explicit((device atomic_int *)&p.gy, int(clamp(vf.y, -512.0f, 512.0f) * 16.0f), memory_order_relaxed);
-    float r = fgw_sad(cur, prev, int2(g), d, 2, lim) / 25.0f;
-    float m = 0, a = 0;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) m += fgw_px(cur, int2(g) + int2(x, y), lim);
-    m /= 25.0f;
-    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) a += fabs(fgw_px(cur, int2(g) + int2(x, y), lim) - m);
-    a /= 25.0f;
-    float rel = r / (a + 0.004f + 0.02f * m), u = smoothstep(p.lambda, p.zbias, rel);
+    bool active = g.x <= uint(lim.x) && g.y <= uint(lim.y);
+    float2 vf = active ? mv.read(g).xy : float2(0.0f);
+    int gx = active ? int(clamp(vf.x, -512.0f, 512.0f) * 16.0f) : 0;
+    int gy = active ? int(clamp(vf.y, -512.0f, 512.0f) * 16.0f) : 0;
+    int sgx = simd_sum(gx), sgy = simd_sum(gy);
+    if (simd_is_first()) {
+        if (sgx) atomic_fetch_add_explicit((device atomic_int *)&p.gx, sgx, memory_order_relaxed);
+        if (sgy) atomic_fetch_add_explicit((device atomic_int *)&p.gy, sgy, memory_order_relaxed);
+    }
+    if (!active) return;
+    int2 q = int2(g), d = int2(round(vf));
+    float cp[25];
+    float r = 0, m = 0;
+    #pragma unroll
+    for (int y = -2; y <= 2; y++) {
+        #pragma unroll
+        for (int x = -2; x <= 2; x++) {
+            float cv = fgw_px(cur, q + int2(x, y), lim);
+            cp[(y + 2) * 5 + (x + 2)] = cv;
+            m += cv;
+            r += fabs(cv - fgw_px(prev, q + d + int2(x, y), lim));
+        }
+    }
+    r *= (1.0f / 25.0f);
+    m *= (1.0f / 25.0f);
+    float a = 0;
+    #pragma unroll
+    for (int i = 0; i < 25; i++) a += fabs(cp[i] - m);
+    a *= (1.0f / 25.0f);
+    float denom = a + 0.004f + 0.02f * m;
+    float u = smoothstep(p.lambda, p.zbias, r / denom);
     if (p.sub > 0 && length(vf) >= 1.0f && a > 0.01f) {
-        float r0 = fgw_sad(cur, prev, int2(g), int2(0), 2, lim) / 25.0f;
-        if (r0 / (a + 0.004f + 0.02f * m) < float(p.sub) * 0.01f && r0 < 0.5f * r) u = 2.0f;
+        float r0 = fgw_sad_c2(cp, prev, q, int2(0), lim) * (1.0f / 25.0f);
+        if (r0 / denom < float(p.sub) * 0.01f && r0 < 0.5f * r) u = 2.0f;
     }
     dst.write(float4(u), g);
 }
@@ -159,7 +244,8 @@ kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[t
                        texture2d<float, access::write> dst [[texture(3)]], texture2d<float> p2 [[texture(4)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
     float4 cb0 = b.read(g);
-    float3 da = fabs(cb0.rgb - a.read(g).rgb), db = fabs(a.read(g).rgb - p2.read(g).rgb);
+    float3 ca0 = a.read(g).rgb;
+    float3 da = fabs(cb0.rgb - ca0), db = fabs(ca0 - p2.read(g).rgb);
     float3 dm = max(da, db);
     if (max(dm.x, max(dm.y, dm.z)) <= 2.5f / 255.0f) { dst.write(cb0, g); return; }
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -167,13 +253,18 @@ kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[t
     float2 dsz = float2(dst.get_width(), dst.get_height()), uv = (float2(g) + 0.5f) / dsz, px1 = 1.0f / dsz;
     float2 msz = float2(ms.get_width(), ms.get_height()), p = uv * msz - 0.5f, b0 = (floor(p) + 0.5f) / msz;
     float best = 1e9f; float2 h = 0;
+    float2 seen[4]; int nseen = 0;
     for (int i = 0; i < 4; i++) {
-        float2 hh = 0.5f * ms.sample(sn, b0 + float2(i & 1, i >> 1) / msz).xy; float e = 0;
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-            if (x != 0 && y != 0) continue;   // 5-tap plus
-            float2 o = float2(x, y) * px1;
-            e += fabs(fgw_lum(a.sample(s, uv + hh + o)) - fgw_lum(b.sample(s, uv - hh + o)));
-        }
+        float2 hh = 0.5f * ms.sample(sn, b0 + float2(i & 1, i >> 1) / msz).xy;
+        bool dup = false;
+        for (int k = 0; k < nseen; k++) if (all(hh == seen[k])) { dup = true; break; }
+        if (dup) continue;
+        seen[nseen++] = hh;
+        float e = fabs(fgw_lum(a.sample(s, uv + hh)) - fgw_lum(b.sample(s, uv - hh)));
+        e += fabs(fgw_lum(a.sample(s, uv + hh + float2(-px1.x, 0))) - fgw_lum(b.sample(s, uv - hh + float2(-px1.x, 0))));
+        e += fabs(fgw_lum(a.sample(s, uv + hh + float2( px1.x, 0))) - fgw_lum(b.sample(s, uv - hh + float2( px1.x, 0))));
+        e += fabs(fgw_lum(a.sample(s, uv + hh + float2(0, -px1.y))) - fgw_lum(b.sample(s, uv - hh + float2(0, -px1.y))));
+        e += fabs(fgw_lum(a.sample(s, uv + hh + float2(0,  px1.y))) - fgw_lum(b.sample(s, uv - hh + float2(0,  px1.y))));
         if (e < best) { best = e; h = hh; }
     }
     float4 cb = fgw_cr(b, uv - h);

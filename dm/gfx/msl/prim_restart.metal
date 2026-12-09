@@ -22,14 +22,18 @@ static inline uint read_idx(device const uchar *p, uint i, uint isz, uint shift)
 
 kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
                              uint gid [[threadgroup_position_in_grid]],
-                             uint tid [[thread_position_in_threadgroup]]) {
+                             uint tid [[thread_position_in_threadgroup]],
+                             uint si [[simdgroup_index_in_threadgroup]],
+                             uint sl [[thread_index_in_simdgroup]],
+                             uint sw [[threads_per_simdgroup]]) {
     rjob j = jobs[gid];
     if (!j.count) return;
 
     threadgroup uint vals[256];
-    threadgroup int last_rst[256];
-    threadgroup uint emit[256];
+    threadgroup int sg_max[32];
+    threadgroup uint sg_sum[32];
     threadgroup uint carry_have, carry_v0, carry_v1, out_total;
+    const uint nsg = (256u + sw - 1u) / sw;
 
     if (tid == 0) { carry_have = 0; carry_v0 = 0; carry_v1 = 0; out_total = 0; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -40,41 +44,42 @@ kernel void prim_restart_tri(device const rjob *jobs [[buffer(0)]],
         uint v = in_bounds ? read_idx(j.src, base + tid, j.isz, j.shift) : 0u;
         bool is_rst = !in_bounds || v == j.restart;
         vals[tid] = v;
-        last_rst[tid] = is_rst ? int(tid) : -1;
+
+        int lr = is_rst ? int(tid) : -1;
+        for (uint d = 1; d < sw; d <<= 1) {
+            int o = simd_shuffle_up(lr, ushort(d));
+            if (sl >= d && o > lr) lr = o;
+        }
+        if (sl == sw - 1u) sg_max[si] = lr;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint d = 1; d < 256; d <<= 1) {
-            int other = tid >= d ? last_rst[tid - d] : -1;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (other > last_rst[tid]) last_rst[tid] = other;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        int prev_max = -1;
+        for (uint s = 0; s < si; s++) prev_max = max(prev_max, sg_max[s]);
+        lr = max(lr, prev_max);
 
-        int lr = last_rst[tid];
         uint run_pos = lr < 0 ? carry_have + tid : tid - uint(lr) - 1u;
         bool completes = !is_rst && (run_pos % 3u == 2u);
-        emit[tid] = completes ? 1u : 0u;
+        uint sg_inc = simd_prefix_inclusive_sum(completes ? 1u : 0u);
+        if (sl == sw - 1u) sg_sum[si] = sg_inc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint d = 1; d < 256; d <<= 1) {
-            uint add = tid >= d ? emit[tid - d] : 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            emit[tid] += add;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        uint sg_off = 0u;
+        for (uint s = 0; s < si; s++) sg_off += sg_sum[s];
+        uint emit_inc = sg_off + sg_inc;
 
         if (completes) {
             uint v0 = tid >= 2 ? vals[tid - 2] : carry_v0;
             uint v1 = tid >= 1 ? vals[tid - 1] : carry_v1;
-            uint o = out_total + (emit[tid] - 1u) * 3u;
+            uint o = out_total + (emit_inc - 1u) * 3u;
             j.dst[o] = v0;
             j.dst[o + 1] = v1;
             j.dst[o + 2] = v;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == n - 1u) {
-            out_total += emit[255] * 3u;
+            uint tot = 0u;
+            for (uint s = 0; s < nsg; s++) tot += sg_sum[s];
+            out_total += tot * 3u;
             if (is_rst) {
                 carry_have = 0;
             } else {
