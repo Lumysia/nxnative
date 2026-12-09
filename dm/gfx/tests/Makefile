@@ -1078,6 +1078,11 @@ t_vk_argbuf: $(OBJ_DIR)/vk/t/t_vk_argbuf.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 $(OBJ_DIR)/t/t_gl_imports.m.o: ../gl/hle_gl.m ../gl/gl_aliases.h ../../host/hle.h
 t_gl_imports: $(OBJ_DIR)/t/t_gl_imports.m.o $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_gl_perf: $(OBJ_DIR)/t/t_gl_perf.m.o $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_gl_perf
+check_t_gl_perf: t_gl_perf
+	MTL_DEBUG_LAYER=1 ./t_gl_perf
 .PHONY: check_t_gl_imports gl-imports gl-imports-cpu gl-arguments
 check_t_gl_imports: t_gl_imports
 	MTL_DEBUG_LAYER=1 ./t_gl_imports
