@@ -34,12 +34,19 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // without a fault. A stamp older than born therefore counts as written (nvn_dirty_since_cached, nvn_dirty_since_except).
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born; int shared_n; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse); shared_n: live ranges overlapping [base, end), under g_slot_mu
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) sparse; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen; int shared_n; } range_t;   // sparse: per page, protected for a placement sparse tile (nvn_dirty_protect_sparse); shared_n: live ranges overlapping [base, end), under g_slot_mu
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
 static inline range_t *rg(int i) { return &atomic_load_explicit(&g_blk[i >> BLK_SHIFT], memory_order_acquire)[i & (BLK - 1)]; }
+// 64-slot summary chunks (L1-resident even at 4,096+ pools): each chunk keeps a live bitmask and the address envelope [lo, hi) of its live ranges.
+// Writers expand [lo, hi) before setting the bit in live_mask (add_range), and clear r->live + live_mask before shrinking [lo, hi) (remove_range),
+// so lock-free readers and signal handlers can skip 64 slots at a time without touching range_t cache lines.
+enum { CHUNK_SHIFT = 6, CHUNK_SZ = 1 << CHUNK_SHIFT, NCHUNK = MAX_RANGE >> CHUNK_SHIFT };
+typedef struct { _Atomic uint64_t live_mask; _Atomic uintptr_t lo, hi; } chunk_t;
+static chunk_t g_chunk[NCHUNK];
 static _Atomic int g_nr;
+static _Atomic uintptr_t g_env_lo = UINTPTR_MAX, g_env_hi = 0;
 static uintptr_t g_pg, g_shift;
 static _Atomic uint64_t g_now = 1;
 static _Atomic uint64_t g_faults, g_preps;
@@ -140,41 +147,49 @@ static range_t *find_span(uintptr_t start, size_t length) {
     uintptr_t start_upper_bound = UINTPTR_MAX;
     uintptr_t end_lower_bound = 0;
     int range_count = atomic_load(&g_nr);
-    for (int slot = 0; slot < range_count; slot++) {
-        range_t *range = rg(slot);
-        if (!live_at(slot)) {
+    int nchunks = (range_count + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    for (int c = 0; c < nchunks; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_acquire);
+        if (!lm) continue;
+        uintptr_t clo = atomic_load_explicit(&g_chunk[c].lo, memory_order_acquire);
+        uintptr_t chi = atomic_load_explicit(&g_chunk[c].hi, memory_order_acquire);
+        if (start < clo) {
+            if (clo < start_upper_bound) start_upper_bound = clo;
             continue;
         }
-        uintptr_t base = rb(range);
-        uintptr_t limit = re(range);
-        if (start < base) {
-            // Future hits must keep starting before this excluded range.
-            if (base < start_upper_bound) {
-                start_upper_bound = base;
+        if (end > chi) {
+            if (chi > end_lower_bound) end_lower_bound = chi;
+            continue;
+        }
+        int base_slot = c << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int slot = base_slot + __builtin_ctzll(m);
+            if (slot >= range_count) break;
+            range_t *range = rg(slot);
+            if (!live_at(slot)) continue;
+            uintptr_t base = rb(range);
+            uintptr_t limit = re(range);
+            if (start < base) {
+                if (base < start_upper_bound) start_upper_bound = base;
+                continue;
             }
-            continue;
-        }
-        if (end > limit) {
-            // Future hits must keep ending beyond this excluded range.
-            if (limit > end_lower_bound) {
-                end_lower_bound = limit;
+            if (end > limit) {
+                if (limit > end_lower_bound) end_lower_bound = limit;
+                continue;
             }
-            continue;
+            if (!(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
+                recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
+                    .range = range,
+                    .base = base,
+                    .end = limit,
+                    .start_upper_bound = start_upper_bound,
+                    .end_lower_bound = end_lower_bound,
+                    .epoch = epoch,
+                };
+                next_cache_slot++;
+            }
+            return range;
         }
-
-        // Only cache a selection made against one unchanged, stable registry.
-        if (!(epoch & 1) && atomic_load_explicit(&g_range_epoch, memory_order_acquire) == epoch) {
-            recent_spans[next_cache_slot & SPAN_CACHE_MASK] = (cached_span_t){
-                .range = range,
-                .base = base,
-                .end = limit,
-                .start_upper_bound = start_upper_bound,
-                .end_lower_bound = end_lower_bound,
-                .epoch = epoch,
-            };
-            next_cache_slot++;
-        }
-        return range;
     }
     return NULL;
 }
@@ -185,7 +200,11 @@ static range_t *pin_span(range_t *kept, uintptr_t a, size_t len) {
     return r;
 }
 static void stamp_page(range_t *r, uintptr_t p) {
-    atomic_store(&r->gen[p], atomic_fetch_add(&g_now, 1) + 1);
+    uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    // Update max_gen before storing gen[p] so a range_dirty reader seeing max_gen <= stamp cannot miss a published page write.
+    uint64_t m = atomic_load_explicit(&r->max_gen, memory_order_relaxed);
+    while (g > m && !atomic_compare_exchange_weak_explicit(&r->max_gen, &m, g, memory_order_release, memory_order_relaxed)) {}
+    atomic_store(&r->gen[p], g);
     // Publish completion after the generation: a checker may have cached "clean" using the incremented clock before the generation store. Both fault and host-write paths
     // must invalidate that cached clock, as the page stays writable until the next upload protects it again.
     atomic_fetch_add(&g_now, 1);
@@ -205,9 +224,11 @@ static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has alread
 }
 // Take a protected or open page for unprotecting (-> BUSY): 1 = taken; 0 = not, with the state found in *st
 static int take_page(range_t *r, uintptr_t p, uint8_t *st) {
-    *st = PG_PROT;
+    uint8_t cur = atomic_load_explicit(&r->state[p], memory_order_acquire);
+    if (cur == PG_NONE || cur == PG_BUSY) { *st = cur; return 0; }
+    *st = cur;
     if (atomic_compare_exchange_strong(&r->state[p], st, PG_BUSY)) return 1;
-    return *st == PG_OPEN && atomic_compare_exchange_strong(&r->state[p], st, PG_BUSY);
+    return (*st == PG_PROT || *st == PG_OPEN) && atomic_compare_exchange_strong(&r->state[p], st, PG_BUSY);
 }
 // Unprotect one page of a range: if protected, unprotect and stamp it; if another thread is changing its protection, wait for it to finish and look again -- if the other side was setting read-only, the page is PROT after the wait and still has to be unprotected
 // (an unprotect-before-write never reaches the fault handler, so it must be done here). Returns 1 = this page was protected by this module and is writable now; 0 = it was already NONE or the wait on BUSY timed out
@@ -237,8 +258,23 @@ static int on_fault(void *addr, int is_write, void *uc) {
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done), pdone = atomic_load(&g_prot_done);
         int ours = 0, n = atomic_load(&g_nr);
-        for (int i = 0; i < n; i++)   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
-            { range_t *r = rg(i); if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); } }
+        if (a >= atomic_load_explicit(&g_env_lo, memory_order_acquire) && a < atomic_load_explicit(&g_env_hi, memory_order_acquire)) {
+            int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+            for (int c = 0; c < nchunks; c++) {
+                uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_acquire);
+                if (!lm || a < atomic_load_explicit(&g_chunk[c].lo, memory_order_acquire) || a >= atomic_load_explicit(&g_chunk[c].hi, memory_order_acquire)) continue;
+                int base_slot = c << CHUNK_SHIFT;
+                for (uint64_t m = lm; m; m &= m - 1) {   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
+                    int i = base_slot + __builtin_ctzll(m);
+                    if (i >= n) break;
+                    range_t *r = rg(i);
+                    if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) {
+                        if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults);
+                        unpin(r);
+                    }
+                }
+            }
+        }
         if (ours) {
             claimed = 1;
             if (atomic_load(&g_prot_begun) == pdone) return 1;
@@ -269,18 +305,27 @@ static int release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t 
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len; int in = 0;
     if (!len) return;
+    if (e <= atomic_load_explicit(&g_env_lo, memory_order_acquire) || a >= atomic_load_explicit(&g_env_hi, memory_order_acquire)) return;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t pdone = atomic_load(&g_prot_done);
         int n = atomic_load(&g_nr), released = 0;
-        for (int i = 0; i < n; i++) {
-            range_t *r = rg(i);
-            if (!live_at(i) || e <= rb(r) || a >= re(r) || !pin(r)) continue;
-            uintptr_t base = rb(r), end = re(r);   // pinned: these hold until the unpin
-            if (e > base && a < end) {
-                uintptr_t lo = a > base ? a : base, hi = e < end ? e : end; in = 1;
-                released |= release_pages(r, (lo - base) >> g_shift, (hi - 1 - base) >> g_shift, &g_preps);
+        int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+        for (int c = 0; c < nchunks; c++) {
+            uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_acquire);
+            if (!lm || e <= atomic_load_explicit(&g_chunk[c].lo, memory_order_acquire) || a >= atomic_load_explicit(&g_chunk[c].hi, memory_order_acquire)) continue;
+            int base_slot = c << CHUNK_SHIFT;
+            for (uint64_t m = lm; m; m &= m - 1) {
+                int i = base_slot + __builtin_ctzll(m);
+                if (i >= n) break;
+                range_t *r = rg(i);
+                if (!live_at(i) || e <= rb(r) || a >= re(r) || !pin(r)) continue;
+                uintptr_t base = rb(r), end = re(r);   // pinned: these hold until the unpin
+                if (e > base && a < end) {
+                    uintptr_t lo = a > base ? a : base, hi = e < end ? e : end; in = 1;
+                    released |= release_pages(r, (lo - base) >> g_shift, (hi - 1 - base) >> g_shift, &g_preps);
+                }
+                unpin(r);
             }
-            unpin(r);
         }
         if (!released || atomic_load(&g_prot_begun) == pdone) break;
     }
@@ -301,7 +346,15 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
     int slot = -1;
-    for (int i = 0; i < n; i++) if (!live_at(i)) { slot = i; break; }
+    int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    for (int c = 0; c < nchunks; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+        uint64_t free_bits = ~lm;
+        if (free_bits) {
+            int cand = (c << CHUNK_SHIFT) + __builtin_ctzll(free_bits);
+            if (cand < n) { slot = cand; break; }
+        }
+    }
     if (slot < 0) {
         if (n >= MAX_RANGE) {
             int expected = 0;
@@ -333,37 +386,87 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         _Atomic uint8_t *sp = atomic_load(&r->sparse); if (sp) memset((void *)sp, 0, np);
     }
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
+    atomic_store_explicit(&r->max_gen, 0, memory_order_relaxed);
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
-    for (int i = 0; i < n; i++) {
-        if (i == slot || !live_at(i)) continue;
-        range_t *c = rg(i);
-        if (rb(c) < end && re(c) > base) { c->shared_n++; shared++; }
+    for (int c = 0; c < nchunks; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+        if (!lm || end <= atomic_load_explicit(&g_chunk[c].lo, memory_order_relaxed) || base >= atomic_load_explicit(&g_chunk[c].hi, memory_order_relaxed)) continue;
+        int base_slot = c << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int i = base_slot + __builtin_ctzll(m);
+            if (i == slot || i >= n) continue;
+            range_t *rc = rg(i);
+            if (rb(rc) < end && re(rc) > base) { rc->shared_n++; shared++; }
+        }
     }
     r->shared_n = shared;
+    // Expand global and chunk envelopes before publishing r->live and live_mask so lock-free readers always see a containing envelope.
+    if (base < atomic_load_explicit(&g_env_lo, memory_order_relaxed)) atomic_store_explicit(&g_env_lo, base, memory_order_release);
+    if (end > atomic_load_explicit(&g_env_hi, memory_order_relaxed)) atomic_store_explicit(&g_env_hi, end, memory_order_release);
+    int ch = slot >> CHUNK_SHIFT;
+    uint64_t old_lm = atomic_load_explicit(&g_chunk[ch].live_mask, memory_order_relaxed);
+    if (!old_lm) {
+        atomic_store_explicit(&g_chunk[ch].lo, base, memory_order_release);
+        atomic_store_explicit(&g_chunk[ch].hi, end, memory_order_release);
+    } else {
+        if (base < atomic_load_explicit(&g_chunk[ch].lo, memory_order_relaxed)) atomic_store_explicit(&g_chunk[ch].lo, base, memory_order_release);
+        if (end > atomic_load_explicit(&g_chunk[ch].hi, memory_order_relaxed)) atomic_store_explicit(&g_chunk[ch].hi, end, memory_order_release);
+    }
     if (slot == n) atomic_store(&g_nr, n + 1);
     atomic_store_explicit(&r->live, 1, memory_order_release);
+    atomic_store_explicit(&g_chunk[ch].live_mask, old_lm | (1ull << (slot & (CHUNK_SZ - 1))), memory_order_release);
     atomic_fetch_add(&g_range_epoch, 1);
     pthread_mutex_unlock(&g_slot_mu);
 }
 // Pool destruction: first restore still-protected pages to writable (the pool memory may be reused for something else once returned to the game), then mark invalid
 void nvn_dirty_remove_range(const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
-    range_t *r = NULL; int n = atomic_load(&g_nr);
-    for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) r = rg(i);   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+    range_t *r = NULL; int rslot = -1, n = atomic_load(&g_nr);
+    int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    uintptr_t ma = (uintptr_t)mem;
+    for (int c = 0; c < nchunks && !r; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+        if (!lm || ma < atomic_load_explicit(&g_chunk[c].lo, memory_order_relaxed) || ma >= atomic_load_explicit(&g_chunk[c].hi, memory_order_relaxed)) continue;
+        int base_slot = c << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int i = base_slot + __builtin_ctzll(m);
+            if (i >= n) break;
+            if (rg(i)->mem == ma) { r = rg(i); rslot = i; break; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
+        }
+    }
     if (r) {
         atomic_fetch_add(&g_range_epoch, 1);
         prep_write((void *)rb(r), re(r) - rb(r));
         if (r->shared_n) {
             uintptr_t base = rb(r), end = re(r);
-            for (int i = 0; i < n; i++) {
-                range_t *c = rg(i);
-                if (c == r || !live_at(i)) continue;
-                if (rb(c) < end && re(c) > base) c->shared_n--;
+            for (int c = 0; c < nchunks; c++) {
+                uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+                if (!lm || end <= atomic_load_explicit(&g_chunk[c].lo, memory_order_relaxed) || base >= atomic_load_explicit(&g_chunk[c].hi, memory_order_relaxed)) continue;
+                int base_slot = c << CHUNK_SHIFT;
+                for (uint64_t m = lm; m; m &= m - 1) {
+                    int i = base_slot + __builtin_ctzll(m);
+                    if (i == rslot || i >= n) continue;
+                    range_t *rc = rg(i);
+                    if (rb(rc) < end && re(rc) > base) rc->shared_n--;
+                }
             }
             r->shared_n = 0;
         }
         atomic_store(&r->live, 0);   // seq_cst: against pin (the reuse in add_range reads the pin count)
+        int ch = rslot >> CHUNK_SHIFT;
+        uint64_t nlm = atomic_load_explicit(&g_chunk[ch].live_mask, memory_order_relaxed) & ~(1ull << (rslot & (CHUNK_SZ - 1)));
+        atomic_store(&g_chunk[ch].live_mask, nlm);
+        uintptr_t nlo = UINTPTR_MAX, nhi = 0;
+        int base_slot = ch << CHUNK_SHIFT;
+        for (uint64_t m = nlm; m; m &= m - 1) {
+            range_t *rc = rg(base_slot + __builtin_ctzll(m));
+            uintptr_t b = rb(rc), e = re(rc);
+            if (b < nlo) nlo = b;
+            if (e > nhi) nhi = e;
+        }
+        atomic_store_explicit(&g_chunk[ch].lo, nlo, memory_order_release);
+        atomic_store_explicit(&g_chunk[ch].hi, nhi, memory_order_release);
         atomic_fetch_sub(&g_live, 1);
         atomic_fetch_add(&g_range_epoch, 1);
     }
@@ -404,17 +507,25 @@ void nvn_dirty_open(const void *addr, size_t len) {
     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
     // The taken pages stay BUSY meanwhile: a fault or host write on one waits for the open below, and neither holds a BUSY page of its own while it waits
-    for (int k = 0; len && k < n; k++) {
-        range_t *r = rg(k);
-        if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
-        uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
-        for (uintptr_t i = p; i <= q; i++) {
-            uint8_t st = atomic_load(&r->state[i]);
-            if (st == PG_PROT) {
-                uint64_t h = page_hash((const void *)(rb(r) + (i << g_shift)));
-                if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+    int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    for (int c = 0; len && c < nchunks; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+        if (!lm || e <= atomic_load_explicit(&g_chunk[c].lo, memory_order_relaxed) || a >= atomic_load_explicit(&g_chunk[c].hi, memory_order_relaxed)) continue;
+        int base_slot = c << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int k = base_slot + __builtin_ctzll(m);
+            if (k >= n) break;
+            range_t *r = rg(k);
+            if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
+            uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
+            for (uintptr_t i = p; i <= q; i++) {
+                uint8_t st = atomic_load(&r->state[i]);
+                if (st == PG_PROT) {
+                    uint64_t h = page_hash((const void *)(rb(r) + (i << g_shift)));
+                    if (atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY)) open_add(r, i, h);
+                }
+                if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
             }
-            if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
         }
     }
     for (size_t j = 0; j < g_nopen; ) {
@@ -447,18 +558,28 @@ void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { *opened = atomi
 // Lock-free: pin the live range containing cur that extends furthest toward end
 // (or immediately covers all of [cur, end)).
 static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
+    if (cur < atomic_load_explicit(&g_env_lo, memory_order_acquire) || cur >= atomic_load_explicit(&g_env_hi, memory_order_acquire)) return NULL;
     for (int tries = 0; tries < 4; tries++) {
         range_t *best = NULL;
         uintptr_t best_end = 0;
         int n = atomic_load(&g_nr);
-        for (int i = 0; i < n; i++) {
-            range_t *r = rg(i);
-            if (!live_at(i)) continue;
-            uintptr_t b = rb(r), e = re(r);
-            if (cur < b || cur >= e) continue;
-            if (e >= end) { best = r; break; }
-            if (e > best_end) { best = r; best_end = e; }
+        int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+        for (int c = 0; c < nchunks; c++) {
+            uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_acquire);
+            if (!lm || cur < atomic_load_explicit(&g_chunk[c].lo, memory_order_acquire) || cur >= atomic_load_explicit(&g_chunk[c].hi, memory_order_acquire)) continue;
+            int base_slot = c << CHUNK_SHIFT;
+            for (uint64_t m = lm; m; m &= m - 1) {
+                int i = base_slot + __builtin_ctzll(m);
+                if (i >= n) break;
+                range_t *r = rg(i);
+                if (!live_at(i)) continue;
+                uintptr_t b = rb(r), e = re(r);
+                if (cur < b || cur >= e) continue;
+                if (e >= end) { best = r; goto found; }
+                if (e > best_end) { best = r; best_end = e; }
+            }
         }
+    found:
         if (!best) return NULL;
         if (pin(best)) {
             if (cur >= rb(best) && cur < re(best)) return best;
@@ -545,16 +666,24 @@ static void protect_span(const void *addr, size_t len, int sparse) {
     uintptr_t a_pg = a & ~(g_pg - 1), last_pg = (end - 1) & ~(g_pg - 1);
     size_t nov = 0;
     int n = atomic_load(&g_nr);
-    for (int i = 0; i < n; i++) {
-        range_t *c = rg(i);
-        if (!live_at(i) || rb(c) >= re(c) || rb(c) > last_pg || re(c) <= a_pg) continue;
-        if (nov == g_cov) {
-            size_t cap = g_cov ? 2 * g_cov : 16;
-            range_t **grown = realloc(g_ov, cap * sizeof *g_ov);
-            if (!grown) die("dirty-page tracking: out of memory for %zu overlapping ranges", cap);
-            g_ov = grown; g_cov = cap;
+    int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    for (int ch = 0; ch < nchunks; ch++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[ch].live_mask, memory_order_relaxed);
+        if (!lm || atomic_load_explicit(&g_chunk[ch].lo, memory_order_relaxed) > last_pg || atomic_load_explicit(&g_chunk[ch].hi, memory_order_relaxed) <= a_pg) continue;
+        int base_slot = ch << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int i = base_slot + __builtin_ctzll(m);
+            if (i >= n) break;
+            range_t *c = rg(i);
+            if (!live_at(i) || rb(c) >= re(c) || rb(c) > last_pg || re(c) <= a_pg) continue;
+            if (nov == g_cov) {
+                size_t cap = g_cov ? 2 * g_cov : 16;
+                range_t **grown = realloc(g_ov, cap * sizeof *g_ov);
+                if (!grown) die("dirty-page tracking: out of memory for %zu overlapping ranges", cap);
+                g_ov = grown; g_cov = cap;
+            }
+            g_ov[nov++] = c;
         }
-        g_ov[nov++] = c;
     }
     if (nov == 0) { pthread_mutex_unlock(&g_slot_mu); return; }
     if (nov == 1) {
@@ -634,21 +763,33 @@ uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 // A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     if (!len) return;
+    uintptr_t aend = addr + len;
+    if (aend <= atomic_load_explicit(&g_env_lo, memory_order_acquire) || addr >= atomic_load_explicit(&g_env_hi, memory_order_acquire)) return;
     pthread_mutex_lock(&g_slot_mu);
-    for (int i = 0, n = atomic_load(&g_nr); i < n; i++) {
-        range_t *r = rg(i);
-        if (!live_at(i)) continue;
-        uintptr_t base = rb(r), end = re(r);
-        uintptr_t lo = addr > base ? addr : base, hi = addr + len < end ? addr + len : end;
-        if (hi <= lo) continue;
-        for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
-            // A writable page has no clean reader. A CPU writer that has taken a protected page
-            // already publishes its stamp. Serialize with it so the generation cannot move back.
-            uint8_t state = PG_PROT;
-            if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
-                stamp_page(r, p);
-                sparse_note(r, p);
-                atomic_store(&r->state[p], PG_PROT);
+    int n = atomic_load(&g_nr);
+    int nchunks = (n + CHUNK_SZ - 1) >> CHUNK_SHIFT;
+    for (int c = 0; c < nchunks; c++) {
+        uint64_t lm = atomic_load_explicit(&g_chunk[c].live_mask, memory_order_relaxed);
+        if (!lm || aend <= atomic_load_explicit(&g_chunk[c].lo, memory_order_relaxed) || addr >= atomic_load_explicit(&g_chunk[c].hi, memory_order_relaxed)) continue;
+        int base_slot = c << CHUNK_SHIFT;
+        for (uint64_t m = lm; m; m &= m - 1) {
+            int i = base_slot + __builtin_ctzll(m);
+            if (i >= n) break;
+            range_t *r = rg(i);
+            if (!live_at(i)) continue;
+            uintptr_t base = rb(r), end = re(r);
+            uintptr_t lo = addr > base ? addr : base, hi = aend < end ? aend : end;
+            if (hi <= lo) continue;
+            for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
+                // A writable page has no clean reader. A CPU writer that has taken a protected page
+                // already publishes its stamp. Serialize with it so the generation cannot move back.
+                if (atomic_load_explicit(&r->state[p], memory_order_acquire) != PG_PROT) continue;
+                uint8_t state = PG_PROT;
+                if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
+                    stamp_page(r, p);
+                    sparse_note(r, p);
+                    atomic_store(&r->state[p], PG_PROT);
+                }
             }
         }
     }
@@ -661,9 +802,10 @@ void nvn_dirty_touch(void) { atomic_fetch_add(&g_now, 1); }
 // physical pages, which mostly lie in one pool, where find_span scans every registered range (about 4,300 in a Mario Kart World race)
 static int range_dirty(range_t *r, uintptr_t lo, uintptr_t hi, uint64_t stamp) {
     if (stamp < atomic_load_explicit(&r->born, memory_order_relaxed)) return 1;   // checked before this pool was registered over the memory: what was written there in between left no generation (born)
+    if (atomic_load_explicit(&r->max_gen, memory_order_acquire) <= stamp) return 0;
     uintptr_t base = rb(r), p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
     for (uintptr_t i = p; i <= q; i++)
-        if (atomic_load(&r->gen[i]) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
+        if (atomic_load_explicit(&r->gen[i], memory_order_acquire) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
     return 0;
 }
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp) {
@@ -700,8 +842,9 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
     uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return SIZE_MAX;
     uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift; size_t n = 0; int before = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // every page counts (born)
+    if (!before && atomic_load_explicit(&r->max_gen, memory_order_acquire) <= stamp) { unpin(r); return 0; }
     for (uintptr_t i = p; i <= q; i++) {
-        if (!before && atomic_load(&r->gen[i]) <= stamp) continue;
+        if (!before && atomic_load_explicit(&r->gen[i], memory_order_acquire) <= stamp) continue;
         uintptr_t lo = rb(r) + (i << g_shift), hi = lo + g_pg; int mine = 0;
         for (int k = 0; k < nex && !mine; k++) mine = ex[k][0] < hi && ex[k][1] > lo;
         if (mine) continue;
