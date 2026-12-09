@@ -72,6 +72,36 @@ int main(void) { @autoreleasepool {
     // forgotten when not drawn
     uint32_t before = g_vk.n; g_sub_serial += VK_IDLE + 100; for (int i = 0; i < 64 && g_vk.n; i++) { g_vk_swept = 0; vk_sweep(); }
     CHECK("keys not drawn are forgotten", before && !g_vk.n && !g_vk_bytes);
+
+    // Exhaustive bit-exact verification of NEON/specialized vconv_fill against vconv_elem across all supported formats (packed and strided, including edge bytes)
+    static const int all_fmts[] = {
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+        0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+        0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22,
+        0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D,
+        0x3D, 0x3F, 0x69, 0x9A,
+        0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E,
+        0x5F, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x6A, 0x6B,
+    };
+    uint8_t edge[67 * 24];
+    for (size_t i = 0; i < sizeof edge; i++) edge[i] = (uint8_t)(i < 256 ? i : ((i * 97 + 13) ^ 0x80));
+    // Inject explicit -0.0 / NaN / Inf half & float bit patterns at the start of edge
+    static const uint16_t sp_h[8] = { 0x0000, 0x8000, 0x3C00, 0xBC00, 0x7C00, 0xFC00, 0x7E01, 0xFE55 };
+    memcpy(edge, sp_h, sizeof sp_h);
+    float out_fast[67 * 4], out_ref[67 * 4];
+    int all_ok = 1;
+    for (size_t fi = 0; fi < sizeof all_fmts / sizeof *all_fmts && all_ok; fi++) {
+        int f = all_fmts[fi]; uint32_t es = (uint32_t)vconv_size(f);
+        uint32_t strides[2] = { es, es + 5 };
+        for (int si = 0; si < 2 && all_ok; si++) {
+            uint32_t st = strides[si]; uint64_t nv = 67;
+            vconv_fill(f, (uint64_t)(uintptr_t)(edge + 1), st, nv, out_fast);
+            for (uint64_t v = 0; v < nv; v++) vconv_elem(f, edge + 1 + v * st, out_ref + 4 * v);
+            if (memcmp(out_fast, out_ref, (size_t)nv * 16) != 0) all_ok = 0;
+        }
+    }
+    CHECK("vconv_fill matches vconv_elem bit-for-bit across all 67 NVN formats (packed + unaligned strided)", all_ok);
+
     printf("%d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

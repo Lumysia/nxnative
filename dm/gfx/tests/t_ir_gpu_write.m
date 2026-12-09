@@ -121,6 +121,41 @@ int main(void) { @autoreleasepool {
     vc_gpu_write(base + 0x300000, 16);
     CHECK("post-clear entry invalidates normally", !ix_range(&after, &mn, &mx) && g_ir_live == 0);
 
+    // 6. Storage/shader GPU writes (sbw_note) invalidate targeted and write-anywhere index ranges and block reuse while active
+    ir_clear(); pend_reset();
+    p_draw_idx sb0 = make_di(base + 0x40000, 32, 1), sb1 = make_di(base + 0x50000, 32, 1);
+    CHECK("sbw test entries cached", ix_range(&sb0, &mn, &mx) && ix_range(&sb1, &mn, &mx) && g_ir_live == 2);
+    sbw_note(base + 0x40000, 64, SBW_GPU);
+    CHECK("sbw_note targeted invalidates overlapping range and spares sibling", !ix_range(&sb0, &mn, &mx) && ix_range(&sb1, &mn, &mx) && g_ir_live == 1);
+    p_draw_idx sb_fresh = make_di(base + 0x40000, 16, 1);
+    CHECK("active sbw_hits refuses new index-range cache on written page", !ix_range(&sb_fresh, &mn, &mx));
+    sbw_note(0, 0, SBW_GPU);
+    CHECK("sbw_note(0, 0) write-anywhere invalidates all live index ranges", g_ir_live == 0 && !ix_range(&sb1, &mn, &mx));
+    pend_reset();
+    CHECK("after pend_reset, untouched range can be cached again while GPU-written entry stays untrusted", !ix_range(&sb1, &mn, &mx) && ix_range(&sb_fresh, &mn, &mx));
+
+    // 7. NEON ix_minmax matches scalar across u8/u16/u32, unaligned pointers, and edge counts 0..130
+    uint8_t ixbuf[600];
+    for (size_t i = 0; i < sizeof ixbuf; i++) ixbuf[i] = (uint8_t)((i * 73 + 19) ^ (i >> 1));
+    int ix_ok = 1;
+    for (int isz = 1; isz <= 4 && ix_ok; isz *= 2) {
+        for (int32_t c = 0; c <= 130 && ix_ok; c++) {
+            const uint8_t *q = ixbuf + 3;
+            uint32_t a0 = UINT32_MAX, b0 = 0, a1 = 0, b1 = 0;
+            for (int32_t k = 0; k < c; k++) {
+                uint32_t x = 0;
+                if (isz == 1) x = q[k];
+                else if (isz == 2) { uint16_t h; memcpy(&h, q + (size_t)k * 2, 2); x = h; }
+                else memcpy(&x, q + (size_t)k * 4, 4);
+                if (x < a0) a0 = x;
+                if (x > b0) b0 = x;
+            }
+            ix_minmax(q, isz, c, &a1, &b1);
+            if (a0 != a1 || b0 != b1) ix_ok = 0;
+        }
+    }
+    CHECK("NEON ix_minmax matches scalar across u8/u16/u32 unaligned lengths 0..130", ix_ok);
+
     printf("%d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }
