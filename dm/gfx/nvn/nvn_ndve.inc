@@ -155,7 +155,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu, 
     id<MTL4ArgumentTable> at = g_nd.at;
     for (int i = 0; i < NDVE_NL; i++) {
         const ndve_layer *L = &k_ndve_l[i];
-        if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        if (i) [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         [ce setComputePipelineState:g_nd.ps[L->k]];
         at_addr(at, g_nd.args.gpuAddress + 256 * i, 4, "NDVE network table slot", 0);
         const ndve_args *a = (const ndve_args *)((uint8_t *)g_nd.args.contents + 256 * i);
@@ -193,7 +193,7 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
     [ce setComputePipelineState:g_nd.ps[NK_LUMA]]; [at setTexture:pic.gpuResourceID atIndex:0]; at_addr(at, g_nd.luma.gpuAddress, 1, "NDVE resampler table slot", 0);
     [ce dispatchThreadgroups:MTLSizeMake(60, 135, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setComputePipelineState:g_nd.ps[NK_RS]];
     at_addr(at, g_nd.luma.gpuAddress, 0, "NDVE resampler table slot", 0); at_addr(at, g_nd.wrs, 2, "NDVE resampler table slot", 0); at_addr(at, cb.gpuAddress + co, 3, "NDVE resampler table slot", 0);
     if (into) g_nd.game_rs = out;
