@@ -146,6 +146,44 @@ static void check_indices(unsigned isz, int restart, const uint32_t *input, uint
     CHECK(ix[n] == 0xcdcdcdcdu, "conversion leaves bytes after the compacted list untouched");
 }
 
+static void check_restart_parallel(unsigned isz, const uint32_t *input, uint32_t count) {
+    NSError *err = nil; id<MTLLibrary> lib = host_msl_lib(g_dev, nil, "vk_fan", &err);
+    id<MTLFunction> fn = [lib newFunctionWithName:@"vk_fan_restart"];
+    id<MTLComputePipelineState> ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    if (!ps) { fprintf(stderr, "vk_fan_restart fixture: %s\n", err.localizedDescription.UTF8String); abort(); }
+    uint32_t stop = isz == 2 ? 0xffffu : 0xffffffffu;
+    uint32_t max_out = count >= 3 ? (count - 2) * 3 : 0;
+    uint32_t *expected = calloc(max_out + 1, sizeof *expected);
+    uint32_t n = 0, have = 0, anchor = 0, prev = 0;
+    for (uint32_t j = 0; j < count; j++) {
+        uint32_t v = input[j];
+        if (v == stop) { have = 0; continue; }
+        if (!have) anchor = v;
+        else if (have >= 2) { expected[n++] = prev; expected[n++] = v; expected[n++] = anchor; }
+        prev = v; if (have < 2) have++;
+    }
+    size_t src_sz = isz + (size_t)count * isz + 16, out_sz = 32 + (size_t)(max_out + 4) * 4;
+    id<MTLBuffer> src = [g_dev newBufferWithLength:src_sz options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [g_dev newBufferWithLength:out_sz options:MTLResourceStorageModeShared];
+    memset(src.contents, 0, src_sz); memset(out.contents, 0xcd, out_sz);
+    for (uint32_t i = 0; i < count; i++) {
+        if (isz == 2) { uint16_t v = (uint16_t)input[i]; memcpy((uint8_t *)src.contents + isz + 2 * i, &v, 2); }
+        else memcpy((uint8_t *)src.contents + isz + 4 * i, &input[i], 4);
+    }
+    struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } p = {isz, count, isz, 1, 5, -11, 4};
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps]; [ce setBuffer:src offset:0 atIndex:0]; [ce setBuffer:out offset:32 atIndex:1]; [ce setBuffer:out offset:0 atIndex:2];
+    [ce setBytes:&p length:sizeof p atIndex:3];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "vk_fan_restart completed");
+    uint32_t args[] = {n, 5, 0, (uint32_t)-11, 4}; uint32_t *ix = (uint32_t *)((uint8_t *)out.contents + 32);
+    CHECK(!memcmp(out.contents, args, sizeof args), "vk_fan_restart indirect args match scalar reference");
+    CHECK(!memcmp(ix, expected, (size_t)n * 4), "vk_fan_restart compacted indices match scalar reference");
+    CHECK(ix[n] == 0xcdcdcdcdu, "vk_fan_restart leaves trailing bytes untouched");
+    free(expected);
+}
+
 int main(void) {
     @autoreleasepool {
         dev_init(); dev = &g_device;
@@ -228,6 +266,19 @@ int main(void) {
             check_indices(isz, 1, empty, 7, list, 0);
             uint32_t plain[] = {12,3,stop,29}, full[] = {3,stop,12, stop,29,12};
             check_indices(isz, 0, plain, 4, full, 6);
+            check_restart_parallel(isz, split, 14);
+            check_restart_parallel(isz, empty, 7);
+            check_restart_parallel(isz, empty, 0);
+            check_restart_parallel(isz, empty, 2);
+            // Multi-chunk restart patterns crossing 1024-index boundaries: long unbroken fan, stops at 1022/1023/1024/1025, short runs across boundary
+            uint32_t big[3200];
+            for (uint32_t j = 0; j < 3200; j++) big[j] = (j * 7u + 3u) & 0x7fffu;
+            check_restart_parallel(isz, big, 2345);   // no stops across 3 chunks (carry_anchor from index 0)
+            big[1023] = stop; big[2048] = stop; big[2049] = stop; big[3071] = stop; big[3072] = stop; big[3074] = stop;
+            check_restart_parallel(isz, big, 3075);
+            check_restart_parallel(isz, big, 3200);
+            big[1022] = stop; big[1023] = 42; big[1024] = 43; big[1025] = 44; big[1026] = stop; big[1027] = 99; big[1028] = 100; big[1029] = stop;
+            check_restart_parallel(isz, big, 2100);
         }
         // Several fans in one pass are converted together before it, and a copy inside the pass orders them: the first fan reads the indices before it, the second after it
         for (int mid_copy = 0; mid_copy < 2; mid_copy++) {
