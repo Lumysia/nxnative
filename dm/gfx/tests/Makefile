@@ -1067,6 +1067,11 @@ check_t_stencil_view: RUN_ENV = MTL_DEBUG_LAYER=1
 t_vk_fan: $(OBJ_DIR)/vk/t/t_vk_fan.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_fan: RUN_ENV = MTL_DEBUG_LAYER=1
+t_vk_perf: $(OBJ_DIR)/vk/t/t_vk_perf.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_vk_perf
+check_t_vk_perf: t_vk_perf
+	MTL_DEBUG_LAYER=1 ./t_vk_perf
 t_vk_desc: $(OBJ_DIR)/vk/t/t_vk_desc.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_vk_cmds: $(OBJ_DIR)/vk/t/t_vk_cmds.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
