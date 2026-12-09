@@ -24868,13 +24868,14 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
             if (e->prim == 7) quad_ib_make(); else fan_ib_make();
             e->ixb = e->prim == 7 ? g_quad_gpu : g_fan_gpu; e->ixlen = (uint32_t)(e->prim == 7 ? g_quad_ib.length : g_fan_ib.length);
             aj[na++] = (ajob){rec, ag + 32 * (uint64_t)i, (uint32_t)e->prim, e->ixlen / 4}; e->args = ag + 32 * (uint64_t)i;
-        } else {   // DrawElementsIndirect: expanded into a 32-bit list, one thread per output index
+        } else {   // DrawElementsIndirect: 2 quads / 4 fan triangles (12 indices = 3 uint4s) or 4 pass-through indices per thread
             if (!mtl_gpu_addr_why(e->ibuf, MTL_LEN_UNKNOWN, &mb, &mo, &ib, "indirect index buffer (ixc)")) continue;
             id<MTLBuffer> ob; size_t oo = arena_alloc(IXC_CAP * 4 + sizeof(ejob), &ob);
             ejob *j = (ejob *)((uint8_t *)ob.contents + oo + IXC_CAP * 4);
             *j = (ejob){rec, ib, ob.gpuAddress + oo, ag + 32 * (uint64_t)i, (uint32_t)e->prim, e->itype == 0 ? 1u : e->itype == 1 ? 2u : 4u, (uint32_t)MIN(((__bridge id<MTLBuffer>)mb).length - mo, 0xffffffffull), IXC_CAP};
+            NSUInteger work = (e->prim == 7 || e->prim == 6) ? ((NSUInteger)IXC_CAP + 11u) / 12u : ((NSUInteger)IXC_CAP + 3u) / 4u;
             at_addr(at, ob.gpuAddress + oo + IXC_CAP * 4, 0, "index conversion table slot", 0); [ce setComputePipelineState:ps[1]];
-            [ce dispatchThreadgroups:MTLSizeMake(IXC_CAP / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [ce dispatchThreadgroups:MTLSizeMake((work + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             e->ixb = ob.gpuAddress + oo; e->ixlen = IXC_CAP * 4; e->args = ag + 32 * (uint64_t)i;
             { static int once; if (!once++) MLOG("indirect indexed draw (primitive %d, %d-byte indices) expanded to 32-bit indices on the GPU, at most %d", e->prim, e->itype == 0 ? 1 : e->itype == 1 ? 2 : 4, IXC_CAP); }
         }
@@ -24920,7 +24921,7 @@ static void fsp_encode(id<MTLRenderCommandEncoder> en, MTLPrimitiveType mp, cons
             if (!mtl_addr(di->ibuf, di->count, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
             __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
             uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
-            for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
+            nvn_widen_u8_u16(d, src, (uint32_t)di->count);
             gpu = at.gpu; }
     } else if (di) { void *mb; uint64_t mo, blen = 0;
         if (!mtl_gpu_addr_len(di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), &mb, &mo, &gpu, &blen)) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
@@ -25258,7 +25259,8 @@ static void wide_run(const p_draw_idx *di) {
         id<MTLBuffer> ob; size_t oo = arena_alloc((size_t)e->count * 2, &ob);
         jp[i] = (wjob){src & ~15ull, ob.gpuAddress + oo, (uint32_t)e->count, (uint32_t)(src & 15)};
         at_addr(at, jb.gpuAddress + jo + (uint64_t)i * sizeof(wjob), 0, "wide index table slot", 0);
-        [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)e->count + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        NSUInteger work = ((NSUInteger)e->count + 3u) / 4u;
+        [ce dispatchThreadgroups:MTLSizeMake((work + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         e->gpu = ob.gpuAddress + oo;
     }
     enc_c_end(ce);
@@ -26817,7 +26819,7 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
             if (pend_hits(di->ibuf, di->count)) RED_ONCE(48, "8-bit index buffer has GPU-side writes in this submission and the GPU expansion failed: expanded from the current content");
             __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
             uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
-            for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
+            nvn_widen_u8_u16(d, src, (uint32_t)di->count);
             enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, at.gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
             return;
         }
