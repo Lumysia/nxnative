@@ -431,17 +431,152 @@ def sp_delta(ins):
     assert not re.match(r'(sp|wsp),', ins.op_str), f'writes sp: {ins.address:x} {ins.op_str}'
     return 0
 
-def site_plain(ins):
-    S, T = pick(regs_in(ins))
-    dlt = sp_delta(ins)
-    save = -16 if dlt == 0 else -112          # Instructions that modify sp write below sp, so the scratch save is placed deep in the reserved area
-    assert dlt == 0 or dlt >= -96, f'sp delta {dlt} at {ins.address:x}'
+# Strict allowlists for proving whether an x18 instruction reads and/or writes guest x18.
+# Anything outside these allowlists stays conservative (reads=True, writes=True).
+X18_NO_WRITE = {
+    'cmp', 'cmn', 'tst', 'ccmp', 'ccmn',
+    'str', 'strb', 'strh', 'stur', 'sturb', 'sturh',
+    'stp', 'stnp', 'stlr', 'stlrb', 'stlrh',
+    'prfm', 'prfum',
+}
+X18_DST1_FULL = {
+    'add', 'adds', 'sub', 'subs', 'adc', 'adcs', 'sbc', 'sbcs',
+    'and', 'ands', 'orr', 'orn', 'eor', 'eon', 'bic', 'bics',
+    'lsl', 'lsr', 'asr', 'ror',
+    'mul', 'madd', 'msub', 'mneg', 'umull', 'smull', 'umulh', 'smulh', 'udiv', 'sdiv',
+    'mov', 'movz', 'movn', 'mvn', 'neg', 'negs',
+    'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm',
+    'sbfx', 'ubfx', 'sxtb', 'sxth', 'sxtw', 'uxtb', 'uxth',
+    'rbit', 'rev', 'rev16', 'rev32', 'clz', 'cls',
+    'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'ldrsw',
+    'ldur', 'ldurb', 'ldurh', 'ldursb', 'ldursh', 'ldursw',
+    'ldar', 'ldarb', 'ldarh',
+    'fmov', 'scvtf', 'ucvtf', 'fcvtzs', 'fcvtzu', 'fcvtms', 'fcvtps', 'fcvtns', 'fcvtas',
+    'umov', 'smov', 'dup', 'ins',
+}
+X18_DST1_PARTIAL = {'movk', 'bfi', 'bfxil', 'bfm', 'extr'}
+X18_DST2_FULL = {'ldp', 'ldnp'}
+_RE_X18 = re.compile(r'\b[xw]18\b')
+_RE_BRK_X18 = re.compile(r'\[\s*x18\b')
+
+def x18_rw(ins):
+    """Conservatively classify whether ins (reads_x18, writes_x18) by ARM64 mnemonic and operand roles."""
+    m = ins.mnemonic
+    op = ins.op_str
+    wb = bool(ins.writeback) or ']!' in op or '],' in op
+    if m in X18_NO_WRITE:
+        if wb and _RE_BRK_X18.search(op): return True, True
+        return True, False
+    if m in X18_DST1_FULL:
+        dst, sep, rest = op.partition(',')
+        if not sep: return True, True
+        if wb and _RE_BRK_X18.search(rest): return True, True
+        writes = dst.strip() in ('x18', 'w18')
+        reads = bool(_RE_X18.search(rest))
+        if not writes:
+            _, cap_w = regset(ins)
+            if 'x18' in cap_w or 'w18' in cap_w: writes = True
+        return reads, writes
+    if m in X18_DST1_PARTIAL:
+        dst, sep, rest = op.partition(',')
+        if not sep: return True, True
+        writes = dst.strip() in ('x18', 'w18')
+        reads = writes or bool(_RE_X18.search(rest))
+        return reads, writes
+    if m in X18_DST2_FULL:
+        pre, sep, mem = op.partition('[')
+        if not sep: return True, True
+        d1, sep2, d2 = pre.rstrip(', ').partition(',')
+        if not sep2: return True, True
+        if wb and _RE_X18.search(mem): return True, True
+        writes = d1.strip() in ('x18', 'w18') or d2.strip() in ('x18', 'w18')
+        reads = bool(_RE_X18.search(mem))
+        return reads, writes
+    return True, True
+
+def dead_temps(at, by_address, function_end, exclude, budget=48):
+    """Sorted dead AAPCS64 temporary registers in x9..x17 after `at` (excluding `exclude`)."""
+    rem = budget
+    def dead_after(pc, pending):
+        nonlocal rem
+        if not pending or rem == 0 or pc >= function_end or (ins := by_address.get(pc)) is None: return set()
+        rem -= 1
+        m = ins.mnemonic
+        if m == 'ret' and not ins.op_str: return pending
+        if m == 'b': return dead_after(ins.operands[-1].imm, pending)
+        if m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            pending = pending - regs_in(ins)
+            return dead_after(pc + 4, pending) & dead_after(ins.operands[-1].imm, pending)
+        if m not in SELECT_WRITES and m not in SELECT_READS: return set()
+        dead = set()
+        if m in SELECT_WRITES and not ins.writeback:
+            dst, _, sources = ins.op_str.partition(',')
+            dst_n = num(dst)
+            if dst_n in pending:
+                reads, _ = regset(ins)
+                if not any(num(name) == dst_n for name in reads | set(re.findall(r'\b[xw]\d+\b', sources))):
+                    dead.add(dst_n)
+        return dead | dead_after(pc + 4, pending - regs_in(ins))
+    return sorted(dead_after(at + 4, set(range(9, 18)) - exclude))
+
+def site_plain_run(ins_list, dead=()):
+    """Emit one trampoline for 1+ consecutive plain x18 instructions, pruning dead K18 load/store and using proven dead temps to avoid red-zone spills."""
+    used = set()
+    for ins in ins_list: used |= regs_in(ins)
+    dlt = sp_delta(ins_list[0]) if len(ins_list) == 1 else 0
+    assert dlt == 0 or dlt >= -96, f'sp delta {dlt} at {ins_list[0].address:x}'
+    # Single-instruction fast path: mov xD/wD, x18/w18 (D != 18, 31) needs only 1 scratch register T.
+    if len(ins_list) == 1 and dlt == 0:
+        w0 = struct.unpack('<I', ins_list[0].bytes)[0]
+        if (w0 & 0x7FFFFFE0) == 0x2A1203E0 and (w0 & 31) not in (18, 31):
+            rd = w0 & 31; wide = bool(w0 >> 31)
+            dead_ok = [r for r in dead if r != rd]
+            start = here()
+            if dead_ok:
+                T = dead_ok[0]
+                emit(MRS_TPIDRRO(rd)); emit_slot_addr(rd, T, 'K18')
+                emit(LDRX(rd, rd) if wide else (0xB9400000 | (rd << 5) | rd))
+                emit(BX(here(), ins_list[0].address + 4))
+                return start, 'mov_dead'
+            T = 16 if rd != 16 else 17
+            emit(STUR(T, 31, -16)); emit(MRS_TPIDRRO(rd)); emit_slot_addr(rd, T, 'K18')
+            emit(LDRX(rd, rd) if wide else (0xB9400000 | (rd << 5) | rd))
+            emit(LDUR(T, 31, -16)); emit(BX(here(), ins_list[0].address + 4))
+            return start, 'mov_spill1'
+    # Classify run-level K18 liveness: skip initial load if written before any read, skip final store if never written.
+    run_reads = False
+    run_writes = False
+    for ins in ins_list:
+        r, w = x18_rw(ins)
+        if r and not run_writes: run_reads = True
+        if w: run_writes = True
+    dead_ok = [r for r in dead if r not in used]
     start = here()
-    emit(STP(S, T, 31, save)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18'); emit(LDRX(S, T))
-    emit(subst(ins, S))
-    emit(STRX(S, T))                 # Always write back: capstone can miss reporting a write (the adds w18 instance)
-    emit(LDP(S, T, 31, save - dlt)); emit(BX(here(), ins.address + 4))
-    return start
+    if len(dead_ok) >= 2:
+        S, T = dead_ok[0], dead_ok[1]
+        spill = 0
+    elif len(dead_ok) == 1 and dlt == 0:
+        T = dead_ok[0]
+        (S,) = pick(used | {T}, 1)
+        spill = 1
+        emit(STUR(S, 31, -16))
+    else:
+        S, T = pick(used)
+        save = -16 if dlt == 0 else -112
+        spill = 2
+        emit(STP(S, T, 31, save))
+    emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')
+    if run_reads: emit(LDRX(S, T))
+    for ins in ins_list: emit(subst(ins, S))
+    if run_writes: emit(STRX(S, T))
+    if spill == 1: emit(LDUR(S, 31, -16))
+    elif spill == 2: emit(LDP(S, T, 31, (-16 if dlt == 0 else -112) - dlt))
+    emit(BX(here(), ins_list[-1].address + 4))
+    return start, (run_reads, run_writes, spill)
+
+def site_plain(ins, dead=()):
+    st, _ = site_plain_run([ins], dead)
+    return st
 
 def select_x18(ins):
     """A CSEL with one guest x18 source and a normal register destination."""
@@ -570,10 +705,18 @@ def site_cond(ins):
     emit(LDP(S, T, 31, -16)); emit(BX(here(), tgt))
     return start
 
-def site_pcrel(ins):
+def site_pcrel(ins, dead=()):
     tgt = ins.operands[1].imm
-    S, T = pick(set())
+    dead_ok = list(dead)
     start = here()
+    if len(dead_ok) >= 2:
+        S, T = dead_ok[0], dead_ok[1]
+        emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')
+        pc = here(); emit(ADRP(S, pc, tgt))
+        if ins.mnemonic == 'adr': emit(ADDI(S, S, tgt & 0xFFF))
+        emit(STRX(S, T)); emit(BX(here(), ins.address + 4))
+        return start
+    S, T = pick(set())
     emit(STP(S, T, 31, -16)); emit(MRS_TPIDRRO(T)); emit_slot_addr(T, S, 'K18')   # S first serves as a temporary for the key page offset; the next instruction then loads the target value
     pc = here(); emit(ADRP(S, pc, tgt))
     if ins.mnemonic == 'adr': emit(ADDI(S, S, tgt & 0xFFF))
@@ -646,12 +789,16 @@ def site_slot_copy(ins, src, dst):
     emit(BX(here(), ins.address + 4))
     return start
 
-def site_sysreg_read(ins, kind):
+def site_sysreg_read(ins, kind, dead=None):
     """mrs xN, tpidr_el0 / tpidrro_el0 → xN = thread slot value."""
     N = ins.bytes[0] & 31
     if N == 18: return site_slot_copy(ins, kind, 'K18')
-    tmp = 16 if N != 16 else 17
     start = here()
+    if dead is not None and dead != N:
+        emit(MRS_TPIDRRO(N)); emit_slot_addr(N, dead, kind); emit(LDRX(N, N))
+        emit(BX(here(), ins.address + 4))
+        return start
+    tmp = 16 if N != 16 else 17
     emit(STUR(tmp, 31, -16)); emit(MRS_TPIDRRO(N)); emit_slot_addr(N, tmp, kind); emit(LDRX(N, N)); emit(LDUR(tmp, 31, -16))   # tmp is saved by borrowing the red zone
     emit(BX(here(), ins.address + 4))
     return start
@@ -1367,6 +1514,9 @@ def half_pads(fa, fb, insl, at, base):
     if not tgt or any(t < base or (t - base) % 4 for t in tgt): return None
     return max(t - base for t in tgt) // 4 + 1
 selects = {}
+dead_by_addr = {}
+fuse_ok_fns = set()
+local_targets = set()
 function_ends = dict(nso_code.fde_ranges(IMG))
 for fa, fb in funcs:
     insl = disasm_fn(fa, fb)
@@ -1375,12 +1525,23 @@ for fa, fb in funcs:
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
         if any(x.mnemonic == 'b' for x in wseg): newly_accepted.add(wseg[0].address)
+    in_fde = fa in function_ends and function_ends[fa] <= fb
+    has_br = False
     for j, ins in enumerate(insl):
-        if ins.mnemonic == 'csel' and fa in function_ends and ins.address < function_ends[fa] <= fb and ins.address not in done:
-            if args := select_x18(ins):
+        if ins.mnemonic == 'br': has_br = True
+        if ins.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or ins.mnemonic.startswith('b.'):
+            local_targets.add(ins.operands[-1].imm)
+        if in_fde and ins.address < function_ends[fa] and ins.address not in done and ins.address in kinds:
+            kk = kinds[ins.address][0]
+            if ins.mnemonic == 'csel':
+                if args := select_x18(ins):
+                    if by_address is None: by_address = {p.address: p for p in insl}
+                    temp = select_scratch(ins.address, by_address, function_ends[fa], args[0])
+                    if temp is not None: selects[ins.address] = args, temp
+            if kk in ('x18', 'tpidr_r', 'tpidrro_r'):
                 if by_address is None: by_address = {p.address: p for p in insl}
-                temp = select_scratch(ins.address, by_address, function_ends[fa], args[0])
-                if temp is not None: selects[ins.address] = args, temp
+                dt = dead_temps(ins.address, by_address, function_ends[fa], set())
+                if dt: dead_by_addr[ins.address] = tuple(dt)
         if ins.mnemonic == 'br' and ins.op_str == 'x18':
             base = width = None
             # 16 instructions back, as for the offset-table form: Hades main+0x1135d0 has six vector moves between the add and the br, which put its adr x18 nine back
@@ -1403,6 +1564,7 @@ for fa, fb in funcs:
                 assert tgt, f'jump table {ins.address:x}: {why}'
                 tabjumps[ins.address] = tgt; continue
             jumps[ins.address] = (base, width)
+    if in_fde and not has_br: fuse_ok_fns.add((fa, fb))
     # No jump may land in the middle of a window, except a retry block's branch onto the window's store-exclusive (retry_block), which gets a copy of its own
     inwin = {x.address for wseg in ws for x in wseg}; heads = {wseg[0].address for wseg in ws}
     rmid = set()
@@ -1484,6 +1646,40 @@ if GAP:
         print(f'{NAME}: {len(gap_sites)} sites in the branch gap, split at {SPLIT:#x} ({front_holes} front and {back_holes} back padding words)', flush=True)
 
 
+# Collect every potential branch / exception / jump-table target so consecutive plain x18 run fusion never merges across an entry point.
+def all_branch_targets():
+    mark = bytearray(256)
+    for hi in range(256):
+        if hi == 0x54 or (hi & 0x7E) in (0x34, 0x36) or (hi & 0x7C) == 0x14: mark[hi] = 1
+    mark = bytes(mark)
+    tgts = set(local_targets) | fde_starts
+    for lp_set in nso_code.landing_pads(IMG).values(): tgts.update(lp_set)
+    for tgt in tabjumps.values(): tgts |= set(tgt)
+    for b, c in jumps.values(): tgts.update(range(b, b + 4 * c, 4))
+    for start, end in CODE_RANGES:
+        n = (end - start) // 4
+        if n <= 0: continue
+        data = bytes(IMG[start:start + 4 * n]); words = memoryview(data).cast('I')
+        for m_ in re.finditer(b'\x01', data[3::4].translate(mark)):
+            i = m_.start(); w = words[i]; t = w >> 24
+            if t == 0x54:
+                if w & 0x10: continue
+                d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
+            elif t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
+            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
+            else: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
+            tgts.add(start + 4 * i + 4 * d)
+    return tgts
+
+no_fuse_targets = all_branch_targets()
+
+def is_plain_x18(a, ins):
+    m = ins.mnemonic
+    if m in ('br', 'blr', 'cbz', 'cbnz', 'tbz', 'tbnz', 'adr', 'adrp', 'ret', 'b', 'bl'): return False
+    if m == 'ldr' and '[' not in ins.op_str: return False
+    if re.match(r'(sp|wsp),', ins.op_str) or casp_pair18(ins) or a in selects: return False
+    return True
+
 def put_branch(at, to): struct.pack_into('<I', IMG, at, BX(at, to))
 for wseg in windows:
     use_area(wseg[0].address); st, lo, hi = site_window(wseg); stat('window'); put_branch(lo, st)
@@ -1499,15 +1695,41 @@ for a in sorted(kinds):
         if m == 'br' and a in tailcalls: st = site_br_call(ins); stat('br_call')
         elif m == 'br': st = site_br_tab(ins, tabjumps[a]) if a in tabjumps else site_br(ins, *jumps[a]); stat('br')
         elif m in ('cbz', 'cbnz', 'tbz', 'tbnz'): st = site_cond(ins); stat('cond')
-        elif m in ('adr', 'adrp'): st = site_pcrel(ins); stat('pcrel')
+        elif m in ('adr', 'adrp'): st = site_pcrel(ins, dead_by_addr.get(a, ())); stat('pcrel')
         elif m == 'blr': st = site_blr(ins); stat('blr')
         elif re.match(r'(sp|wsp),', ins.op_str): st = site_sp(ins); stat('sp')
         elif casp_pair18(ins): st = site_casp(ins); stat('casp')
         elif a in selects: st = site_select(ins, *selects[a]); stat('select')
         elif m in ('ret', 'b', 'bl') or (m == 'ldr' and '[' not in ins.op_str): raise RuntimeError(f'{a:x} {m} {ins.op_str}')
-        else: st = site_plain(ins); stat('plain')
-    elif k == 'tpidr_r': st = site_sysreg_read(ins, 'KTLS'); stat(k)
-    elif k == 'tpidrro_r': st = site_sysreg_read(ins, 'KTLR'); stat(k)
+        else:
+            run = [ins]
+            fn = range_of(a)
+            if fn in fuse_ok_fns and sp_delta(ins) == 0:
+                fend = function_ends[fn[0]]
+                used = set(regs_in(ins))
+                nxt = a + 4
+                while len(run) < 16 and nxt < fend and nxt in kinds and nxt not in done and nxt not in no_fuse_targets and kinds[nxt][0] == 'x18':
+                    if TWO and (a < SPLIT) != (nxt < SPLIT): break
+                    nins = dis(struct.unpack_from('<I', IMG, nxt)[0], nxt)
+                    if not is_plain_x18(nxt, nins) or sp_delta(nins) != 0: break
+                    u2 = used | regs_in(nins)
+                    if len([r for r in range(18) if r not in u2]) < 2: break
+                    run.append(nins); used = u2; nxt += 4
+            st, info = site_plain_run(run, dead_by_addr.get(run[-1].address, ()))
+            stat('plain')
+            if len(run) > 1:
+                stat('plain_fused')
+                for r_ins in run[1:]:
+                    done.add(r_ins.address)
+                    struct.pack_into('<I', IMG, r_ins.address, BRK(0x18))
+    elif k == 'tpidr_r':
+        N = ins.bytes[0] & 31
+        dt = next((r for r in dead_by_addr.get(a, ()) if r != N), None)
+        st = site_sysreg_read(ins, 'KTLS', dt); stat(k)
+    elif k == 'tpidrro_r':
+        N = ins.bytes[0] & 31
+        dt = next((r for r in dead_by_addr.get(a, ()) if r != N), None)
+        st = site_sysreg_read(ins, 'KTLR', dt); stat(k)
     elif k == 'tpidr_w': st = site_tpidr_write(ins); stat(k)
     elif k == 'svc': st = site_gate(ins, 'svc', arg); stat(k)
     elif k in ('cntpct', 'cntvct'): st = site_gate(ins, k, arg); stat(k)
