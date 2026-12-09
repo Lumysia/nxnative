@@ -221,6 +221,48 @@ int main(void) { @autoreleasepool {
     g_geo_mesh.on = 0; g_geo_mesh.lean = nil;
     rp_end();
 
+    // Pass 9 (relaxed): vertex shader sampling an aliased slot texture on a dirty heap flushes MTLStageAll,
+    // even after a fragment-only flush already cleared g_ad in the same pass.
+    ad_clear(); ad_note(d1);
+    S.tex_base = 64;
+    reg_view(64 + 5, t2_view);
+    S.tex[1][0] = 5;
+    S.tex[0][0] = 5;
+    NvProg *p_vs_tex = [NvProg new]; NvShader *vs_tex = [NvShader new]; vs_tex->stage = 0;
+    vs_tex->rf.nb = 1; vs_tex->rf.b[0].kind = NVN_RB_TEX; vs_tex->rf.b[0].reg = 0;
+    p_vs_tex->sh[0] = vs_tex;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    mid0 = g_ad_mid; uint64_t midv0 = g_ad_mid_v;
+    ad_draw(p_tex);
+    CHECK("Fragment-only flush keeps g_ad_vflushed == 0 and g_adv dirty", g_ad_flushed == 1 && g_ad_vflushed == 0 && g_adv_n == 1);
+    ad_draw(p_vs_tex);
+    CHECK("Vertex shader aliased slot texture triggers pre-fragment full flush", g_ad_mid == mid0 + 2 && g_ad_mid_v == midv0 + 1 && g_ad_vflushed == 1 && g_adv_n == 0);
+    rp_end();
+
+    // Pass 10 (relaxed): vertex shader reading an unnamed texture handle on a dirty heap triggers pre-fragment full flush.
+    ad_clear(); ad_note(d1);
+    NvProg *p_vs_bl = [NvProg new]; NvShader *vs_bl = [NvShader new]; vs_bl->stage = 0;
+    vs_bl->rf.nb = 1; vs_bl->rf.b[0].kind = NVN_RB_TEXH; vs_bl->rf.b[0].reg = 0;
+    p_vs_bl->sh[0] = vs_bl;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    midbl0 = g_ad_mid_bl; midv0 = g_ad_mid_v;
+    ad_draw(p_vs_bl);
+    CHECK("Vertex shader unnamed texture read triggers pre-fragment full flush", g_ad_mid_bl == midbl0 + 1 && g_ad_mid_v == midv0 + 1 && g_ad_vflushed == 1 && g_ad_flushed == 1);
+    rp_end();
+
+    // Pass 11 (relaxed): vertex shader sampling the SAME texture (not aliased) needs no pre-fragment flush.
+    ad_clear(); ad_note(d1);
+    reg_view(64 + 6, t1_view);
+    S.tex[0][0] = 6;
+    g_stat_pass++;
+    g_enc = enc_r_begin_pass(d_own);
+    midv0 = g_ad_mid_v;
+    ad_draw(p_vs_tex);
+    CHECK("Vertex shader reading same texture on dirty heap skips pre-fragment flush", g_ad_mid_v == midv0 && g_ad_vflushed == 0);
+    rp_end();
+
     mtl_sub_commit();
     mtl_finish();
     atomic_fetch_sub(&g_image_heap_n, 1);
