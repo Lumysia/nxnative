@@ -230,7 +230,7 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     state_op(OP_BIND_PROGRAM, &bpA);
     draw_(&tri, NULL);
     CHECK(g_enc != nil, "render pass opened");
-    CHECK(prA->pso_c_ps != NULL && prA->pso_c_pass == g_pass.serial && prA->pso_c_stgen == g_pso_st_sgen && prA->pso_c_flags == 0, "prA populated pso_c_* cache");
+    CHECK(prA->pso_c[0].ps != NULL && prA->pso_c[0].fmt_id == g_pass.fmt_id && prA->pso_c[0].flags == 0, "prA populated pso_c[0] cache");
     CHECK(g_ed_dirty == 0 && (g_ed.ok & ED_ALL_DYN) == ED_ALL_DYN, "draw_ initialized all dynamic state and cleared g_ed_dirty");
     CHECK(g_ed.bias[0] == 0.0f && g_ed.clip == 1 && g_ed.pos_far == 0, "prA has no pos_far bias");
 
@@ -239,7 +239,7 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     state_op(OP_BIND_PROGRAM, &bpB);
     CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0, "OP_BIND_PROGRAM does not bump g_pso_st_sgen or g_mpso_sgen");
     draw_(&tri, NULL);
-    CHECK(prB->pso_c_ps != NULL && prB->pso_c_ps != prA->pso_c_ps && prB->pso_c_stgen == stgen0, "prB cached distinct PSO at same stgen");
+    CHECK(prB->pso_c[0].ps != NULL && prB->pso_c[0].ps != prA->pso_c[0].ps && prB->pso_c[0].fmt_id == g_pass.fmt_id, "prB cached distinct PSO at same fmt_id");
     CHECK(g_ed.pos_far == 1 && g_ed.bias[0] == 16.0f && g_ed.clip == 0, "pos_far mismatch applied 16-unit depth bias and disabled depth clip");
 
     // 3. Reversing depth range clears pos_far bias via ED_VP | ED_BIAS | ED_CLIP.
@@ -305,12 +305,12 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     draw_(&tri, NULL);
     CHECK((g_ed.ok & ED_ALL_DYN) == ED_ALL_DYN && g_ed.sc.width == 2 && g_ed.sref == 0x5a, "draw after clear_color_tri re-applied dynamic state");
 
-    // 9. early_read_only and border flip pso_c_flags and invalidate per-program PSO cache without bumping g_pso_st_sgen.
+    // 9. early_read_only and border flip pso_c[0].flags and populate the 2-slot MRU cache without bumping g_pso_st_sgen.
     state_op(OP_BIND_PROGRAM, &bpB);
     draw_(&tri, NULL);
-    void *psB_base = prB->pso_c_ps;
-    CHECK(prB->pso_c_flags == 0, "prB starts with border=0, early_read_only=0, pm_off=0");
-    // Enable depth test (read-only: dt=1, dw=0, df=LESS, st=0) -> early_read_only becomes 1 (pso_c_flags bit 1).
+    void *psB_base = prB->pso_c[0].ps;
+    CHECK(prB->pso_c[0].flags == 0, "prB starts with border=0, early_read_only=0, pm_off=0");
+    // Enable depth test (read-only: dt=1, dw=0, df=LESS, st=0) -> early_read_only becomes 1 (flags bit 1).
     p_bind_state st_ds = {.kind = 5};
     ds_st ds_ro = {.dt = 1, .dw = 0, .df = NVN_DEPTH_FUNC_LESS, .st = 0, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1};
     memcpy(st_ds.bytes, &ds_ro, sizeof ds_ro);
@@ -318,17 +318,19 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     state_op(OP_BIND_STATE, &st_ds);
     CHECK(g_pso_st_sgen == stgen1, "OP_BIND_STATE(ds) does not bump g_pso_st_sgen");
     draw_(&tri, NULL);
-    CHECK(prB->pso_c_flags == 2 && prB->pso_c_ps != psB_base, "early_read_only flipped pso_c_flags bit 1 and selected early_fn PSO");
-    // Bind custom-border sampler (sid=2) -> border becomes 1 (pso_c_flags bit 0) and border_need memo updates.
+    CHECK(prB->pso_c[0].flags == 2 && prB->pso_c[0].ps != psB_base && prB->pso_c[1].ps == psB_base, "early_read_only flipped flags bit 1, selected early_fn PSO, and retained base in slot 1");
+    // Bind custom-border sampler (sid=2) -> border becomes 1 (flags bit 0) and border_need memo updates.
     CHECK(border_need(fsb, 1) == 0, "border_need cached 0 for clamp-to-edge sampler");
     state_op(OP_BIND_SAMP, &bs2);
     CHECK(border_need(fsb, 1) == 1, "OP_BIND_SAMP invalidated border_need memo and detected border twin");
-    void *psB_early = prB->pso_c_ps;
+    void *psB_early = prB->pso_c[0].ps;
     draw_(&tri, NULL);
-    CHECK(prB->pso_c_flags == 3 && prB->pso_c_ps != psB_early, "border twin flipped pso_c_flags bit 0 and selected border PSO");
-    // Re-registering sampler 2 in-place to clamp-to-edge invalidates border_need via g_reg_gen.
+    CHECK(prB->pso_c[0].flags == 3 && prB->pso_c[0].ps != psB_early && prB->pso_c[1].ps == psB_early, "border twin flipped flags bit 0, selected border PSO, and retained early in slot 1");
+    // Re-registering sampler 2 in-place to clamp-to-edge invalidates border_need via g_reg_gen; next draw hits slot 1 MRU and promotes psB_early back to slot 0.
     mtl_reg_samp(2, &sp_norm);
     CHECK(border_need(fsb, 1) == 0, "mtl_reg_samp invalidated border_need memo via g_reg_gen");
+    draw_(&tri, NULL);
+    CHECK(prB->pso_c[0].ps == psB_early && prB->pso_c[0].flags == 2 && prB->pso_c[1].flags == 3, "reverting sampler hit MRU slot 1 and promoted psB_early back to slot 0");
 
     // 10. OP_BIND_VATTR / OP_BIND_VSTREAM bump g_pso_st_sgen (not g_mpso_sgen), g_vattr_gen / g_vstream_gen, and invalidate vs_streams & vconv_bind.
     uint64_t stgen2 = g_pso_st_sgen, mgen2 = g_mpso_sgen, vagen0 = g_vattr_gen, vsgen0 = g_vstream_gen;

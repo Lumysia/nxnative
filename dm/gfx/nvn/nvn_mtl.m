@@ -8866,8 +8866,20 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 }
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
-static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered;
+static struct { uint32_t cfmt[8], dfmt, sfmt, samples, fmt_id; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered;
     const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+typedef struct { uint32_t cfmt[8], dfmt, sfmt, samples; } pso_fmt_key;
+static nvn_hmap g_pfmt_map = {.klen = sizeof(pso_fmt_key)};
+static pso_fmt_key g_pfmt_last; static uint32_t g_pfmt_last_id, g_pfmt_seq;
+static uint32_t pso_fmt_id_get(void) {
+    pso_fmt_key fk;
+    memcpy(fk.cfmt, g_pass.cfmt, sizeof fk.cfmt); fk.dfmt = g_pass.dfmt; fk.sfmt = g_pass.sfmt; fk.samples = g_pass.samples;
+    if (g_pfmt_last_id && !memcmp(&fk, &g_pfmt_last, sizeof fk)) return g_pfmt_last_id;
+    uintptr_t id = (uintptr_t)nvn_hm_get(&g_pfmt_map, &fk);
+    if (!id) { id = ++g_pfmt_seq; nvn_hm_put(&g_pfmt_map, &fk, (void *)id); }
+    g_pfmt_last = fk; g_pfmt_last_id = (uint32_t)id;
+    return (uint32_t)id;
+}
 static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
 // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
 // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
@@ -9991,6 +10003,7 @@ static void *rp_begin_ex_(int clear_only) {
         PD("J pass=%llu depth-stencil NVN=%#x view=%#x Metal=%u/%u use=%d/%d mode=%d", g_stat_pass + 1, R.rt.depth ? R.rt.depth->d.format : 0,
            R.rt.has_dview && R.rt.dview.set_format ? R.rt.dview.format : 0, g_pass.dfmt, g_pass.sfmt, g_pass.hd, g_pass.hs, clear_only);
         if (dt || stt) g_pass.samples = (uint32_t)(dt ? dt : stt).sampleCount;
+        g_pass.fmt_id = pso_fmt_id_get();
         pass_dims(pd, (NSUInteger)R.rt.n, &g_pass.tw, &g_pass.th);
         g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = ED_DBND; g_ed.dbnd[0] = 0; g_ed.dbnd[1] = 1; g_ed_dirty = ED_ALL_DYN;   // the new encoder starts with the depth bounds test off
         g_pass_fb_bar = g_fb_bar; g_rt_sub_ever = 0;
@@ -10426,7 +10439,8 @@ typedef struct { int8_t fx[32]; uint8_t fbmask, lmap[8]; } bf_key;
 #include "nvn_feedback.h"
 @class NvRayProgram;
 enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+typedef struct { void *ps; uint32_t fmt_id, blend_id, vlayout_id; uint8_t flags; } pso_prog_slot;
+@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages; pso_prog_slot pso_c[2]; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c[2]: per-program 2-slot MRU pipeline cache keyed by interned (fmt_id, blend_id, vlayout_id, flags) across passes and frames   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
 @implementation NvProg @end
 // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
 @interface WarmItem : NSObject { @public int kind, pull; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
@@ -26518,6 +26532,37 @@ static void ad_draw(NvProg *pr) {
             g_ad_flushed = 1; ad_clear_frag(); if (g_ad_pd) ad_note_frag(g_ad_pd); } }   // the pass's own stores are still to come; pre-fragment dirty set stays until MTLStageAll
     if (lw) { g_ad_all = 1; g_adv_all = 1; }   // and its own writes stay in both sets past that flush (ad_clear emptied them)
 }
+typedef struct { uint32_t blend_en, alpha_func, logic_op, chmask, a2c, pad0; blend_st blend[8]; } pso_blend_key;
+static nvn_hmap g_pblend_map = {.klen = sizeof(pso_blend_key)};
+static pso_blend_key g_pblend_last; static uint32_t g_pblend_id, g_pblend_seq; static uint64_t g_pblend_sgen;
+static __attribute__((noinline)) uint32_t pso_blend_id_slow(void) {
+    pso_blend_key bk; memset(&bk, 0, sizeof bk);
+    bk.blend_en = S.color.blend_en; bk.alpha_func = S.color.alpha_func; bk.logic_op = S.color.logic_op;
+    bk.chmask = S.chmask.mask; bk.a2c = S.ms.a2c;
+    for (int i = 0; i < 8; i++) if (bk.blend_en >> i & 1) { bk.blend[i] = S.blend[i]; bk.blend[i].pad = 0; }
+    g_pblend_sgen = g_mpso_sgen;
+    if (g_pblend_id && !memcmp(&bk, &g_pblend_last, sizeof bk)) return g_pblend_id;
+    uintptr_t id = (uintptr_t)nvn_hm_get(&g_pblend_map, &bk);
+    if (!id) { id = ++g_pblend_seq; nvn_hm_put(&g_pblend_map, &bk, (void *)id); }
+    g_pblend_last = bk; g_pblend_id = (uint32_t)id;
+    return (uint32_t)id;
+}
+typedef struct { uint32_t nattr, nstream; va_st attr[32]; vs_st stream[16]; } pso_vlay_key;
+static nvn_hmap g_pvlay_map = {.klen = sizeof(pso_vlay_key)};
+static pso_vlay_key g_pvlay_last; static uint32_t g_pvlay_id, g_pvlay_seq; static uint64_t g_pvlay_agen, g_pvlay_sgen;
+static __attribute__((noinline)) uint32_t pso_vlay_id_slow(void) {
+    pso_vlay_key vk; memset(&vk, 0, sizeof vk);
+    uint32_t na = S.nattr < 32 ? (uint32_t)S.nattr : 32u, ns = S.nstream < 16 ? (uint32_t)S.nstream : 16u;
+    vk.nattr = na; vk.nstream = ns;
+    if (na) memcpy(vk.attr, S.attr, na * sizeof(va_st));
+    if (ns) memcpy(vk.stream, S.stream, ns * sizeof(vs_st));
+    g_pvlay_agen = g_vattr_gen; g_pvlay_sgen = g_vstream_gen;
+    if (g_pvlay_id && !memcmp(&vk, &g_pvlay_last, sizeof vk)) return g_pvlay_id;
+    uintptr_t id = (uintptr_t)nvn_hm_get(&g_pvlay_map, &vk);
+    if (!id) { id = ++g_pvlay_seq; nvn_hm_put(&g_pvlay_map, &vk, (void *)id); }
+    g_pvlay_last = vk; g_pvlay_id = (uint32_t)id;
+    return (uint32_t)id;
+}
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
     draw_body(dw, di);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
@@ -26857,35 +26902,45 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3));
     static uint8_t cur_pso_flags;
     static unsigned cur_vbuf_bias;
-    static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
+    static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint32_t cur_ps_fmt; static int cur_ps_sm, cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
     if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; PSO_DIRTY(); }   // same-pass feedback read from the tile (fb_tile_plan)
     if (g_mtk.on) { cur_ps = mtk_pso(pr); cur_pull = 0; cur_pr = nil; if (!cur_ps) { g_mtk.miss = 1; return; } }   // a task / mesh draw (mesh_tasks_draw)
     else if (g_geo_mesh.on) {
-        static NvProg *mp_pr; static void *mp_fn, *mp_ps; static uint64_t mp_pass, mp_gen; static uint8_t mp_flags;
-        if (mp_ps && pr == mp_pr && (__bridge void *)g_geo_mesh.fn == mp_fn && mp_pass == g_pass.serial && mp_gen == g_mpso_sgen && mp_flags == pso_flags && pc_tp() == g_pc_rep_tp) {
+        static NvProg *mp_pr; static void *mp_fn, *mp_ps; static uint32_t mp_fmt; static uint64_t mp_gen; static uint8_t mp_flags;
+        if (mp_ps && pr == mp_pr && (__bridge void *)g_geo_mesh.fn == mp_fn && mp_fmt == g_pass.fmt_id && mp_gen == g_mpso_sgen && mp_flags == pso_flags && pc_tp() == g_pc_rep_tp) {
             cur_ps = g_geo_mesh.ps = (__bridge id<MTLRenderPipelineState>)mp_ps;
         } else {
-            cur_ps = geo_mesh_pso(pr); mp_ps = (__bridge void *)cur_ps; mp_pr = pr; mp_fn = (__bridge void *)g_geo_mesh.fn; mp_pass = g_pass.serial; mp_gen = g_mpso_sgen; mp_flags = pso_flags;
+            cur_ps = geo_mesh_pso(pr); mp_ps = (__bridge void *)cur_ps; mp_pr = pr; mp_fn = (__bridge void *)g_geo_mesh.fn; mp_fmt = g_pass.fmt_id; mp_gen = g_mpso_sgen; mp_flags = pso_flags;
         }
         cur_pull = 1; if (cur_pr) cur_pr = nil; if (!cur_ps) { g_geo_mesh.miss = 1; return; } }   // a mesh draw (geo_mesh_draw): pulls its streams; the next draw fetches its own pipeline; none yet: the compute path draws
     else if (g_wl.on) { cur_ps = wl_pso(pr); cur_pull = 1; cur_pr = nil; if (!cur_ps) { g_wl.miss = 1; return; } }   // a wide line drawn as quads (nvn_wline.inc): pulls its streams; the next draw fetches its own pipeline
     else if (g_fsp_pass) { cur_ps = nil; for (int i = 0; i < g_fsp_n && !cur_ps; i++) cur_ps = g_fsp_ps[i]; cur_pull = 0; cur_pr = nil; g_pso_dirty = 1; }   // a face-split draw: its pipelines (fsp_encode); the next draw fetches its own
-    else if (g_pso_dirty || pr != cur_pr || cur_ps_pass != g_pass.serial || pso_flags != cur_pso_flags || cur_vbuf_bias != vbuf_bias) {
+    else if (g_pso_dirty || pr != cur_pr || cur_ps_fmt != g_pass.fmt_id || cur_ps_sm != g_sm_pass || pso_flags != cur_pso_flags || cur_vbuf_bias != vbuf_bias || __builtin_expect(ms_on(), 0)) {
         cur_vbuf_bias = vbuf_bias;
-        if (__builtin_expect(pc_tp() == g_pc_rep_tp && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && !ms_on() &&
-                             pr->pso_c_ps && pr->pso_c_stgen == g_pso_st_sgen && pr->pso_c_pass == g_pass.serial && pr->pso_c_flags == pso_flags, 1)) {
-            cur_ps = (__bridge id<MTLRenderPipelineState>)pr->pso_c_ps; cur_pull = 0; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = 0;
-        } else {
-            g_pso_amp = g_sm_pass; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
-            if (cur_ps && !cur_pull && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && !ms_on() && pc_tp() == g_pc_rep_tp) {
-                pr->pso_c_ps = (__bridge void *)cur_ps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
+        if (__builtin_expect(pc_tp() == g_pc_rep_tp && !vbuf_bias && !S.rast_discard && !g_sm_pass && !g_pso_lmap && !ms_on(), 1)) {
+            uint32_t fid = g_pass.fmt_id;
+            uint32_t bid = g_pblend_sgen == g_mpso_sgen ? g_pblend_id : pso_blend_id_slow();
+            uint32_t vid = (pr->sh[0] && pr->sh[0]->rf.nv) ? ((g_pvlay_agen == g_vattr_gen && g_pvlay_sgen == g_vstream_gen) ? g_pvlay_id : pso_vlay_id_slow()) : 0u;
+            if (pr->pso_c[0].ps && pr->pso_c[0].fmt_id == fid && pr->pso_c[0].blend_id == bid && pr->pso_c[0].vlayout_id == vid && pr->pso_c[0].flags == pso_flags) {
+                cur_ps = (__bridge id<MTLRenderPipelineState>)pr->pso_c[0].ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fid; cur_ps_sm = 0; cur_pso_flags = pso_flags; g_pso_dirty = 0;
+            } else if (pr->pso_c[1].ps && pr->pso_c[1].fmt_id == fid && pr->pso_c[1].blend_id == bid && pr->pso_c[1].vlayout_id == vid && pr->pso_c[1].flags == pso_flags) {
+                pso_prog_slot hit = pr->pso_c[1]; pr->pso_c[1] = pr->pso_c[0]; pr->pso_c[0] = hit;
+                cur_ps = (__bridge id<MTLRenderPipelineState>)hit.ps; cur_pull = 0; cur_pr = pr; cur_ps_fmt = fid; cur_ps_sm = 0; cur_pso_flags = pso_flags; g_pso_dirty = 0;
+            } else {
+                g_pso_amp = 0; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, 0); cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = fid; cur_ps_sm = 0; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
+                if (cur_ps && !cur_pull) {
+                    pr->pso_c[1] = pr->pso_c[0];
+                    pr->pso_c[0] = (pso_prog_slot){(__bridge void *)cur_ps, fid, bid, vid, pso_flags};
+                }
             }
+        } else {
+            g_pso_amp = g_sm_pass; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_pso_amp = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = g_pass.fmt_id; cur_ps_sm = g_sm_pass; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
         }
     }
     if (!cur_ps && g_sm_pass) {   // a draw whose amplified pipeline is not built yet (sm_amp_get queued it): the slice-merged pass ends and the draw opens a pass of its own
         g_sm_nwait++; PD("M %llu slice-merged pass: no amplified pipeline yet for vertex %s fragment %s; split here", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
         rp_end(); en = (id)rp_begin_ex(0); if (!en) return;
-        cur_ps = pso_get(pr, nil); cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull; }
+        cur_ps = pso_get(pr, nil); cur_pull = g_pso_pull; cur_pr = pr; cur_ps_fmt = g_pass.fmt_id; cur_ps_sm = 0; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull; }
     uint32_t raster_mask = draw_color_writes(pr);   // Capture the physical mapping before resetting the merged pipeline state.
     uint8_t lm_copy[8]; const uint8_t *draw_lmap = g_pso_lmap ? memcpy(lm_copy, g_pso_lmap, sizeof lm_copy) : NULL;   // the same for the blend words (bz_bind, below)
     if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); PSO_DIRTY(); }   // The next draw fetches again according to its own situation
@@ -26894,14 +26949,15 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
     if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
         MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
-    static __unsafe_unretained id<MTLDepthStencilState> cur_ds; static uint64_t cur_ds_pass;
+    static __unsafe_unretained id<MTLDepthStencilState> cur_ds; static int cur_ds_hs = -1;
     // Diagnostic DM_NVN_DEPTHOVR=fragment shader key prefix,...: those draws compare depth with ALWAYS, which tells "the depth test rejects every fragment" from "nothing rasterizes" (with DM_NVN_HILITE); unset = unchanged
     static char dko[8][24]; static int ndko = -1;
     if (ndko < 0) { ndko = 0; const char *e = getenv("DM_NVN_DEPTHOVR");
         for (const char *q = e; q && *q && ndko < 8; q = strchr(q, ',') ? strchr(q, ',') + 1 : q + strlen(q)) { size_t n = strcspn(q, ","); if (n > 23) n = 23; memcpy(dko[ndko], q, n); dko[ndko++][n] = 0; } }
+    int pass_hs = (g_pass.hd ? 1 : 0) | (g_pass.hs ? 2 : 0);
     if (ndko) { int ovr = 0; for (int i = 0; i < ndko && pr->sh[1]; i++) ovr |= !strncmp(pr->sh[1]->key, dko[i], strlen(dko[i]));
-        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; cur_ds = dss_get(g_pass.hd, g_pass.hs); S.ds.df = df0; cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
-    else if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
+        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; cur_ds = dss_get(g_pass.hd, g_pass.hs); S.ds.df = df0; cur_ds_hs = -1; g_dss_dirty = 0; }
+    else if (g_dss_dirty || cur_ds_hs != pass_hs) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_hs = pass_hs; g_dss_dirty = 0; }
     if (cur_ds != g_enc_dss) { enc_r_dss(en, cur_ds); g_enc_dss = cur_ds; }
     NSUInteger tw = g_pass.tw, th = g_pass.th;
     {
