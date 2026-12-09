@@ -20,15 +20,126 @@ static const gob_segments g_segments[2] = {
     {{0, 64, 256, 320}, {0, 16, 32, 48, 128, 144, 160, 176}},
 };
 
-// Copy one row using constant-sized operations, leaving a short segment only at a clipped edge.
-static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64_t block, const uint16_t x[4], int to_linear) {
-    uint32_t nfull = bytes >> 4, tail = bytes & 15;
+// Unpack or pack one full 512-byte GOB (64 bytes x 8 rows) with constant offsets so all 4 cache lines stay L1-hot.
+static inline void gob_full_sw0_deswz(const uint8_t * __restrict g, uint8_t * __restrict l, size_t pitch) {
+    for (int k = 0; k < 4; k++) {
+        const uint8_t *gk = g + k * 64;
+        uint8_t *r0 = l + (size_t)(2 * k) * pitch;
+        uint8_t *r1 = r0 + pitch;
+        memcpy(r0,      gk,       16); memcpy(r0 + 16, gk + 32,  16);
+        memcpy(r0 + 32, gk + 256, 16); memcpy(r0 + 48, gk + 288, 16);
+        memcpy(r1,      gk + 16,  16); memcpy(r1 + 16, gk + 48,  16);
+        memcpy(r1 + 32, gk + 272, 16); memcpy(r1 + 48, gk + 304, 16);
+    }
+}
+static inline void gob_full_sw0_swz(uint8_t * __restrict g, const uint8_t * __restrict l, size_t pitch) {
+    for (int k = 0; k < 4; k++) {
+        uint8_t *gk = g + k * 64;
+        const uint8_t *r0 = l + (size_t)(2 * k) * pitch;
+        const uint8_t *r1 = r0 + pitch;
+        memcpy(gk,       r0,      16); memcpy(gk + 32,  r0 + 16, 16);
+        memcpy(gk + 256, r0 + 32, 16); memcpy(gk + 288, r0 + 48, 16);
+        memcpy(gk + 16,  r1,      16); memcpy(gk + 48,  r1 + 16, 16);
+        memcpy(gk + 272, r1 + 32, 16); memcpy(gk + 304, r1 + 48, 16);
+    }
+}
+static inline void gob_full_sw1_deswz(const uint8_t * __restrict g, uint8_t * __restrict l, size_t pitch) {
+    for (int r = 0; r < 4; r++) {
+        const uint8_t *gr = g + r * 16;
+        uint8_t *lr = l + (size_t)r * pitch;
+        memcpy(lr,      gr,       16); memcpy(lr + 16, gr + 64,  16);
+        memcpy(lr + 32, gr + 256, 16); memcpy(lr + 48, gr + 320, 16);
+    }
+    for (int r = 0; r < 4; r++) {
+        const uint8_t *gr = g + 128 + r * 16;
+        uint8_t *lr = l + (size_t)(r + 4) * pitch;
+        memcpy(lr,      gr,       16); memcpy(lr + 16, gr + 64,  16);
+        memcpy(lr + 32, gr + 256, 16); memcpy(lr + 48, gr + 320, 16);
+    }
+}
+static inline void gob_full_sw1_swz(uint8_t * __restrict g, const uint8_t * __restrict l, size_t pitch) {
+    for (int r = 0; r < 4; r++) {
+        uint8_t *gr = g + r * 16;
+        const uint8_t *lr = l + (size_t)r * pitch;
+        memcpy(gr,       lr,      16); memcpy(gr + 64,  lr + 16, 16);
+        memcpy(gr + 256, lr + 32, 16); memcpy(gr + 320, lr + 48, 16);
+    }
+    for (int r = 0; r < 4; r++) {
+        uint8_t *gr = g + 128 + r * 16;
+        const uint8_t *lr = l + (size_t)(r + 4) * pitch;
+        memcpy(gr,       lr,      16); memcpy(gr + 64,  lr + 16, 16);
+        memcpy(gr + 256, lr + 32, 16); memcpy(gr + 320, lr + 48, 16);
+    }
+}
+static inline void move_gob_partial(uint8_t *g, uint8_t *l, size_t pitch, uint32_t col_bytes, uint32_t n_rows,
+                                    const gob_segments *gob, int to_linear) {
+    uint32_t nfull = col_bytes >> 4, tail = col_bytes & 15u;
     if (to_linear) {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
-        if (tail) memcpy(lin + (nfull << 4), bl + (nfull >> 2) * block + x[nfull & 3], tail);
+        for (uint32_t r = 0; r < n_rows; r++) {
+            const uint8_t *gr = g + gob->y[r];
+            uint8_t *lr = l + (size_t)r * pitch;
+            for (uint32_t j = 0; j < nfull; j++) memcpy(lr + (j << 4), gr + gob->x[j], 16);
+            if (tail) memcpy(lr + (nfull << 4), gr + gob->x[nfull], tail);
+        }
     } else {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
-        if (tail) memcpy(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail);
+        for (uint32_t r = 0; r < n_rows; r++) {
+            uint8_t *gr = g + gob->y[r];
+            const uint8_t *lr = l + (size_t)r * pitch;
+            for (uint32_t j = 0; j < nfull; j++) memcpy(gr + gob->x[j], lr + (j << 4), 16);
+            if (tail) memcpy(gr + gob->x[nfull], lr + (nfull << 4), tail);
+        }
+    }
+}
+static void move_block_row(uint8_t *by_bl, uint8_t *by_lin, uint32_t row_bytes, uint32_t rows_in_blk,
+                           size_t pitch, uint64_t block, int sw2, int to_linear) {
+    const gob_segments *gob = &g_segments[sw2 != 0];
+    uint32_t full_gx = row_bytes >> 6, rem_x = row_bytes & 63u;
+    uint32_t gobs_y = (rows_in_blk + 7u) >> 3;
+    uint32_t full_gy = rows_in_blk >> 3;
+    if (to_linear) {
+        for (uint32_t gy = 0; gy < full_gy; gy++) {
+            uint8_t *row_bl = by_bl + (size_t)gy * 512;
+            uint8_t *row_lin = by_lin + (size_t)(gy << 3) * pitch;
+            if (!sw2) {
+                for (uint32_t gx = 0; gx < full_gx; gx++)
+                    gob_full_sw0_deswz(row_bl + (uint64_t)gx * block, row_lin + ((size_t)gx << 6), pitch);
+            } else {
+                for (uint32_t gx = 0; gx < full_gx; gx++)
+                    gob_full_sw1_deswz(row_bl + (uint64_t)gx * block, row_lin + ((size_t)gx << 6), pitch);
+            }
+            if (rem_x) move_gob_partial(row_bl + (uint64_t)full_gx * block, row_lin + ((size_t)full_gx << 6), pitch, rem_x, 8, gob, 1);
+        }
+    } else {
+        // Swizzle in 4-GOB horizontal strips so each 512-byte GOB is written whole without partial cache-line RFOs.
+        for (uint32_t gx0 = 0; gx0 < full_gx; gx0 += 4) {
+            uint32_t gx1 = gx0 + 4 < full_gx ? gx0 + 4 : full_gx;
+            for (uint32_t gy = 0; gy < full_gy; gy++) {
+                uint8_t *row_bl = by_bl + (size_t)gy * 512;
+                uint8_t *row_lin = by_lin + (size_t)(gy << 3) * pitch;
+                if (!sw2) {
+                    for (uint32_t gx = gx0; gx < gx1; gx++)
+                        gob_full_sw0_swz(row_bl + (uint64_t)gx * block, row_lin + ((size_t)gx << 6), pitch);
+                } else {
+                    for (uint32_t gx = gx0; gx < gx1; gx++)
+                        gob_full_sw1_swz(row_bl + (uint64_t)gx * block, row_lin + ((size_t)gx << 6), pitch);
+                }
+            }
+        }
+        if (rem_x) {
+            for (uint32_t gy = 0; gy < full_gy; gy++) {
+                uint8_t *row_bl = by_bl + (size_t)gy * 512 + (uint64_t)full_gx * block;
+                uint8_t *row_lin = by_lin + (size_t)(gy << 3) * pitch + ((size_t)full_gx << 6);
+                move_gob_partial(row_bl, row_lin, pitch, rem_x, 8, gob, 0);
+            }
+        }
+    }
+    if (full_gy < gobs_y) {
+        uint32_t rem_y = rows_in_blk - (full_gy << 3);
+        uint8_t *row_bl = by_bl + (size_t)full_gy * 512;
+        uint8_t *row_lin = by_lin + (size_t)(full_gy << 3) * pitch;
+        for (uint32_t gx = 0; gx < full_gx; gx++)
+            move_gob_partial(row_bl + (uint64_t)gx * block, row_lin + ((size_t)gx << 6), pitch, 64, rem_y, gob, to_linear);
+        if (rem_x) move_gob_partial(row_bl + (uint64_t)full_gx * block, row_lin + ((size_t)full_gx << 6), pitch, rem_x, rem_y, gob, to_linear);
     }
 }
 
@@ -68,16 +179,16 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     if (pitch < row_bytes || base < bl_at) return -1;
     bl += base - bl_at; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
     if (lb < row_bytes) lb = row_bytes;
-    // Slice and row offsets are shared by every segment in the row.
-    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
-    uint32_t bh = 1u << th, bd = 1u << td;
-    uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
+    int sw2 = nvn_gob_order(d) != 0;
+    uint32_t bh = 1u << th, bd = 1u << td, blk_rows = 8u * bh;
+    uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + blk_rows - 1) >> (3 + th);
     for (uint32_t z = 0; z < slices; z++) {
         uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
-        for (uint32_t y = 0; y < rows; y++) {
-            uint64_t p = (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + gob->y[y & 7];
-            uint8_t *row = lin + ((size_t)z * rows + y) * pitch;
-            move_bl_row(bl + zb + p, row, row_bytes, block, gob->x, to_linear);
+        uint8_t *slice_lin = lin + (size_t)z * rows * pitch;
+        for (uint64_t by = 0; by < blocks_y; by++) {
+            uint32_t y0 = (uint32_t)(by << (3 + th));
+            uint32_t n = rows - y0 < blk_rows ? rows - y0 : blk_rows;
+            move_block_row(bl + zb + by * gobs_x * block, slice_lin + (size_t)y0 * pitch, row_bytes, n, pitch, block, sw2, to_linear);
         }
     }
     return 0;
@@ -116,13 +227,10 @@ int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32
     if (x0 >= row_bytes || y0 >= rows) return 0;
     uint32_t w = row_bytes - x0 < trb ? row_bytes - x0 : trb, h = rows - y0 < trows ? rows - y0 : trows;
     if (pitch < w) return -1;
-    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
+    int sw2 = nvn_gob_order(d) != 0;
     uint64_t block = 512ull << th;
-    // The tile is one block row. Only the position within its GOB column varies with y.
-    for (uint32_t y = 0; y < h; y++) {
-        uint64_t offset = (uint64_t)(y >> 3) * 512 + gob->y[y & 7];
-        move_bl_row((uint8_t *)tile + offset, (uint8_t *)dst + (size_t)y * pitch, w, block, gob->x, 1);
-    }
+    // The tile is one block row. Unpack one 512-byte GOB (8 rows x 64 bytes) at a time.
+    move_block_row((uint8_t *)tile, (uint8_t *)dst, w, h, pitch, block, sw2, 1);
     *wb = w; *nrows = h;
     return 0;
 }
@@ -137,15 +245,12 @@ int nvn_deswizzle_tile_3d(const nvn_texdesc *d, unsigned level, uint32_t tx, uin
     if (x0 >= row_bytes || y0 >= rows || z0 >= slices) return 0;
     uint32_t w = row_bytes - x0 < trb ? row_bytes - x0 : trb, h = rows - y0 < trows ? rows - y0 : trows, nz = slices - z0 < bd ? slices - z0 : bd;
     if (pitch < w || image < (size_t)h * pitch) return -1;
-    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
+    int sw2 = nvn_gob_order(d) != 0;
     uint64_t block = 512ull << (th + td);
     for (uint32_t z = 0; z < nz; z++) {
         uint64_t zb = (uint64_t)z * bh * 512;
         uint8_t *slice = (uint8_t *)dst + (size_t)z * image;
-        for (uint32_t y = 0; y < h; y++) {
-            uint64_t offset = zb + (uint64_t)(y >> 3) * 512 + gob->y[y & 7];
-            move_bl_row((uint8_t *)tile + offset, slice + (size_t)y * pitch, w, block, gob->x, 1);
-        }
+        move_block_row((uint8_t *)tile + zb, slice, w, h, pitch, block, sw2, 1);
     }
     *wb = w; *nrows = h; *nslices = nz;
     return 0;
