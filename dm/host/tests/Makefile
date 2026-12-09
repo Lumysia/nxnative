@@ -114,6 +114,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_nro
 	$(B)/t_symbols
 	$(B)/t_gates
+	$(B)/t_gate_fast
 	$(B)/t_server_environment
 run: $(B)/t_nro
 run: $(B)/t_album
@@ -135,6 +136,12 @@ $(B)/t_gates: t_gates.c ../hle.c ../hle.h ../dm.h $(GAME_H) | $(B)
 .PHONY: gates
 gates: $(B)/t_gates
 	$(B)/t_gates
+run: $(B)/t_gate_fast
+$(B)/t_gate_fast: t_gate_fast.c ../entry.S ../hle.c ../hle_os.c ../thread.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_gate_fast.c ../entry.S ../hle.c ../hle_os.c ../thread.c
+.PHONY: gate-fast
+gate-fast: $(B)/t_gate_fast
+	$(B)/t_gate_fast
 run: $(B)/t_server_environment
 $(B)/t_server_environment: t_server_environment.c ../hle_offline.c ../hle_net.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_server_environment.c

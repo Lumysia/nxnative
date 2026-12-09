@@ -435,6 +435,7 @@ static void *thread_main(void *p) {
     crash_thread_init();
     guest_thread_init(); guest_thread_set_handle(t->handle);
     guest_gate_stack(1);   // the guest runs on its own stack from dm_thread_enter on: this pthread's stack below this frame is where its SVCs run
+    dm_clock_reads = 0;    // instantiate the TLV slot before guest code runs so entry.S's cntpct fast path never allocates
     // CloseHandle before StartThread ends the thread here (closed_unstarted): as on Horizon, closing the last handle of a thread that never ran destroys it.
     // Without this the pthread and its 1 MB stack waited for ever, and the object kept a slot of the thread limit (thr_limit_used counts it as not exited)
     g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
