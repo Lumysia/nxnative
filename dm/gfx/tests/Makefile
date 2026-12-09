@@ -1334,6 +1334,13 @@ t_draw_cache: $(OBJ_DIR)/t/t_draw_cache.m.o $(MTL_T_OBJ)
 check_t_draw_cache: t_draw_cache
 	MTL_DEBUG_LAYER=1 ./t_draw_cache
 
+# Unused-attachment load elision (pass_unused_plan + runtime guard splits)
+t_unused_load: $(OBJ_DIR)/t/t_unused_load.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_unused_load
+check_t_unused_load: t_unused_load
+	MTL_DEBUG_LAYER=1 ./t_unused_load
+
 # Vertex and index uploads between draws in the same render pass.
 t_draw_upload: $(OBJ_DIR)/t/t_draw_upload.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

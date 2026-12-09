@@ -2461,8 +2461,9 @@ static void movie_kept_flush(void);
 static void movie_trim(int all);
 static unsigned g_evict_why[5];   // the last trim's packages (pkg_evict_idle): considered, used within PKG_IDLE_DS, of a kind not freed (sparse, placed, a view), GPU-written, held (pin, sharing table, takeover)
 static int g_fb_tiled_bar;   // the last fragment-ordering barrier in this pass's target sequence had ORDER_FRAGMENTS_TILED without ORDER_FRAGMENTS or ORDER_PRIMITIVES (fb_tile_plan 'tiled' calls)
+static int g_exec_rest_set;   // mtl_exec_rest was called for this submission: OP_END of the last handle ends the submission (and any open pass)
 void mtl_sub_begin(void) {
-    mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+    mtl_init(); g_sub_serial++; g_seg = 0; g_vis_need = 1; g_fb_tiled_bar = 0; g_exec_rest_set = 0;   // until its first samples-passed reset or report (vis_need_scan)
     treg_sparse_notes();   // the mappings made before this submission
     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
@@ -4608,6 +4609,7 @@ static void cb_commit(DmCommitFB *o, int end) {   // end: the submission ends wi
 }
 uint64_t mtl_sub_commit(void) {
     if (g_tf_enc) tf_pass_end();   // the capture pass and the saves it holds (nvn_feedback.inc), before this submission's writes are counted
+    g_exec_rest_set = 0;
     lc_land();   // clears still waiting (the command list ends with them)
     rp_flush(); ubd_land();
     g_ts_pend = -1;   // nothing after it: the last segment's end is the command buffer's own (rep_ticks)
@@ -8867,7 +8869,9 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
 static struct { uint32_t cfmt[8], dfmt, sfmt, samples, fmt_id; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered;
-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit;
+    uint8_t unloaded_c, unloaded_d, unloaded_s; } g_pass;
+static struct { uint8_t on, color, depth, stencil; } g_ul_plan;   // pass_unused_plan: attachments proven untouched by this pass, opened with DontCare load (and DontCare store in sd_finish)
 typedef struct { uint32_t cfmt[8], dfmt, sfmt, samples; } pso_fmt_key;
 static nvn_hmap g_pfmt_map = {.klen = sizeof(pso_fmt_key)};
 static pso_fmt_key g_pfmt_last; static uint32_t g_pfmt_last_id, g_pfmt_seq;
@@ -8944,7 +8948,7 @@ static uint64_t g_pso_st_sgen = 1, g_mpso_sgen = 1;   // g_pso_st_sgen: pipeline
 #define PSO_DIRTY_V()    do { g_pso_dirty = 1; g_pso_st_sgen++; } while (0)
 #define PSO_DIRTY_PROG() do { g_pso_dirty = 1; } while (0)
 static uint64_t g_stat_args_enc, g_stat_args_reuse, g_stat_args_patch;   // Argument buffer: new-encode / reuse / patched (only CBUF slots written again) counts
-static uint64_t g_stat_draw, g_stat_pass, g_bw_load, g_bw_store, g_pass_full_rw, g_udc_saved_bytes;   // Bandwidth ledger: attachment load / store bytes, number of full load-store passes
+static uint64_t g_stat_draw, g_stat_pass, g_bw_load, g_bw_store, g_pass_full_rw, g_udc_saved_bytes, g_ul_saved_bytes, g_ul_n, g_ul_splits;   // Bandwidth ledger: attachment load / store bytes, number of full load-store passes
 // DM_NVN_PASSDUMP: records pass attachments / samples / presents one by one (textures by serial) for offline data-flow analysis; the pass numbers of P / D / R / S lines agree (= g_stat_pass after the pass is opened)
 // DM_NVN_PASSDUMP=frame number, or start-end (inclusive at both ends)
 static int g_kd_force;   // the draw DM_NVN_KEYDUMP matched: force the per-binding records on (see kd_draw)
@@ -9888,6 +9892,34 @@ static void *rp_begin_ex_(int clear_only) {
     if (pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionLoad && !fam_is_valid(pd.stencilAttachment.texture)) {
         pd.stencilAttachment.loadAction = MTLLoadActionClear; pd.stencilAttachment.clearStencil = 0; fam_san_s = 1;
     }
+    uint8_t ul_c = 0, ul_d = 0, ul_s = 0;
+    if (g_ul_plan.on) {
+        if (!clear_only && !g_rp_whole && !dup_omit && !g_sm_pass && !g_fsp_pass && !g_rp_layered && !bare && udc_on()) {
+            for (int i = 0; i < R.rt.n && i < 8; i++) {
+                if (!(g_ul_plan.color >> i & 1)) continue;
+                MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
+                if (!c.texture || bcrt_is(c.texture) || c.resolveTexture || c.loadAction != MTLLoadActionLoad) continue;
+                c.loadAction = MTLLoadActionDontCare;
+                ul_c |= (uint8_t)(1u << i);
+                g_ul_saved_bytes += att_bytes(c.texture, c.level); g_ul_n++;
+            }
+            if (g_ul_plan.depth && pd.depthAttachment.texture && !pd.depthAttachment.resolveTexture && pd.depthAttachment.loadAction == MTLLoadActionLoad) {
+                id<MTLTexture> dt = pd.depthAttachment.texture;
+                uint64_t whole = att_bytes(dt, pd.depthAttachment.level);
+                pd.depthAttachment.loadAction = MTLLoadActionDontCare;
+                ul_d = 1;
+                g_ul_saved_bytes += dt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? whole / 5 * 4 : whole; g_ul_n++;
+            }
+            if (g_ul_plan.stencil && pd.stencilAttachment.texture && !pd.stencilAttachment.resolveTexture && pd.stencilAttachment.loadAction == MTLLoadActionLoad) {
+                id<MTLTexture> stt = pd.stencilAttachment.texture;
+                uint64_t whole = att_bytes(stt, pd.stencilAttachment.level);
+                pd.stencilAttachment.loadAction = MTLLoadActionDontCare;
+                ul_s = 1;
+                g_ul_saved_bytes += stt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? whole / 5 : whole; g_ul_n++;
+            }
+        }
+        g_ul_plan.on = 0;
+    }
     g_rp_aw = g_rp_ah = 0;
     int rpa_ok = rpa_on() && !bare && !g_rp_whole && !clear_only && R.has_sc && !g_rp_layered && !R.clear_d && !R.clear_s && !fam_san_d && !fam_san_s;
     if (rpa_ok) { int cl = 0; for (int i = 0; i < 8; i++) cl |= R.clear_c[i] | fam_san_c[i]; if (cl) rpa_ok = 0; }
@@ -9957,16 +9989,16 @@ static void *rp_begin_ex_(int clear_only) {
         if (dt) { natt++; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
         if (stt) { natt += !dt; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
         if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu %s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
-                   (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
+                   (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.depthAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
         else if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu %s (stencil only)", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
-                   (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
+                   (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : pd.stencilAttachment.loadAction == MTLLoadActionDontCare ? "dontcare" : "load");
     }
     if (natt && nload == natt) g_pass_full_rw++;
     g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = dup_omit;
     {
         // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
         for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
-            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes(c.texture, c.level); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i]; g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
+            g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes(c.texture, c.level); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i] || (ul_c >> i & 1); g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
             if (!g_sd[g_nsd].wrote || !g_sd[g_nsd].rast) g_sd_pend |= 1u << i;
             g_sd_pend |= 1u << 10;
             g_nsd++;
@@ -9974,12 +10006,12 @@ static void *rp_begin_ex_(int clear_only) {
         id<MTLTexture> dt = pd.depthAttachment.texture, stt = pd.stencilAttachment.texture;
         uint64_t db = att_bytes(dt, pd.depthAttachment.level), sb = 0;
         if (stt) { int comb = stt.pixelFormat == MTLPixelFormatDepth32Float_Stencil8; sb = att_bytes(stt, pd.stencilAttachment.level) / (comb ? 5 : 1); if (stt == dt) db -= sb; }   // Combined format 5 bytes = depth 4 + stencil 1 (when only stencil is attached, only 1 is counted)
-        if (dt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = db; g_sd[g_nsd].lv = (uint32_t)pd.depthAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.depthAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 1; g_sd[g_nsd].load = pd.depthAttachment.loadAction == MTLLoadActionLoad || fam_san_d; g_sd[g_nsd].wrote = R.clear_d != 0; g_sd[g_nsd].fam_san = fam_san_d; g_sd[g_nsd].fam_tex = (__bridge void *)dt;
+        if (dt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = db; g_sd[g_nsd].lv = (uint32_t)pd.depthAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.depthAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 1; g_sd[g_nsd].load = pd.depthAttachment.loadAction == MTLLoadActionLoad || fam_san_d || ul_d; g_sd[g_nsd].wrote = R.clear_d != 0; g_sd[g_nsd].fam_san = fam_san_d; g_sd[g_nsd].fam_tex = (__bridge void *)dt;
                   if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 8;
                   g_sd_pend |= 1u << 10;
                   g_nsd++;
                   pd.depthAttachment.storeAction = MTLStoreActionUnknown; }
-        if (stt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = sb; g_sd[g_nsd].lv = (uint32_t)pd.stencilAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.stencilAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 2; g_sd[g_nsd].load = pd.stencilAttachment.loadAction == MTLLoadActionLoad || fam_san_s; g_sd[g_nsd].wrote = R.clear_s != 0; g_sd[g_nsd].fam_san = fam_san_s; g_sd[g_nsd].fam_tex = (__bridge void *)stt;
+        if (stt) { g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.depth->serial; g_sd[g_nsd].bytes = sb; g_sd[g_nsd].lv = (uint32_t)pd.stencilAttachment.level; g_sd[g_nsd].sl = (uint32_t)pd.stencilAttachment.slice; g_sd[g_nsd].idx = -1; g_sd[g_nsd].depth = 2; g_sd[g_nsd].load = pd.stencilAttachment.loadAction == MTLLoadActionLoad || fam_san_s || ul_s; g_sd[g_nsd].wrote = R.clear_s != 0; g_sd[g_nsd].fam_san = fam_san_s; g_sd[g_nsd].fam_tex = (__bridge void *)stt;
                    if (!g_sd[g_nsd].wrote) g_sd_pend |= 1u << 9;
                    g_sd_pend |= 1u << 10;
                    g_nsd++;
@@ -9990,6 +10022,7 @@ static void *rp_begin_ex_(int clear_only) {
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
         uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
+        g_pass.unloaded_c = ul_c; g_pass.unloaded_d = ul_d; g_pass.unloaded_s = ul_s;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; } }
         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
@@ -13581,17 +13614,24 @@ static uint8_t rt_draw_write_slots(const p_set_rt *r, __unsafe_unretained NvShad
     }
     return m;
 }
-static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvProg *pr, uint32_t raster_mask) {
-    int image_write = pr && pr->c_iw ? pr->c_iw - 1 : 0;
-    if (pr && !pr->c_iw) {
-        for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
-            // A writable image, atomic image pointer or storage pointer may alias an attachment. Do not infer its identity from bound texture slots (bindless shaders need not use them).
-            for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
-                if (b->rw && (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM)) { image_write = 1; break; } }
-            if (image_write) break;
-        }
-        pr->c_iw = (int8_t)(image_write + 1);
+static inline int sh_image_write(__unsafe_unretained NvShader *sh) {
+    if (!sh) return 0;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        if (b->rw && (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM)) return 1;
     }
+    return 0;
+}
+static inline int prog_image_write(__unsafe_unretained NvProg *pr) {
+    if (!pr) return 0;
+    if (__builtin_expect(pr->c_iw != 0, 1)) return pr->c_iw - 1;
+    int image_write = 0;
+    for (int st = 0; st < 6; st++) if (sh_image_write(pr->sh[st])) { image_write = 1; break; }
+    pr->c_iw = (int8_t)(image_write + 1);
+    return image_write;
+}
+static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvProg *pr, uint32_t raster_mask) {
+    int image_write = prog_image_write(pr);
     if (R.has_rt && __builtin_expect(g_sd_dup_mask != 0, 0)) {
         __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil;
         uint8_t written = rt_draw_write_slots(&R.rt, fs);
@@ -22230,7 +22270,7 @@ static const uint8_t *g_exec_next;   // The op following the current draw in the
 static const uint8_t *g_exec_cur;    // The current draw's own op (set with g_exec_next)
 static const uint8_t *g_ret[16]; static int g_ret_n;   // Call return stack of the replay (at OP_CALL the caller's next op is pushed)
 static const uint64_t *g_rest; static int g_nrest;      // Handles in this submission still to be replayed after the current handle
-void mtl_exec_rest(const uint64_t *h, int n) { g_rest = h; g_nrest = n; }
+void mtl_exec_rest(const uint64_t *h, int n) { g_rest = h; g_nrest = n; g_exec_rest_set = 1; }
 typedef struct { const uint8_t *p, *ret[8]; int ret_n, rest_i, bad, pass_multi; } op_cursor;   // pass_multi: a scan that moves no work steps over indirect multi-draws
 static int op_next(op_cursor *c, const uint8_t **out, op_hdr *oh, const void **oa) {
     for (int guard = 0; guard < 1000000; guard++) {
@@ -23979,8 +24019,8 @@ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, int main_pass) {
     if (d.depthAttachment.resolveTexture) fbd_written(d.depthAttachment.resolveTexture);
     if (d.stencilAttachment.resolveTexture) fbd_written(d.stencilAttachment.resolveTexture);
     int layered = d.renderTargetArrayLength > 1;
-    if (dt && (!main_pass || layered || d.depthAttachment.loadAction != MTLLoadActionLoad)) fbd_written(dt);
-    if (st && (!main_pass || layered || d.stencilAttachment.loadAction != MTLLoadActionLoad)) fbd_written(st);
+    if (dt && (!main_pass || layered || d.depthAttachment.loadAction == MTLLoadActionClear)) fbd_written(dt);
+    if (st && (!main_pass || layered || d.stencilAttachment.loadAction == MTLLoadActionClear)) fbd_written(st);
 }
 static void fbd_full_pass(void) {
     if (!g_fbd_any || !g_pass.dsrc) return;
@@ -26740,6 +26780,142 @@ static inline const trst_ent *trst_prepare(const p_draw_idx *di) {
     const trst_ent *e = trst_find(di, S.restart.index);
     return e || index_cpu_view_(di, 1) ? e : trst_run(di);
 }
+static inline int rt_prefix_shape(const p_set_rt *a, const p_set_rt *b) {
+    int na = rt_ncolor(a), nb = rt_ncolor(b);
+    if (nb < 1 || nb >= na) return 0;
+    p_set_rt x = *a; x.n = nb;
+    for (int k = nb; k < 8; k++) { x.color[k] = NULL; x.has_cview[k] = 0; }
+    return rt_same(&x, b);
+}
+static inline int ul_eval_prog(__unsafe_unretained NvProg *vp, __unsafe_unretained NvProg *fp, uint32_t chmask, const ds_st *ds,
+                               int dbnd_flag, int rast_discard, int tile_read, uint8_t *cand_c, uint8_t *cand_d, uint8_t *cand_s) {
+    if (!vp || vp->sh[2] || vp->sh[3] || vp->sh[4] || (fp && (fp->sh[2] || fp->sh[3] || fp->sh[4]))) {
+        *cand_c = 0; *cand_d = 0; *cand_s = 0; return 0;
+    }
+    int iw = (vp == fp) ? prog_image_write(vp) : (sh_image_write(vp->sh[0]) || (fp && sh_image_write(fp->sh[1])));
+    if (iw) { *cand_d = 0; *cand_s = 0; }
+    if (!rast_discard) {
+        if (ds->dt || ds->dw || dbnd_flag) *cand_d = 0;
+        if (ds->st) *cand_s = 0;
+        __unsafe_unretained NvShader *fs = fp ? fp->sh[1] : nil;
+        if (fs) {
+            if (tile_read) *cand_c = 0;
+            else if (*cand_c) {
+                uint8_t sm = fs->rf.color_known ? fs->rf.color_mask : 0xffu;
+                uint32_t om = fs->rf.omap_known ? fs->rf.omap : 0xffffffffu;
+                for (int i = 0; i < 8; i++)
+                    if ((*cand_c >> i & 1) && (sm >> i & 1) && (((chmask & om) >> (4 * i)) & 0xf)) *cand_c &= (uint8_t)~(1u << i);
+            }
+        }
+    }
+    return (*cand_c | *cand_d | *cand_s) != 0;
+}
+// Forward pass scan for unused-attachment load elision: when an attachment is bound with no pending clear and no draw in this pass reads or writes it (with udc_on() eliding its store at pass end),
+// opening the pass with MTLLoadActionDontCare skips loading untouched DRAM tiles into Apple Silicon TBDR tile memory. A runtime guard (ul_guard_draw / clear_*_tri) splits before any unexpected access.
+static void pass_unused_plan(NvProg *pr0) {
+    g_ul_plan.on = 0;
+    if (!udc_on() || !R.has_rt || !pr0 || g_rp_whole || g_rp_layered || g_sm_plan.on || g_fsp_plan.on || g_geo_omit_colors
+        || g_geo_program || g_mtk.on || g_geo_mesh.on || g_wl.on || S.tf_on || !g_exec_next || g_ret_n > 8 || rt_dup_has(&R.rt)) return;
+    uint8_t cand_c = 0, cand_d = (uint8_t)(R.rt.depth != NULL && !R.clear_d), cand_s = (uint8_t)(R.rt.depth != NULL && !R.clear_s);
+    for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i] && !R.clear_c[i]) cand_c |= (uint8_t)(1u << i);
+    if (!(cand_c | cand_d | cand_s)) return;
+    if (!ul_eval_prog(pr0, pr0, S.chmask.mask, &S.ds, S.dbnd.on, S.rast_discard, g_fb_tseq == g_draw_seq, &cand_c, &cand_d, &cand_s)) return;
+    op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 0};
+    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    const prog_t *bst[5]; memcpy(bst, S.bst, sizeof bst);
+    uint32_t cur_chmask = S.chmask.mask;
+    ds_st cur_ds = S.ds;
+    int cur_dbnd = S.dbnd.on, cur_rdisc = S.rast_discard, seen_end = 0;
+    const uint8_t *q; op_hdr h; const void *a;
+    for (int guard = 0; guard < 512 && op_next(&cur, &q, &h, &a); guard++) {
+        switch (h.op) {
+            case OP_SET_RT: {
+                const p_set_rt *r = a;
+                int empty = !r->depth;
+                for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                if (empty || rt_same(&R.rt, r) || rt_prefix_shape(&R.rt, r)) continue;
+                seen_end = 1; goto done;
+            }
+            case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_DRAW_TEX:
+            case OP_CLEAR_TEX: case OP_DLSS: case OP_RT_DISPATCH: case OP_AS_BUILD: case OP_AS_COPY:
+                seen_end = 1; goto done;
+            case OP_DISPATCH: {
+                int hoisted = 0;
+                for (int ci = 0; ci < g_csh_n; ci++) if (g_csh_op[ci] == q) { hoisted = 1; break; }
+                if (hoisted) continue;
+                seen_end = 1; goto done;
+            }
+            case OP_CLEAR_COLOR: {
+                const p_clear_color *c = a;
+                if ((c->mask & 0xf) && c->index >= 0 && c->index < 8) {
+                    cand_c &= (uint8_t)~(1u << c->index);
+                    if (!(cand_c | cand_d | cand_s)) return;
+                }
+                break;
+            }
+            case OP_CLEAR_DS: {
+                const p_clear_ds *c = a;
+                if (c->depth_mask) cand_d = 0;
+                if (c->stencil_mask & 0xff) cand_s = 0;
+                if (!(cand_c | cand_d | cand_s)) return;
+                break;
+            }
+            case OP_BIND_PROGRAM: {
+                const p_bind_program *bp_ = a;
+                const prog_t *p = bp_->prog;
+                if (bp_->stages && p && !p->nstage && p->serial) {
+                    __unsafe_unretained NvProg *rtp = serial_get(p->serial);
+                    if (rtp && rtp->raytracing) break;
+                }
+                int gbits = gfx_stage_bits(bp_->stages);
+                if (gbits) {
+                    if (p && (gbits & 1)) {
+                        uint8_t m = prog_stage_mask(p);
+                        if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) gbits &= ~1;
+                    }
+                    for (int st = 0; st < 5; st++) if (gbits >> st & 1) bst[st] = p;
+                }
+                break;
+            }
+            case OP_BIND_STATE: {
+                const p_bind_state *b = a;
+                if (b->kind == 2) { chmask_st cm; memcpy(&cm, b->bytes, sizeof cm); cur_chmask = cm.mask; }
+                else if (b->kind == 5) memcpy(&cur_ds, b->bytes, sizeof cur_ds);
+                break;
+            }
+            case OP_DEPTH_BOUNDS: cur_dbnd = ((const p_depth_bounds *)a)->on; break;
+            case OP_RAST_DISCARD: cur_rdisc = ((const p_rast_discard *)a)->on; break;
+            case OP_TF_STATE: return;
+            case OP_DRAW: case OP_DRAW_IDX: {
+                if (h.op == OP_DRAW) { p_draw t; const p_draw *dw = draw_rec(a, h.size, &t); if (dw->prim == DM_PRIM_MESH_TASKS) return; }
+                if (bst[2] || bst[3] || bst[4]) return;
+                __unsafe_unretained NvProg *vp = (bst[0] && bst[0]->serial) ? serial_get(bst[0]->serial) : nil;
+                if (!vp) return;
+                __unsafe_unretained NvProg *fp = !bst[1] ? nil : (bst[1] == bst[0] ? vp : (bst[1]->serial ? serial_get(bst[1]->serial) : nil));
+                if (bst[1] && !fp) return;
+                int tr = fp && fp->sh[1] && fp->sh[1]->rf.nfc != 0;
+                if (!ul_eval_prog(vp, fp, cur_chmask, &cur_ds, cur_dbnd, cur_rdisc, tr, &cand_c, &cand_d, &cand_s)) return;
+                break;
+            }
+            default: break;
+        }
+    }
+done:
+    if (cur.bad || (!seen_end && (cur.p != NULL || !g_exec_rest_set))) return;
+    g_ul_plan.on = 1; g_ul_plan.color = cand_c; g_ul_plan.depth = cand_d; g_ul_plan.stencil = cand_s;
+}
+static __attribute__((noinline)) void ul_guard_draw(NvProg *pr) {
+    if (g_geo_program || g_mtk.on || g_geo_mesh.on || g_wl.on || S.tf_on) { g_ul_splits++; rp_end(); return; }
+    uint8_t c = g_pass.unloaded_c, d = g_pass.unloaded_d, s = g_pass.unloaded_s;
+    uint8_t c0 = c, d0 = d, s0 = s;
+    int tr = pr && pr->sh[1] && pr->sh[1]->rf.nfc != 0;
+    ul_eval_prog(pr, pr, S.chmask.mask, &S.ds, S.dbnd.on, S.rast_discard, tr, &c, &d, &s);
+    if (c != c0 || d != d0 || s != s0) {
+        g_ul_splits++;
+        PD("M %llu draw touches unloaded attachment (c=%#x->%#x d=%d->%d s=%d->%d); pass split here", g_stat_pass, c0, c, d0, d, s0, s);
+        rp_end();
+    }
+}
 static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!dw && !di) return;
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
@@ -26858,6 +27034,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         }
     }
     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+    if (__builtin_expect(g_enc && (g_pass.unloaded_c | g_pass.unloaded_d | g_pass.unloaded_s), 0)) ul_guard_draw(pr);
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (R.has_sc && !g_enc && !S.rast_discard) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
@@ -26878,8 +27055,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     const nvn_refl *vertex = pr->sh[0] ? &pr->sh[0]->rf : NULL;
     int allow_bias = !g_geo_program && !g_mtk.on && !g_wl.on && !g_sm_pass && !g_sm_plan.on && !g_fsp_plan.on && !S.rast_discard && !S.tf_on;
     unsigned vbuf_bias = g_geo_mesh.on ? vbuf_prepare_slow(vertex, dw, di, 1, 0) : vbuf_prepare_draw(vertex, dw, di, allow_bias);
+    if (!g_enc) pass_unused_plan(pr);
     __unsafe_unretained id en = g_enc ? (id)g_enc : (id)rp_begin_ex(0);   // unretained: g_enc holds the strong reference for the pass
-    g_rp_layered = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0;
+    g_rp_layered = 0; g_sm_plan.on = 0; g_fsp_plan.on = 0; g_ul_plan.on = 0;
     if (!en) { PD("Z %llu draw skipped: the render pass did not begin vs=%.16s fs=%.16s", g_stat_pass, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-"); return; }   // Z lines: why a draw was dropped at these early returns
     if ((g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) && !fb_early_after()) {   // planned a tile read for another pass than the one that opened: its snapshot, then the pass again
         rp_end(); g_fb_noearly = 1; fb_prepare(pr); g_fb_noearly = 0;
@@ -30003,6 +30181,7 @@ static uint64_t g_clr_tri[2];   // clears drawn as a triangle: colour, depth / s
 static void clear_color_tri(const p_clear_color *c) {
     int slot = c->index, mask = c->mask & 0xf;
     if (!mask || slot < 0 || slot >= 8 || slot >= R.rt.n || !R.rt.color[slot]) return;
+    if (g_enc && g_pass.unloaded_c && ((g_pass.unloaded_c >> slot & 1) || (g_pass.dup_omit >> slot & 1))) { g_ul_splits++; rp_end(); }
     id<MTL4RenderCommandEncoder> en = rp_begin();   // a clear outside a pass opens it as a draw would (pending clears land first)
     if (en && !g_pass.cfmt[slot] && g_enc_mode) { rp_end(); en = rp_begin(); }   // opened without this attachment (a clear-only pass): reopen with all of them
     if (!en) return;
@@ -30028,6 +30207,7 @@ static void clear_color_tri(const p_clear_color *c) {
 static void clear_ds_tri(const p_clear_ds *c) {
     unsigned want_s = (unsigned)c->stencil_mask & 0xff;
     if (!c->depth_mask && !want_s) return;
+    if (g_enc && ((c->depth_mask && g_pass.unloaded_d) || (want_s && g_pass.unloaded_s))) { g_ul_splits++; rp_end(); }
     if (g_enc) {
         fb_pass_sync();
         fb_ds_before_write((c->depth_mask && g_pass.hd ? FB_DS_DEPTH : 0) | (want_s && g_pass.hs ? FB_DS_STENCIL : 0));
