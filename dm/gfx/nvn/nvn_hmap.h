@@ -8,7 +8,28 @@
 
 typedef struct { uint8_t *keys; void **vals; uint32_t klen, cap, n; } nvn_hmap;   // vals[i] == NULL means an empty slot
 
+static __attribute__((noinline)) uint64_t nvn_hm_hash_wide(const void *k, uint32_t len) {
+    const uint8_t *p = k;
+    uint64_t h0 = 0x9e3779b97f4a7c15ull ^ len;
+    uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ len;
+    uint64_t h2 = 0x94d049bb133111ebull ^ len;
+    uint64_t h3 = 0x2545f4914f6cdd1dull ^ len;
+    for (; len >= 32; p += 32, len -= 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, p, 8); memcpy(&w1, p + 8, 8); memcpy(&w2, p + 16, 8); memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * 0xff51afd7ed558ccdull; h0 ^= h0 >> 32;
+        h1 = (h1 ^ w1) * 0xc4ceb9fe1a85ec53ull; h1 ^= h1 >> 32;
+        h2 = (h2 ^ w2) * 0x9e3779b97f4a7c15ull; h2 ^= h2 >> 32;
+        h3 = (h3 ^ w3) * 0xbf58476d1ce4e5b9ull; h3 ^= h3 >> 32;
+    }
+    uint64_t h = (h0 ^ (h1 * 0x9e3779b97f4a7c15ull)) ^ ((h2 ^ (h3 * 0xbf58476d1ce4e5b9ull)) >> 1);
+    for (; len >= 8; p += 8, len -= 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
+    if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * 0xff51afd7ed558ccdull; }
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 33;
+    return h;
+}
 static inline uint64_t nvn_hm_hash(const void *k, uint32_t len) {
+    if (__builtin_expect(len >= 64, 0)) return nvn_hm_hash_wide(k, len);
     const uint8_t *p = k; uint64_t h = 0x9e3779b97f4a7c15ull ^ len;
     for (; len >= 8; p += 8, len -= 8) { uint64_t w; memcpy(&w, p, 8); h = (h ^ w) * 0xff51afd7ed558ccdull; h ^= h >> 32; }
     if (len) { uint64_t w = 0; memcpy(&w, p, len); h = (h ^ w) * 0xff51afd7ed558ccdull; }
@@ -24,6 +45,15 @@ static inline void *nvn_hm_get(const nvn_hmap *m, const void *k) {
             if (!m->vals[i]) return NULL;
             uint64_t ki; memcpy(&ki, m->keys + (size_t)i * 8, 8);
             if (ki == kk) return m->vals[i];
+        }
+    }
+    if (m->klen == 16) {
+        uint64_t k0, k1; memcpy(&k0, k, 8); memcpy(&k1, (const uint8_t *)k + 8, 8);
+        for (uint32_t i = (uint32_t)nvn_hm_hash(k, 16) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
+            if (!m->vals[i]) return NULL;
+            const uint8_t *kp = m->keys + (size_t)i * 16;
+            uint64_t i0, i1; memcpy(&i0, kp, 8); memcpy(&i1, kp + 8, 8);
+            if (((i0 ^ k0) | (i1 ^ k1)) == 0) return m->vals[i];
         }
     }
     for (uint32_t i = (uint32_t)nvn_hm_hash(k, m->klen) & (m->cap - 1);; i = (i + 1) & (m->cap - 1)) {
