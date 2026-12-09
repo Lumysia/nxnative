@@ -14,7 +14,7 @@ K18 = slots.SLOT['K18']
 scope = dict(slots.scope, patch=bytearray(), fix=[])
 functions = {
     'here', 'emit', 'emit_key_addr', 'emit_slot_addr', 'written_w', 'subst', 'sp_delta',
-    'x18_rw', 'dead_temps', 'site_plain_run', 'site_plain', 'site_pcrel', 'site_sysreg_read',
+    'x18_rw', 'dead_temps', 'site_plain_run', 'site_plain', 'site_pcrel', 'site_cond', 'site_sysreg_read',
 }
 constants = {
     'SELECT_READS', 'SELECT_WRITES', 'X18_NO_WRITE', 'X18_DST1_FULL', 'X18_DST1_PARTIAL',
@@ -103,6 +103,68 @@ class TrampolineCodegen(unittest.TestCase):
         scope['site_sysreg_read'](ins, 'KTLS', dead=9)
         mnems = [i.mnemonic for i in slots.md.disasm(bytes(scope['patch']), PATCH)]
         self.assertEqual(mnems, ['mrs', 'adrp', 'ldr', 'add', 'ldr', 'b'])
+
+    def test_cond_dead_temps_skip_spills(self):
+        # cbz x18, SITE + 0x20
+        cbz_w = 0xB4000112
+        ins = dis_one(cbz_w, SITE)
+        scope['patch'].clear(); scope['fix'].clear()
+        scope['site_cond'](ins, dead=(9, 10))
+        c2 = list(slots.md.disasm(bytes(scope['patch']), PATCH))
+        mnems = [i.mnemonic for i in c2]
+        self.assertNotIn('stp', mnems)
+        self.assertNotIn('ldp', mnems)
+        self.assertNotIn('stur', mnems)
+        self.assertNotIn('ldur', mnems)
+        self.assertEqual(mnems[-3:], ['cbz', 'b', 'b'])
+        self.assertEqual(c2[-2].operands[0].imm, SITE + 4)
+        self.assertEqual(c2[-1].operands[0].imm, SITE + 0x20)
+        # 1 dead temp: stur/ldur instead of stp/ldp
+        scope['patch'].clear(); scope['fix'].clear()
+        scope['site_cond'](ins, dead=(9,))
+        mnems1 = [i.mnemonic for i in slots.md.disasm(bytes(scope['patch']), PATCH)]
+        self.assertEqual(mnems1.count('stur'), 1)
+        self.assertEqual(mnems1.count('ldur'), 2)
+        self.assertNotIn('stp', mnems1)
+
+    def test_dead_temps_with_branch_target_intersects_both_paths(self):
+        # SITE: cbz x18, SITE+12; SITE+4: mov x9, #1; ret; SITE+12: add x0, x9, #1; ret
+        # x9 is dead on fall-through (overwritten before read) but LIVE on taken target -> must NOT be in dead_temps!
+        # x10 is untouched until ret on BOTH paths -> MUST be in dead_temps!
+        words = [
+            0xB4000072,  # SITE+0:  cbz x18, SITE+12
+            0xD2800029,  # SITE+4:  mov x9, #1
+            0xD65F03C0,  # SITE+8:  ret
+            0x91000520,  # SITE+12: add x0, x9, #1
+            0xD65F03C0,  # SITE+16: ret
+        ]
+        by_addr = {SITE + 4 * i: dis_one(w, SITE + 4 * i) for i, w in enumerate(words)}
+        dt_fall = scope['dead_temps'](SITE, by_addr, SITE + 20, set())
+        dt_both = scope['dead_temps'](SITE, by_addr, SITE + 20, set(), target=SITE + 12)
+        self.assertIn(9, dt_fall)
+        self.assertNotIn(9, dt_both)
+        self.assertIn(10, dt_both)
+
+    def test_fused_adrp_and_adr_into_plain_run(self):
+        # adrp x18, #page (at SITE -> target page 0x10000); add x18, x18, #0x40; ldr x0, [x18]
+        adrp_w = scope['ADRP'](18, SITE, 0x10000)
+        add_w = 0x91010252   # add x18, x18, #0x40
+        ldr_w = 0xF9400240   # ldr x0, [x18]
+        _, code, info = emit_run([adrp_w, add_w, ldr_w], dead=(9, 10))
+        self.assertEqual(info, (False, True, 0))
+        ins = list(slots.md.disasm(code, PATCH))
+        self.assertEqual(sum(1 for i in ins if i.mnemonic == 'mrs'), 1)
+        self.assertEqual(sum(1 for i in ins if i.mnemonic == 'adrp'), 2)   # KEY_PAGE + relocated target page
+        self.assertEqual(ins[4].operands[1].imm, 0x10000)
+        self.assertEqual(sum(1 for i in ins if i.mnemonic == 'ldr'), 2)   # KEY_PAGE + guest ldr x0, [x9]
+        self.assertEqual(sum(1 for i in ins if i.mnemonic == 'str'), 1)   # K18 store
+        self.assertEqual((ins[-1].mnemonic, ins[-1].operands[0].imm), ('b', SITE + 12))
+        # adr x18, #0x10123; ldr x0, [x18]
+        adr_w = 0x10000012   # adr x18, SITE
+        _, code2, info2 = emit_run([adr_w, ldr_w], dead=(9, 10))
+        self.assertEqual(info2, (False, True, 0))
+        ins2 = list(slots.md.disasm(code2, PATCH))
+        self.assertEqual((ins2[-1].mnemonic, ins2[-1].operands[0].imm), ('b', SITE + 8))
 
 
 if __name__ == '__main__':
