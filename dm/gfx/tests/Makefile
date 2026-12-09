@@ -432,6 +432,9 @@ t_gpu_only_addr: $(OBJ_DIR)/t/t_gpu_only_addr.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_pool_chunks: $(OBJ_DIR)/t/t_pool_chunks.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+t_pool_index: $(OBJ_DIR)/t/t_pool_index.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+check_t_pool_index: RUN_ENV = MTL_DEBUG_LAYER=1
 t_pool_retire: $(OBJ_DIR)/t/t_pool_retire.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_pool_retire: RUN_ENV = MTL_DEBUG_LAYER=1

@@ -1214,9 +1214,68 @@ static void shader_missing_note(const char *key) {
 // How far a pool entry's buffer reaches (BIG_MIN): REACH_WHOLE a large pool's whole-pool buffer; REACH_END to its pool's end (an ordinary pool, or a chunk that reaches the end); REACH_SHORT a chunk
 // that ends before its pool does, which answers only lookups that say how far they read
 enum { REACH_WHOLE, REACH_END, REACH_SHORT };
-typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk, see BIG_MIN); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic)
+typedef struct { uintptr_t lo, hi; uintptr_t base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; const void *key; int res; uint64_t born; uintptr_t end; int reach; uint32_t n_tex_reads, n_other; uint64_t blen; uint32_t flags; uint8_t is_big; } pool_ent;   // res: already in the residency set (on demand, see pool_res); born: when it was added (ns); end: where the buffer ends, reach: how far that is (a large pool's chunk, see BIG_MIN); n_tex_reads / n_other: lookups by texture uploads / by anything else (mem_census); blen: buf.length cached when the buffer is created; flags: NVN memory pool flags (diagnostic); is_big: chunk or whole-pool buffer of a g_big entry
 static pool_ent *g_pools; static int g_npool, g_cap;
+typedef struct { uintptr_t lo, hi, max_hi; int idx; } pidx_ent;
+static pidx_ent *g_pidx; static int g_pidx_cap;
 static int g_pidx_ok, g_plast = -1;   // whether the address→pool index is valid, the last hit (pool_find)
+static inline void pidx_fix_max_hi(int start, int n) {
+    uintptr_t m = start > 0 ? g_pidx[start - 1].max_hi : 0;
+    for (int k = start; k < n; k++) {
+        uintptr_t nh = g_pidx[k].hi > m ? g_pidx[k].hi : m;
+        if (nh == g_pidx[k].max_hi) break;
+        g_pidx[k].max_hi = nh;
+        m = nh;
+    }
+}
+static int pidx_find_ent(uintptr_t lo, int target_idx, int n) {
+    int l = 0, r = n;
+    while (l < r) { int m = (l + r) >> 1; if (g_pidx[m].lo < lo) l = m + 1; else r = m; }
+    for (int k = l; k < n && g_pidx[k].lo == lo; k++) if (g_pidx[k].idx == target_idx) return k;
+    return -1;
+}
+static int pidx_find_key(const void *mem) {
+    if (!g_pidx_ok || !g_npool) return -1;
+    uintptr_t lo = (uintptr_t)mem;
+    int l = 0, r = g_npool;
+    while (l < r) { int m = (l + r) >> 1; if (g_pidx[m].lo < lo) l = m + 1; else r = m; }
+    for (int k = l; k < g_npool && g_pidx[k].lo == lo; k++) {
+        int idx = g_pidx[k].idx;
+        if (g_pools[idx].key == mem) return idx;
+    }
+    return -1;
+}
+static void pidx_insert(int idx, uintptr_t lo, uintptr_t hi) {
+    if (!g_pidx_ok) return;
+    int old_n = g_npool - 1;
+    if (g_pidx_cap < g_npool) {
+        int cap = g_pidx_cap ? g_pidx_cap * 2 : 64;
+        if (cap < g_npool) cap = g_npool;
+        g_pidx = realloc_or_die(g_pidx, (size_t)cap * sizeof *g_pidx, "the memory pool index");
+        g_pidx_cap = cap;
+    }
+    int l = 0, r = old_n;
+    while (l < r) { int m = (l + r) >> 1; if (g_pidx[m].lo <= lo) l = m + 1; else r = m; }
+    if (l < old_n) memmove(&g_pidx[l + 1], &g_pidx[l], (size_t)(old_n - l) * sizeof *g_pidx);
+    uintptr_t prev_m = l > 0 ? g_pidx[l - 1].max_hi : 0;
+    uintptr_t cur_m = hi > prev_m ? hi : prev_m;
+    g_pidx[l] = (pidx_ent){lo, hi, cur_m, idx};
+    pidx_fix_max_hi(l + 1, g_npool);
+}
+static void pidx_remove_swap(int removed_idx, uintptr_t removed_lo, int new_npool) {
+    if (!g_pidx_ok) return;
+    int old_n = new_npool + 1;
+    int pos = pidx_find_ent(removed_lo, removed_idx, old_n);
+    if (pos < 0) { g_pidx_ok = 0; return; }
+    int tail = new_npool - pos;
+    if (tail > 0) memmove(&g_pidx[pos], &g_pidx[pos + 1], (size_t)tail * sizeof *g_pidx);
+    pidx_fix_max_hi(pos, new_npool);
+    if (removed_idx < new_npool) {
+        int mpos = pidx_find_ent(g_pools[removed_idx].lo, new_npool, new_npool);
+        if (mpos < 0) { g_pidx_ok = 0; return; }
+        g_pidx[mpos].idx = removed_idx;
+    }
+}
 static NSMutableArray *g_keep;                  // Holds the buffer references (pool_ent has non-owning pointers)
 static void as_drop_pool(const void *pool);   // caller holds g_mu, shared with AS registration
 static uint64_t g_pool_adds;
@@ -1455,7 +1514,7 @@ static NSHashTable *g_dead_pools;
 // took the lock), and its uniform rings move to a new page every few draws (the table alone missed as often)
 enum { PC_BITS = 10, PC_RECENT = 8 };
 static _Atomic uint64_t g_pool_gen = 1;
-typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu, blen; uintptr_t end; int reach; } pc_ent;
+typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu, blen; uintptr_t end; uint32_t flags; uint8_t reach, is_big; } pc_ent;
 // A second table direct-mapped by 64 KB region (w), looked at after the last hit: a pool of megabytes is found from any page of a region already seen, where the page table needs each of its
 // pages seen once and, with 1,024 slots, kept, so a game binding from thousands of pools kept falling through to g_mu and the pool index (pool_held;
 // docs/reference/frame-rate.md, "Pool lookups by page missed with thousands of pools"). Pools that share a region take turns in its slot and are found in the page table as before.
@@ -1504,7 +1563,7 @@ static inline const pc_ent *pc_get(uint64_t addr, uint64_t len) {
 static void pc_put(int i, uint64_t addr) {   // caller holds g_mu, pool i is resident and holds addr
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed); pc_tab *T = &t_pc;
     if (T->gen != gen) { T->last = (pc_ent){0}; memset(T->r, 0, sizeof T->r); memset(T->e, 0, sizeof T->e); memset(T->w, 0, sizeof T->w); T->gen = gen; }
-    pc_ent c = {g_pools[i].lo, g_pools[i].hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu, g_pools[i].blen, g_pools[i].end, g_pools[i].reach};
+    pc_ent c = {g_pools[i].lo, g_pools[i].hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu, g_pools[i].blen, g_pools[i].end, g_pools[i].flags, (uint8_t)g_pools[i].reach, g_pools[i].is_big};
     T->last = c; T->e[pc_slot(addr)] = c; T->w[pc_slot_w(addr)] = c; T->r[T->next++ % PC_RECENT] = c;
 }
 static _Atomic uint64_t g_reg_gen = 1;   // Change generation of memory pool / texture / sampler registration: one of the invalidation conditions for argument buffer reuse
@@ -1661,14 +1720,16 @@ static void pool_new_put(pool_new *n) {   // caller holds g_mu
     if (!n->buf && n->size >= BIG_MIN && pool_chunks() && g_nbig < BIG_MAX) {
         int *ch = calloc(((n->b - n->a) >> 24) + 1, sizeof *ch); if (!ch) MDIE("pool chunk table");
         g_big[g_nbig++] = (big_pool){n->lo, n->hi, n->a, n->b, n->mem, ch, 0, 0, n->flags};
-        g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
+        g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_adds++; atomic_fetch_add(&g_big_n, 1);
         static int nl; if (nl++ < 8) MLOG("memory pool %p+%llu MB: in chunks, wired as far as lookups reach", n->mem, (unsigned long long)(n->size >> 20));
         return;
     }
     if (!n->buf && !n->sparse_run) n->buf = pool_buf_made(n->mem, n->size, n->a, n->b);   // the chunk table filled since pool_new_prep looked
     if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "the memory pool table"); }
-    g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the address index and the per-thread caches are invalid (pool_find, pc_get)
-    g_pools[g_npool++] = (pool_ent){n->lo, n->hi, n->a, n->buf, n->buf.gpuAddress, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, REACH_END, 0, 0, n->buf ? n->buf.length : 0, n->flags};   // not in the residency set yet: put in the first time it is addressed (pool_res)
+    g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);   // the per-thread caches are invalid (pc_get)
+    int idx = g_npool++;
+    g_pools[idx] = (pool_ent){n->lo, n->hi, n->a, n->buf, n->buf.gpuAddress, n->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), n->hi, REACH_END, 0, 0, n->buf ? n->buf.length : 0, n->flags, 0};   // not in the residency set yet: put in the first time it is addressed (pool_res)
+    pidx_insert(idx, n->lo, n->hi);
     g_pool_adds++;
     if (n->buf) [g_keep addObject:n->buf];
 }
@@ -1721,6 +1782,26 @@ static int prun_notes_take(uint64_t *seen, uint64_t (*out)[2], const void **bufs
 static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     as_drop_pool(mem);
     int bg = -1, noted = 0; for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
+    if (bg < 0) {
+        int i = pidx_find_key(mem);
+        if (i < 0) {
+            for (int k = 0; k < g_npool; k++) if (g_pools[k].key == mem) { i = k; break; }
+        }
+        if (i >= 0) {
+            id<MTLBuffer> b = g_pools[i].buf;
+            uintptr_t old_lo = g_pools[i].lo;
+            if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
+            if (b) {
+                [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;
+                if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
+                [g_dead_pools addObject:b];
+            }
+            g_pools[i] = g_pools[--g_npool]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
+            if (i < g_npool) big_moved(i);   // the entry moved into this place
+            pidx_remove_swap(i, old_lo, g_npool);
+        }
+        return;
+    }
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf;
             if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
@@ -1731,13 +1812,10 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
             }
             g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1);
             if (i < g_npool) big_moved(i);   // the entry moved into this place
-            if (bg < 0) break;   // a large pool has an entry per chunk
             i--; }
-    if (bg >= 0) {
-        if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
-        if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
-        free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
-    }
+    if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
+    if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
+    free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
 }
 // Once out of the table and with g_pool_gen bumped, a buffer is reached only by what a submission already encoded: so with none open it waits for the last committed fence, not the
 // next one, which a game that stops submitting never reaches (defer_kick). The open flag is read after the bump, and mtl_sub_begin sets it before its lookups, each side with a full
@@ -1782,24 +1860,29 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     reg_bump(-1, REG_POOL);
 }
 
-// Address → pool: the last hit first, then a binary search over indices sorted by start address, and a full linear scan only when that fails (pools overlapping).
-// The Legend of Zelda: Breath of the Wild keeps about 1760 memory pools alive and every buffer binding of every draw looks one up; the old full scan took about 4% of the submit thread's samples (mtl_gpu_addr 222 / 6 s). Adding / removing pools invalidates the index, which is re-sorted when next used. Caller holds g_mu
-static int *g_pidx; static int g_pidx_cap;
-static int pidx_cmp(const void *a, const void *b) { uintptr_t x = g_pools[*(const int *)a].lo, y = g_pools[*(const int *)b].lo; return x < y ? -1 : x > y; }
+// Address → pool: the last hit first, then a binary search over compact {lo, hi, max_hi, idx} entries kept sorted incrementally on pool churn.
+// max_hi is the prefix maximum of hi, so misses outside all pools exit in O(1) without a linear scan and overlapping pools walk back only while max_hi >= end. Caller holds g_mu
+static int pidx_cmp(const void *a, const void *b) { uintptr_t x = ((const pidx_ent *)a)->lo, y = ((const pidx_ent *)b)->lo; return x < y ? -1 : x > y; }
 static void pidx_sort(void) {
     if (g_pidx_ok) return;
-    if (g_pidx_cap < g_npool) { g_pidx_cap = g_npool * 2; g_pidx = realloc_or_die(g_pidx, (size_t)g_pidx_cap * sizeof *g_pidx, "the memory pool index"); }
-    for (int i = 0; i < g_npool; i++) g_pidx[i] = i;
-    qsort(g_pidx, (size_t)g_npool, sizeof *g_pidx, pidx_cmp); g_pidx_ok = 1;
+    if (g_pidx_cap < g_npool) { g_pidx_cap = g_npool ? g_npool * 2 : 64; g_pidx = realloc_or_die(g_pidx, (size_t)g_pidx_cap * sizeof *g_pidx, "the memory pool index"); }
+    for (int i = 0; i < g_npool; i++) g_pidx[i] = (pidx_ent){g_pools[i].lo, g_pools[i].hi, 0, i};
+    if (g_npool > 1) qsort(g_pidx, (size_t)g_npool, sizeof *g_pidx, pidx_cmp);
+    uintptr_t m = 0;
+    for (int i = 0; i < g_npool; i++) { if (g_pidx[i].hi > m) m = g_pidx[i].hi; g_pidx[i].max_hi = m; }
+    g_pidx_ok = 1;
 }
 static int big_new(big_pool *b, uintptr_t lo, uintptr_t hi, uintptr_t end, int reach) {   // caller holds g_mu: a new entry for [lo, end) of the pool, looked up for addresses in [lo, hi)
     id<MTLBuffer> buf = pool_buf(lo, end);
     if (!buf) { MLOG("[RED] memory pool %p: the zero-copy buffer over %#lx..%#lx was refused", b->mem, (unsigned long)lo, (unsigned long)end); return -1; }
     if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "the memory pool table"); }
-    g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
-    g_pools[g_npool++] = (pool_ent){lo < b->lo ? b->lo : lo, hi > b->hi ? b->hi : hi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags};
+    atomic_fetch_add(&g_pool_gen, 1);
+    uintptr_t elo = lo < b->lo ? b->lo : lo, ehi = hi > b->hi ? b->hi : hi;
+    int idx = g_npool++;
+    g_pools[idx] = (pool_ent){elo, ehi, lo, buf, buf.gpuAddress, b->mem, 0, clock_gettime_nsec_np(CLOCK_MONOTONIC), end > b->hi ? b->hi : end, reach, 0, 0, buf.length, b->flags, 1};
+    pidx_insert(idx, elo, ehi);
     [g_keep addObject:buf];
-    return g_npool - 1;
+    return idx;
 }
 static void big_take_chunks_locked(big_pool *b, NSMutableArray<id<MTLBuffer>> *gone) {   // caller holds g_mu: removes every non-whole chunk entry of b from g_pools and g_keep
     for (int i = 0; i < g_npool; i++) {
@@ -1865,7 +1948,7 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why,
             [g_dead_pools addObject:old_buf];
         }
         g_pools[n].res = 0;
-        g_pools[i] = g_pools[n]; g_npool--; n = i;
+        g_pools[i] = g_pools[n]; g_npool--; g_pidx_ok = 0; n = i;
         if (old_buf) {
             NSArray<id<MTLBuffer>> *one = @[old_buf];
             big_retire_chunks_note(one);
@@ -1879,12 +1962,16 @@ static int big_lookup(big_pool *b, uint64_t addr, uint64_t len, const char *why,
 static int pool_held(uint64_t addr, uint64_t len) {   // the entry of g_pools holding [addr, addr + len), made by no lookup: an ordinary pool, or an existing chunk
     uint64_t span = (len == MTL_LEN_UNKNOWN || !len) ? 1 : len;
     if (span > UINT64_MAX - addr) return -1;   // an overflowing exclusive end cannot lie in a pool, including the cached one
-    if (g_plast >= 0 && g_plast < g_npool && addr >= g_pools[g_plast].lo && addr + span <= g_pools[g_plast].hi) return g_plast;
+    uint64_t end = addr + span;
+    if (g_plast >= 0 && g_plast < g_npool && addr >= g_pools[g_plast].lo && end <= g_pools[g_plast].hi) return g_plast;
     pidx_sort();
+    if (!g_npool) return -1;
     int lo = 0, hi = g_npool - 1, hit = -1;   // the last one whose start ≤ addr
-    while (lo <= hi) { int m = (lo + hi) / 2; if (g_pools[g_pidx[m]].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
-    if (hit >= 0 && addr + span <= g_pools[g_pidx[hit]].hi) return g_plast = g_pidx[hit];
-    for (int i = 0; i < g_npool; i++) if (addr >= g_pools[i].lo && addr + span <= g_pools[i].hi) return g_plast = i;
+    while (lo <= hi) { int m = (lo + hi) >> 1; if (g_pidx[m].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
+    if (hit < 0) return -1;
+    if (end <= g_pidx[hit].hi) return g_plast = g_pidx[hit].idx;
+    if (g_pidx[hit].max_hi < end) return -1;
+    for (int k = hit - 1; k >= 0 && g_pidx[k].max_hi >= end; k--) if (end <= g_pidx[k].hi) return g_plast = g_pidx[k].idx;
     return -1;
 }
 // The entry for a GPU use of [addr, addr + len): a large pool's chunk is made or lengthened to reach as far as asked (big_lookup)
@@ -1926,13 +2013,20 @@ static uint64_t pool_wired_bytes_locked(uintptr_t lo, uintptr_t hi) {
 // (big_lookup) makes the chunk that holds the range. hle_nvn.c keys_hash asks this whether a shader's code is mapped: through mtl_addr every pool holding shader code went into the
 // residency set, though the GPU never reads it (the shaders run translated): The Great Ace Attorney Chronicles' three chunks, about 5 MB
 int mtl_addr_known(uint64_t addr, uint64_t len) {
+    if (pc_get(addr, len)) return 1;
     pthread_mutex_lock(&g_mu);
-    int b = big_of(addr);
-    int ok = b >= 0 ? (len == MTL_LEN_UNKNOWN ? addr < g_big[b].hi : (len <= UINT64_MAX - addr && addr + len <= g_big[b].hi)) : pool_find(addr, len) >= 0;
+    int b = g_nbig ? big_of(addr) : -1;
+    int ok = b >= 0 ? (len == MTL_LEN_UNKNOWN ? addr < g_big[b].hi : (len <= UINT64_MAX - addr && addr + len <= g_big[b].hi)) : pool_held(addr, len) >= 0;
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
 static int mtl_pool_span_flags(uint64_t addr, uint64_t *lo, uint64_t *hi, uint32_t *flags) {   // The guest range [lo, hi) and NVN pool flags of the pool holding addr, from any thread, making no buffer or chunk
+    const pc_ent *c = pc_get(addr, 1);
+    if (c && !c->is_big) {
+        *lo = c->lo; *hi = c->hi;
+        if (flags) *flags = c->flags;
+        return 1;
+    }
     pthread_mutex_lock(&g_mu);
     int ok = 0;
     if (g_nbig) { int b = big_of(addr); if (b >= 0) { *lo = g_big[b].lo; *hi = g_big[b].hi; if (flags) *flags = g_big[b].flags; ok = 1; } }
@@ -3351,11 +3445,14 @@ typedef struct {
     uint32_t len, copy_len, gen;
     uint8_t state; // replay thread only: 0 unchecked, 1 clean, 2 gpu-written since done
 } ubq_slot;
+enum { UBQ_PCACHE = 4 };
+typedef struct { uint64_t lo, hi; uint8_t sparse; } ubq_pcache_ent;
 struct mtl_ubq {
     struct mtl_ubq *active_next, *free_next;
-    uint64_t done, plo, phi;
+    uint64_t done;
+    ubq_pcache_ent pc[UBQ_PCACHE];
+    uint8_t pc_n;
     uint32_t gen, cap, n;
-    uint8_t plo_sparse;
     ubq_slot *slot;
     ubq_slab *cur_slab;
     ubq_slab **slabs;
@@ -3394,7 +3491,7 @@ mtl_ubq *mtl_ubq_begin(void) {
     }
     if (t) {
         t->done = atomic_load_explicit(&g_done, memory_order_acquire);   // taken under g_ubq_mu before linking into g_ubq_active so ubwp_watermark never passes t->done
-        t->plo = t->phi = 0; t->plo_sparse = 0; t->n = 0; t->cur_slab = NULL; t->nslabs = 0;
+        t->pc_n = 0; t->n = 0; t->cur_slab = NULL; t->nslabs = 0;
         if (!++t->gen) { memset(t->slot, 0, (size_t)t->cap * sizeof *t->slot); t->gen = 1; }
         t->active_next = g_ubq_active; g_ubq_active = t;
     }
@@ -3473,12 +3570,30 @@ void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) {
         if (t->slot[h].gen != t->gen) break;
         if (t->slot[h].addr == addr) { if (len <= t->slot[h].len) return; break; }
     }
-    if (addr < t->plo || addr + size > t->phi) {
-        if (!mtl_pool_span(addr, &t->plo, &t->phi) || addr + size > t->phi) { t->plo = t->phi = 0; t->plo_sparse = 0; return; }
-        t->plo_sparse = (uint8_t)(nvn_sparse_alias(t->plo, t->phi) != 0);
+    uint64_t phi = 0; uint8_t sparse = 0;
+    if (__builtin_expect(t->pc_n > 0 && addr >= t->pc[0].lo && addr < t->pc[0].hi && size <= t->pc[0].hi - addr, 1)) {
+        phi = t->pc[0].hi; sparse = t->pc[0].sparse;
+    } else {
+        int hit = -1;
+        for (uint8_t k = 1; k < t->pc_n; k++) {
+            if (addr >= t->pc[k].lo && addr < t->pc[k].hi && size <= t->pc[k].hi - addr) { hit = k; break; }
+        }
+        if (hit >= 0) {
+            ubq_pcache_ent e = t->pc[hit];
+            for (int k = hit; k > 0; k--) t->pc[k] = t->pc[k - 1];
+            t->pc[0] = e;
+            phi = e.hi; sparse = e.sparse;
+        } else {
+            uint64_t plo = 0;
+            if (!mtl_pool_span(addr, &plo, &phi) || addr >= phi || size > phi - addr) return;
+            sparse = (uint8_t)(nvn_sparse_alias(plo, phi) != 0);
+            uint8_t move = t->pc_n < UBQ_PCACHE ? t->pc_n++ : UBQ_PCACHE - 1;
+            for (int k = move; k > 0; k--) t->pc[k] = t->pc[k - 1];
+            t->pc[0] = (ubq_pcache_ent){ plo, phi, sparse };
+        }
     }
-    if (t->plo_sparse) return;
-    uint64_t copy_len = addr + len <= t->phi ? len : t->phi - addr;
+    if (sparse) return;
+    uint64_t copy_len = addr + len <= phi ? len : phi - addr;
     ubq_slab *s = t->cur_slab;
     if (!s || s->used + len > s->len) { s = ubq_slab_take(t, (size_t)len); if (!s) return; }
     size_t off = s->used; s->used += (size_t)len;
@@ -3574,11 +3689,13 @@ typedef struct {
     void *buf;     // unretained (__bridge void *)id<MTLBuffer>
     uint32_t rec_off;
 } b2tq_ent;
+enum { B2TQ_PCACHE = 4 };
+typedef struct { uint64_t lo, hi; uint32_t flags; uint8_t sparse; } b2tq_pcache_ent;
 struct mtl_b2tq {
     struct mtl_b2tq *active_next, *free_next;
-    uint64_t done, plo, phi;
-    uint32_t pflags;
-    uint8_t plo_sparse;
+    uint64_t done;
+    b2tq_pcache_ent pc[B2TQ_PCACHE];
+    uint8_t pc_n;
     b2tq_ent *ent;
     uint32_t n, cap, cur;
     b2tq_slab *cur_slab;
@@ -3603,7 +3720,7 @@ mtl_b2tq *mtl_b2tq_begin(void) {
     else t = calloc(1, sizeof *t);
     if (t) {
         t->done = atomic_load_explicit(&g_done, memory_order_acquire);   // taken under g_ubq_mu before linking into g_b2tq_active so ubwp_watermark never passes t->done
-        t->plo = t->phi = 0; t->pflags = 0; t->plo_sparse = 0; t->n = 0; t->cur = 0; t->cur_slab = NULL; t->nslabs = 0;
+        t->pc_n = 0; t->n = 0; t->cur = 0; t->cur_slab = NULL; t->nslabs = 0;
         t->active_next = g_b2tq_active; g_b2tq_active = t;
     }
     pthread_mutex_unlock(&g_ubq_mu);
@@ -3708,12 +3825,29 @@ void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_
     size_t nz = c->r.depth ? (size_t)c->r.depth : 1;
     size_t bytes;
     if (__builtin_mul_overflow(img, nz, &bytes) || !bytes || bytes > SIZE_MAX - B2TQ_ALIGN) return;
-    uint64_t addr = c->src;
-    if (addr < t->plo || addr >= t->phi) {
-        if (!mtl_pool_span_flags(addr, &t->plo, &t->phi, &t->pflags)) { t->plo = t->phi = 0; t->pflags = 0; t->plo_sparse = 0; return; }
-        t->plo_sparse = (uint8_t)(nvn_sparse_alias(t->plo, t->phi) != 0);
+    uint64_t addr = c->src, phi = 0; uint32_t pflags = 0; uint8_t sparse = 0;
+    if (__builtin_expect(t->pc_n > 0 && addr >= t->pc[0].lo && addr < t->pc[0].hi, 1)) {
+        phi = t->pc[0].hi; pflags = t->pc[0].flags; sparse = t->pc[0].sparse;
+    } else {
+        int hit = -1;
+        for (uint8_t k = 1; k < t->pc_n; k++) {
+            if (addr >= t->pc[k].lo && addr < t->pc[k].hi) { hit = k; break; }
+        }
+        if (hit >= 0) {
+            b2tq_pcache_ent e = t->pc[hit];
+            for (int k = hit; k > 0; k--) t->pc[k] = t->pc[k - 1];
+            t->pc[0] = e;
+            phi = e.hi; pflags = e.flags; sparse = e.sparse;
+        } else {
+            uint64_t plo = 0;
+            if (!mtl_pool_span_flags(addr, &plo, &phi, &pflags)) return;
+            sparse = (uint8_t)(nvn_sparse_alias(plo, phi) != 0);
+            uint8_t move = t->pc_n < B2TQ_PCACHE ? t->pc_n++ : B2TQ_PCACHE - 1;
+            for (int k = move; k > 0; k--) t->pc[k] = t->pc[k - 1];
+            t->pc[0] = (b2tq_pcache_ent){ plo, phi, pflags, sparse };
+        }
     }
-    if ((t->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || bytes > t->phi - addr || t->plo_sparse) return;
+    if ((pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || bytes > phi - addr || sparse) return;
     if (t->n == t->cap) {
         uint32_t nc = t->cap ? t->cap * 2 : 64;
         b2tq_ent *ne = realloc(t->ent, (size_t)nc * sizeof *ne);
@@ -20644,7 +20778,7 @@ static id<MTLBuffer> gmem_map(void) {
     for (int k = 0; k < g_nbig; k++) if (!g_big[k].full && addr_meets(g_big[k].lo, g_big[k].hi)) big_full_locked(&g_big[k], "raw global memory's pool table");   // the pool table reaches all of a large pool
     gen = atomic_load(&g_pool_gen); pidx_sort();
     for (int k = 0; k < g_npool; k++) {
-        pool_ent *p = &g_pools[g_pidx[k]];
+        pool_ent *p = &g_pools[g_pidx[k].idx];
         if (!addr_meets(p->lo, p->hi)) continue;
         uint64_t lo = MAX((uint64_t)p->lo, end), hi = p->hi;
         if (lo >= hi) continue;
