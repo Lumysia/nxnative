@@ -28,12 +28,18 @@ kernel void geo_pack_scan_legacy(constant geo_pack& j [[buffer(0)]]) {
  uint w=j.topology==1?1u:j.topology==6?2u:3u,n=s<=j.capacity?uint(s):j.capacity-j.capacity%w;
  j.args[0]=n;j.args[1]=1;j.args[2]=0;j.args[3]=0;j.args[4]=0;
 }
-kernel void geo_pack_scan(constant geo_pack& j [[buffer(0)]], uint li [[thread_index_in_threadgroup]], uint3 nt [[threads_per_threadgroup]]) {
- threadgroup ulong sums[256];uint blocks=j.groups/64u+uint(j.groups%64u!=0u),chunk=(blocks+nt.x-1u)/nt.x,lo=li*chunk,hi=min(lo+chunk,blocks);ulong s=0;
- for(uint b=lo;b<hi;b++)s+=j.cnt[j.groups+b];sums[li]=s;threadgroup_barrier(mem_flags::mem_threadgroup);
- for(uint step=1;step<nt.x;step<<=1){ulong add=li>=step?sums[li-step]:0;threadgroup_barrier(mem_flags::mem_threadgroup);sums[li]+=add;threadgroup_barrier(mem_flags::mem_threadgroup);}
- s=li?sums[li-1]:0;for(uint b=lo;b<hi;b++){uint c=j.cnt[j.groups+b];j.cnt[j.groups+b]=uint(min(s,ulong(0xffffffffu)));s+=c;}
- if(li==0){ulong total=sums[nt.x-1];uint w=j.topology==1?1u:j.topology==6?2u:3u,n=total<=j.capacity?uint(total):j.capacity-j.capacity%w;
+kernel void geo_pack_scan(constant geo_pack& j [[buffer(0)]], uint li [[thread_index_in_threadgroup]],
+ uint si [[simdgroup_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]], uint sw [[threads_per_simdgroup]], uint3 nt [[threads_per_threadgroup]]) {
+ threadgroup ulong sg_tot[32]; uint blocks=j.groups/64u+uint(j.groups%64u!=0u),chunk=(blocks+nt.x-1u)/nt.x,lo=li*chunk,hi=min(lo+chunk,blocks); ulong s=0;
+ for(uint b=lo;b<hi;b++) s+=j.cnt[j.groups+b];
+ ulong inc=s;
+ for(uint d=1;d<sw;d<<=1){ulong o=as_type<ulong>(simd_shuffle_up(as_type<uint2>(inc),ushort(d))); if(sl>=d) inc+=o;}
+ if(sl==sw-1u||li==nt.x-1u) sg_tot[si]=inc;
+ threadgroup_barrier(mem_flags::mem_threadgroup);
+ ulong before=inc-s; for(uint k=0;k<si;k++) before+=sg_tot[k];
+ for(uint b=lo;b<hi;b++){uint c=j.cnt[j.groups+b];j.cnt[j.groups+b]=uint(min(before,ulong(0xffffffffu)));before+=c;}
+ if(li==0){uint nsg=(nt.x+sw-1u)/sw; ulong total=0; for(uint k=0;k<nsg;k++) total+=sg_tot[k];
+ uint w=j.topology==1?1u:j.topology==6?2u:3u,n=total<=j.capacity?uint(total):j.capacity-j.capacity%w;
  j.args[0]=n;j.args[1]=1;j.args[2]=0;j.args[3]=0;j.args[4]=0;}
 }
 kernel void geo_pack_small(constant geo_pack& j [[buffer(0)]], uint li [[thread_index_in_threadgroup]],
