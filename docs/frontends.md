@@ -222,7 +222,7 @@ The app's `Info.plist` carries what a packed IPA's does: `GCSupportsControllerUs
 
 ### A Mac app without its game files
 
-`--platform mac-app --romfs separate --keep-extracted` packs the app without the game files (`pack_app.py --no-game-files`). A front end starts its `Contents/MacOS/nxnative` as [above](#starting-a-game), with `DM_LAUNCHER=0` and `DM_ROMFS` (and `DM_AOC_DIR` when the game has add-on content) in the environment; the launcher checks the files there as it checks its own, and does the rest of a start as for a packed app, the send of the saves after the host exits included.
+`--platform mac-app --romfs separate` packs the app without the game files and puts them in `<app name>.data/` beside it (`romfs.img` or `romfs/`, and `aoc/`; APFS clones, `pack_app.py --data-out`). With `--shaders separate` the shader libraries go to `<app name>.shaders/` beside it too (no `ShaderLibraries.bundle`; `pack_app.py --shaders-out`), so an engine update replaces only the app. A front end starts its `Contents/MacOS/nxnative` as [above](#starting-a-game), with `DM_LAUNCHER=0`, `DM_ROMFS` and `DM_AOC_DIR` pointing into the data folder and `DM_MSL_DIR` at the shaders folder; the launcher checks the files there as it checks its own, and does the rest of a start as for a packed app, the send of the saves after the host exits included.
 
 ### Rooms and online play
 
