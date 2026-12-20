@@ -12,26 +12,31 @@
 
 #define MATERIALIZE_S 60   // the longest a fetch waits for a listed iCloud item to download: the launcher's report (SaveSyncReport.waitMs); the host stops waiting sooner at the mount (FETCH_MS)
 
+static int on_this_device(const char *path, struct stat *st) {   // 1: the file's data is here, 0: not yet (absent, or evicted by iCloud: a real entry flagged dataless since macOS 14 and iOS 17), -1: cannot say
+    if (lstat(path, st) != 0) return errno == ENOENT ? 0 : -1;
+    return (st->st_flags & SF_DATALESS) ? 0 : 1;
+}
+
 int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id) {
     @autoreleasepool {
         if (id) memset(id, 0, sizeof *id);
         NSFileManager *fm = [NSFileManager new];
         NSURL *src = [NSURL fileURLWithPath:@(cloud)];
-        // Not there, not even as the placeholder iCloud lists for a file it has not downloaded (.<name>.icloud): no save in the cloud yet
+        // Not there, not even as the placeholder iCloud lists for a file it has not downloaded (.<name>.icloud): no save in the cloud yet. A file iCloud has evicted is there, flagged dataless
         NSString *placeholder = [src.URLByDeletingLastPathComponent URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.icloud", src.lastPathComponent]].path;
         struct stat st;
-        if (lstat(cloud, &st) != 0) {
-            if (errno != ENOENT) return -1;
-            if (lstat(placeholder.fileSystemRepresentation, &st) != 0) return errno == ENOENT ? 0 : -1;
-            // Listed but not on this device: asked for, and waited for until the file is here or iCloud says the download failed (offline, say), so a fetch with no
+        int here = on_this_device(cloud, &st);
+        if (here < 0) return -1;
+        if (here == 0 && lstat(cloud, &st) != 0 && lstat(placeholder.fileSystemRepresentation, &st) != 0) return errno == ENOENT ? 0 : -1;
+        if (here == 0) {
+            // Listed or evicted, but not on this device: asked for, and waited for until the file is here or iCloud says the download failed (offline, say), so a fetch with no
             // network ends at once instead of at the caller's time limit.
             NSDate *start = [NSDate date];
             NSError *ask = nil;
             BOOL asked = [fm startDownloadingUbiquitousItemAtURL:src error:&ask];   // refused: no wait here, the coordinated read is left to download it, as before
             if (!asked) fprintf(stderr, "[dm] save sync: iCloud did not take the download request (%s); reading the cloud's save as it is\n", ask.localizedDescription.UTF8String ?: "no reason given");
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:MATERIALIZE_S];
-            while (asked && lstat(cloud, &st) != 0) {
-                if (errno != ENOENT) return -1;
+            while (asked && (here = on_this_device(cloud, &st)) == 0) {
                 NSError *failed = nil;
                 [src removeAllCachedResourceValues];
                 [src getResourceValue:&failed forKey:NSURLUbiquitousItemDownloadingErrorKey error:nil];
@@ -42,6 +47,7 @@ int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id)
                 }
                 usleep(150 * 1000);
             }
+            if (here < 0) return -1;
             if (asked) fprintf(stderr, "[dm] save sync: the cloud's save downloaded in %.1f s\n", -[start timeIntervalSinceNow]);
         }
         __block int r = -1;
