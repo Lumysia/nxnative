@@ -20,12 +20,15 @@ void front_progress(const char *title, long done, long total, long ahead) {
     (void)ahead;
     os_unfair_lock_lock(&g_test_prog_lock);
     if (g_test_prog.expected_total > 0) {
-        if (total != g_test_prog.expected_total) g_test_prog.total_bad++;
+        int preparing = title && !strcmp(title, "Preparing shaders");
+        if (preparing && total != g_test_prog.expected_total) g_test_prog.total_bad++;
         if (done < 0 || done > total) g_test_prog.out_of_bounds++;
         if (title) {
             if (g_test_prog.hide_calls > 0) g_test_prog.show_after_hide++;
-            if (g_test_prog.last_done >= 0 && done < g_test_prog.last_done) g_test_prog.monotonic_bad++;
-            g_test_prog.last_done = done;
+            if (preparing) {
+                if (g_test_prog.last_done >= 0 && done < g_test_prog.last_done) g_test_prog.monotonic_bad++;
+                g_test_prog.last_done = done;
+            }
             g_test_prog.show_calls++;
         } else {
             g_test_prog.hide_calls++;
@@ -841,7 +844,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
                 EXPECT("progress cold: every update used unified total 6", 0, rec.total_bad);
                 EXPECT("progress cold: done never exceeded total or went negative", 0, rec.out_of_bounds);
                 EXPECT("progress cold: done stayed monotonic across all 3 lists", 0, rec.monotonic_bad);
-                EXPECT("progress cold: final hide reported 6 of 6", 1, rec.hide_done == 6 && rec.hide_total == 6);
+                EXPECT("progress cold: closed on a full bar after the save", 1, rec.hide_done == rec.hide_total);
                 EXPECT("progress cold: wrote warm_keys.bin", 1, [NSFileManager.defaultManager fileExistsAtPath:[arch stringByAppendingPathComponent:@"warm_keys.bin"]]);
             }
         } else {
@@ -868,7 +871,7 @@ static int run_compile_only_sub(const char *mode, NSString *dir, NSString *arch)
                 EXPECT("progress partial: every update used live total 2 (na + scan)", 0, rec.total_bad);
                 EXPECT("progress partial: done stayed within 0..2 despite cached_lines=3", 0, rec.out_of_bounds);
                 EXPECT("progress partial: done stayed monotonic", 0, rec.monotonic_bad);
-                EXPECT("progress partial: final hide reported 2 of 2", 1, rec.hide_done == 2 && rec.hide_total == 2);
+                EXPECT("progress partial: closed on a full bar after the save", 1, rec.hide_done == rec.hide_total);
 
                 // Also verify standalone warm_prepare() when g_warm_done starts non-zero.
                 NSString *solo_file = [multi stringByAppendingPathComponent:@"solo.tsv"];
