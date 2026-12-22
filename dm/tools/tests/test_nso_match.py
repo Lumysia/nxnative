@@ -571,7 +571,7 @@ class Matching(unittest.TestCase):
                   spr_s=21, gmc_s=0, gmc_d=8, gmc_mgr=20, ren_off=0x128, spm_off=0xb00,
                   mu_global=0x3820, mc_branch_bhs=False, drop_mu=False, drop_im=False,
                   drop_spr=False, bad_spu_layout=False, bad_spm_off=False,
-                  bad_gmc_skip=False, bad_gmc_prefix=False, dup_mc=False):
+                  bad_gmc_skip=False, bad_gmc_prefix=False, dup_mc=False, mc_split=None):
             mc_at, mu_at, gmc_at, im_at, spr_at = 0x100, 0x300, 0x500, 0x700, 0x900
             spu_at, spm_upd_at, ren_upd_at, lock_at, unlock_at = 0xb00, 0xd00, 0xe00, 0xf00, 0xf20
             mc_global, im_got = 0x3820, 0x2800
@@ -587,6 +587,7 @@ class Matching(unittest.TestCase):
                     0xf1002000 | (c_reg << 5) | c_reg,                   # subs xC, xC, #8
                     0x54ffff41,                                          # b.ne -24
                 ]
+                if mc_split: loop[-1:] = [mc_split, 0x17fffff9, 0x2a1f03e0 | mc_m]   # 1.5.0: b.eq out; b -28; mov wM, wzr
                 adrp_pc = at + len(loop) * 4
                 return loop + [
                     ADRP(mc_f, adrp_pc, mc_global),
@@ -715,6 +716,7 @@ class Matching(unittest.TestCase):
              (0x3400006d, 0x31000dad, 0x340000af, 0x31000def, 0x31000d4a, 0x1a9f27f6, STRX(31, 23, 2),
               LDRX(11, 19, 4), STRX(31, 11, 0), LDRX(12, 24, 0), LDRX(12, 12, 0x130 // 8), LDRX(12, 12, 0xb10 // 8), BLR(8)),
              False),
+            (build(mc_split=0x54000060), (0x34000069, 0x31000d29, 0x340000a8, 0x31000d08), True),   # b.eq +12, to the frame-counter load
         ):
             matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
             self.assertEqual(len(matches), 1)
@@ -738,6 +740,7 @@ class Matching(unittest.TestCase):
         for bad_img, why in (
             (build(mu_global=0x3840), 'gsys frame counter global mismatch'),
             (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
+            (build(mc_split=0x54000080), 'ModelComponent::tryFinalize'),   # b.eq past the start of the load
             (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
             (build(drop_im=True), 'InstancedModel::isRenderFinished'),
             (build(drop_spr=True), 'ScreenPicker::read'),
