@@ -22,6 +22,7 @@ It returns the operands for the stub or raises MatchError before any site is wri
 No fuzzy matching or guessed function boundaries; every locator finds exactly one place
 with its assumptions checked, or none.
 """
+import bisect
 import hashlib
 import json
 import struct
@@ -40,6 +41,22 @@ def _signed(n, bits):
     return n - (1 << bits) if n & (1 << (bits - 1)) else n
 
 
+def adrp_add_target(img, at):
+    """Decode `adrp xR, page; add xR, xR, #imm` at module offset `at`, or return None."""
+    w0, w1 = struct.unpack_from('<II', img, at)
+    if (w0 & 0x9f000000) != 0x90000000 or (w1 & 0xff800000) != 0x91000000:
+        return None
+    rd = w0 & 0x1f
+    if (w1 & 0x1f) != rd or ((w1 >> 5) & 0x1f) != rd:
+        return None
+    imm = ((w0 >> 5) & 0x7ffff) << 2 | ((w0 >> 29) & 3)
+    page = (at & ~0xfff) + (_signed(imm, 21) << 12)
+    off = (w1 >> 10) & 0xfff
+    if (w1 >> 22) & 1:
+        off <<= 12
+    return page + off
+
+
 def _relative(w):
     """(immediate-bit mask, signed byte displacement) for direct branches."""
     if w & 0x7c000000 == 0x14000000: return 0x03ffffff, _signed(w & 0x3ffffff, 26) * 4
@@ -51,6 +68,30 @@ def _relative(w):
 
 def _pc_relative(w):
     return _relative(w) or w & 0x1f000000 == 0x10000000 or w & 0x3b000000 == 0x18000000
+
+
+def locator_searches(module):
+    """Return a function bounds lookup and an aligned instruction search for this module's text."""
+    img, text_end = module.image, module.text_end
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    def scan_words(pat_words):
+        pat = struct.pack('<' + 'I' * len(pat_words), *pat_words)
+        hits, pos = [], img.find(pat, 0, text_end)
+        while pos >= 0:
+            if pos % 4 == 0:
+                hits.append(pos)
+            pos = img.find(pat, pos + 1, text_end)
+        return hits
+
+    return fn_of, scan_words
 
 
 class Image:
@@ -70,6 +111,16 @@ class Image:
                 raise MatchError(f'conflicting function boundaries at {start:#x}')
             self.functions[start] = end
         self.imports = None
+        self._text = None
+
+    @property
+    def text(self):
+        """Lazily cached read-only uint32 view of the module's executable text words."""
+        view = getattr(self, '_text', None)
+        if view is None:
+            view = memoryview(bytes(self.image[:min(self.text_end, len(self.image)) // 4 * 4])).cast('I')
+            self._text = view
+        return view
 
     def _body(self, start):
         if start in self.bodies: return self.bodies[start]
