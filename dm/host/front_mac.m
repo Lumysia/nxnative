@@ -1617,7 +1617,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
         NSString *figure = dump.lastPathComponent.stringByDeletingPathExtension ?: @"";
         NSMenuItem *it = [menu addItemWithTitle:figure action:@selector(scanFigure:) keyEquivalent:@""];
         it.target = self; it.representedObject = dump;
-        it.state = [figure isEqualToString:onReader] ? NSControlStateValueOn : NSControlStateValueOff;
+        it.state = onReader && [figure isEqualToString:onReader] ? NSControlStateValueOn : NSControlStateValueOff;
     }
     if (collection.count) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *file = [menu addItemWithTitle:@"Scan Amiibo from File…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];

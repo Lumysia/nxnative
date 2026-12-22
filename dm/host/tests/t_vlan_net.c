@@ -67,8 +67,8 @@ static int loopback_socket(int type) {
     if (fd < 0 || bind(fd, (struct sockaddr *)&self, sizeof self) != 0) { perror("t_vlan_net: a socket on 127.0.0.1"); exit(1); }
     return fd;
 }
-static ssize_t receive(int fd, void *buf, size_t n) {
-    return fd < 0 ? -1 : recv(fd, buf, n, 0);   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): no lock is held here; the analyzer takes the refused trylock in dm_host_mutex_lock for a second hold
+static ssize_t receive(int fd, void *buf, size_t n, int flags) {
+    return fd < 0 ? -1 : recv(fd, buf, n, flags);   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): no lock is held here; the analyzer takes the refused trylock in dm_host_mutex_lock for a second hold
 }
 static int connect_in(uint16_t listener_n, const char *who, uint16_t who_port_n) {
     int fd = loopback_socket(SOCK_STREAM);
@@ -95,7 +95,7 @@ int main(void) {
     CHECK(dm_net_vlan() && dm_net_local_play() && !dm_net_lan_isolated(), "DM_NETWORK=vlan with an address and a relay");
 
     uint8_t buf[128]; struct sockaddr_in from; int kind = -1; uint32_t a = 0; uint16_t p = 0, lp = 0;
-    CHECK(readable(g_relay, 2000) && receive(g_relay, buf, sizeof buf) == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, NULL, NULL, &lp) &&
+    CHECK(readable(g_relay, 2000) && receive(g_relay, buf, sizeof buf, 0) == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, NULL, NULL, &lp) &&
           kind == DM_VLAN_HELLO && lp, "the inbox says hello");
     g_inbox = lp;
 
@@ -172,7 +172,7 @@ int main(void) {
     CHECK(carried >= 0 && peer.sin_port == lp, "then the connection from the port it named");
     n = sizeof src;
     CHECK(h_sk_GetPeerName(c, src, &n) == 0 && addr_of(src) == ip("10.13.0.9") && port_n(src) == htons(6000), "GetPeerName is the player");
-    CHECK(h_sk_Send(c, "hi", 2, 0) == 2 && recv(carried, data, 2, MSG_WAITALL) == 2, "bytes go through");
+    CHECK(h_sk_Send(c, "hi", 2, 0) == 2 && receive(carried, data, 2, MSG_WAITALL) == 2, "bytes go through");
     close(carried); h_sk_Close(c);
 
     int l = h_sk_Socket(2, 1 | 0x20000000, 0);
@@ -182,7 +182,7 @@ int main(void) {
     dm_guest_sleep_ns(20000000);
     uint64_t t0 = ms_now(); n = sizeof src;
     CHECK(h_sk_Accept(l, src, &n) == -1 && h_sk_GetLastError() == 11 && ms_now() - t0 < 100, "an unnamed connection is closed without waiting: EAGAIN");
-    CHECK(readable(silent, 1000) && receive(silent, data, 1) <= 0, "and the relay sees it closed");
+    CHECK(readable(silent, 1000) && receive(silent, data, 1, 0) <= 0, "and the relay sees it closed");
     close(silent);
     int named = connect_in(port_n(na), "10.13.0.4", htons(7000));
     dm_guest_sleep_ns(20000000);
@@ -211,12 +211,12 @@ int main(void) {
     int bridge = loopback_socket(SOCK_DGRAM);
     dm_vlan_header_write(change, DM_VLAN_NETWORK, ip("10.13.0.5"), host_port(bridge), htons(16));
     sendto(bridge, change, sizeof change, 0, (struct sockaddr *)&box, sizeof box);
-    CHECK(readable(bridge, 2000) && receive(bridge, buf, sizeof buf) == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, NULL, NULL, NULL) && kind == DM_VLAN_HELLO,
+    CHECK(readable(bridge, 2000) && receive(bridge, buf, sizeof buf, 0) == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, NULL, NULL, NULL) && kind == DM_VLAN_HELLO,
           "another room's bridge hears the inbox's hello");
     CHECK(dm_net_local_play() && !dm_net_room_gone(), "local play again, without restarting the game");
     address(na, "0.0.0.0", 0); n = sizeof na;
     CHECK(h_sk_Bind(u, na, 16) == 0 && h_sk_GetSockName(u, na, &n) == 0 && addr_of(na) == ip("10.13.0.5"), "the socket is on the new room's address");
-    CHECK(h_nsk_SendTo(u, "back", 4, 0, to, 16) == 4 && readable(bridge, 2000) && receive(bridge, buf, sizeof buf) == DM_VLAN_HEADER + 4 &&
+    CHECK(h_nsk_SendTo(u, "back", 4, 0, to, 16) == 4 && readable(bridge, 2000) && receive(bridge, buf, sizeof buf, 0) == DM_VLAN_HEADER + 4 &&
           !dm_vlan_header_read(buf, &kind, &a, NULL, NULL) && kind == DM_VLAN_DATA && a == ip("10.13.0.9"), "and its datagrams go to the new bridge");
     h_sk_Close(u); close(bridge);
 

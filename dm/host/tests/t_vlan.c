@@ -16,7 +16,8 @@ static uint32_t ip(const char *s) { struct in_addr a; inet_pton(AF_INET, s, &a);
 
 static int udp_on(uint16_t port_n) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    return fd >= 0 && dm_vlan_bind(fd, port_n) == 0 ? fd : -1;
+    if (fd < 0 || dm_vlan_bind(fd, port_n) != 0) { perror("t_vlan: a socket on 127.0.0.1"); exit(1); }
+    return fd;
 }
 
 static uint16_t port_of(int fd) {
@@ -47,7 +48,6 @@ static int left_twice(void) { return g_left == 2; }
 
 int main(void) {
     int relay = udp_on(0);
-    CHECK(relay >= 0, "the relay's socket");
     char env[16];
     snprintf(env, sizeof env, "%u", ntohs(port_of(relay)));
     setenv("DM_VLAN_RELAY", env, 1);
