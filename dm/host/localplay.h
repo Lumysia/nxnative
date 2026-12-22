@@ -38,6 +38,7 @@ typedef struct {
 int lp_parse(const char *text, size_t n, lp_table *t, char *err, size_t errn);
 void lp_free(lp_table *t);
 void lp_merge(lp_table *base, lp_table *over);
+int lp_trace_add(lp_table *t, char *prefix);   // takes the malloced prefix; -1 when out of memory
 int lp_traced(const lp_table *t, const char *symbol);
 const lp_entry *lp_lookup(const lp_table *t, const char *symbol, unsigned mode);
 void lp_apply(const lp_entry *e, const uint64_t *args);   // args: the call's x0-x8

@@ -280,9 +280,8 @@ static int friend_wanted(const room_friend *r, const uint8_t *filter) {
 uint32_t dm_online_friends(int *count, void *out, int offset, int max, const void *filter, int ids) {
     if (!count) return 1;
     *count = 0;
-    static room_friend list[FRIENDS_MAX];
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
+    room_friend *list = malloc(FRIENDS_MAX * sizeof *list);
+    if (!list) return 1;
     int total = read_friends(list, FRIENDS_MAX), seen = 0, written = 0;
     for (int i = 0; i < total && written < max; i++) {
         if (!friend_wanted(&list[i], filter)) continue;
@@ -302,9 +301,9 @@ uint32_t dm_online_friends(int *count, void *out, int offset, int max, const voi
         }
         written++;
     }
-    static int told;
-    if (!told) { told = 1; LOG("[net] the friend list: %d friends of the player's online identity", total); }
-    pthread_mutex_unlock(&lock);
+    static _Atomic int told;
+    if (!atomic_exchange(&told, 1)) LOG("[net] the friend list: %d friends of the player's online identity", total);
+    free(list);
     *count = written;
     return 0;
 }
@@ -313,9 +312,8 @@ uint32_t dm_online_friends(int *count, void *out, int offset, int max, const voi
 // anyone else (met in a room, not a friend) gets a valid profile with an empty name, as a console that cannot reach them
 uint32_t dm_online_profiles(void *out, const uint64_t *ids, int count) {
     if (!out || !ids || count < 0) return 1;
-    static room_friend list[FRIENDS_MAX];
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&lock);
+    room_friend *list = malloc(FRIENDS_MAX * sizeof *list);
+    if (!list) return 1;
     int total = read_friends(list, FRIENDS_MAX);
     for (int i = 0; i < count; i++) {
         uint8_t *p = (uint8_t *)out + (size_t)i * 0x100;
@@ -325,7 +323,7 @@ uint32_t dm_online_profiles(void *out, const uint64_t *ids, int count) {
             if (list[k].id == ids[i]) { memcpy(p + 8, list[k].name, strlen(list[k].name)); break; }
         p[0xd0] = ids[i] != 0;
     }
-    pthread_mutex_unlock(&lock);
+    free(list);
     return 0;
 }
 

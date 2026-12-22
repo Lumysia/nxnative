@@ -487,6 +487,9 @@ def copy_runtime(python, sources, destination):
         shutil.copy(source, copy_path)
 
 
+OUTSIDE_THE_APP = {'data_out': None, 'shaders_out': None}
+
+
 def pack(a):
     out = Path(a.out).resolve()
     if out.suffix != '.app': raise SystemExit(f'the output must end in .app: {out}')
@@ -507,8 +510,8 @@ def pack(a):
         with contextlib.suppress(OSError):
             if key_file.is_file(): os.replace(key_file, set_aside)
     try:
-        a = argparse.Namespace(**vars(a))
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', 'shaders_out', 'data_out'):
+        a = argparse.Namespace(**OUTSIDE_THE_APP | vars(a))
+        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', *OUTSIDE_THE_APP):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
         romfs_overlays = [str(Path(d).resolve()) for d in (getattr(a, 'romfs_overlay', None) or []) if d]
         for d in romfs_overlays:

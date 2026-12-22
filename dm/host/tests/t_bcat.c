@@ -3,6 +3,7 @@
 #define DM_ONLINE_IMPL
 #include "../hle_bcat.c"
 #include <assert.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -10,6 +11,8 @@
 
 static int online;
 int dm_online_enabled(void) { return online; }
+
+static int rm_tree_entry(const char *p, const struct stat *st, int type, struct FTW *w) { (void)st; (void)type; (void)w; return remove(p); }
 
 int main(void) {
     uint8_t progress[0x260] = {0}, other[0x260] = {0}, dir[64] = {0}, file[64] = {0};
@@ -92,7 +95,7 @@ int main(void) {
     assert(h_bcat_FileOpen(file, "secret") == RES_BCAT_NOT_FOUND && h_bcat_FileOpen(file, "stadium/missing") == RES_BCAT_NOT_FOUND);
     h_bcat_Unmount();
     dm_bcat_teardown();
-    snprintf(path, sizeof path, "rm -rf '%s'", root); assert(system(path) == 0);
+    assert(nftw(root, rm_tree_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     unsetenv("DM_BCAT");
     assert(h_bcat_Mount() == RES_FAIL);
     puts("t_bcat: refused offline, done and empty in a room, the player's copy served in both layouts");

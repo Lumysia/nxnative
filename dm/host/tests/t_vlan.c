@@ -16,13 +16,13 @@ static uint32_t ip(const char *s) { struct in_addr a; inet_pton(AF_INET, s, &a);
 
 static int udp_on(uint16_t port_n) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    return fd >= 0 && dm_vlan_bind(fd, port_n) == 0 ? fd : -1;
+    if (fd < 0 || dm_vlan_bind(fd, port_n) != 0) { perror("t_vlan: a socket on 127.0.0.1"); exit(1); }
+    return fd;
 }
 
 static uint16_t port_of(int fd) {
     struct sockaddr_in a = {0}; socklen_t n = sizeof a;
-    getsockname(fd, (struct sockaddr *)&a, &n);
-    return a.sin_port;
+    return fd >= 0 && getsockname(fd, (struct sockaddr *)&a, &n) == 0 ? a.sin_port : 0;
 }
 
 static int readable(int fd) { struct pollfd p = {.fd = fd, .events = POLLIN}; return poll(&p, 1, 2000) == 1; }
@@ -48,7 +48,6 @@ static int left_twice(void) { return g_left == 2; }
 
 int main(void) {
     int relay = udp_on(0);
-    CHECK(relay >= 0, "the relay's socket");
     char env[16];
     snprintf(env, sizeof env, "%u", ntohs(port_of(relay)));
     setenv("DM_VLAN_RELAY", env, 1);
@@ -117,7 +116,7 @@ int main(void) {
     CHECK(recv(accepted, buf, 2, MSG_WAITALL) == 2 && !memcmp(buf, "hi", 2), "the stream is the player's bytes alone");
     CHECK(dm_vlan_accepted(accepted, &a, &p) < 0, "a name is used once");
     int silent = socket(AF_INET, SOCK_STREAM, 0);
-    connect(silent, (struct sockaddr *)&gl, sizeof gl);
+    CHECK(connect(silent, (struct sockaddr *)&gl, sizeof gl) == 0, "a connection without a name");
     int unnamed = accept(game_listener, NULL, NULL);
     CHECK(dm_vlan_accepted(unnamed, &a, &p) < 0 && errno == ECONNABORTED, "a connection nobody named is refused at once");
     CHECK(readable(relay) && recv(relay, hello, sizeof hello, 0) == DM_VLAN_HEADER && !dm_vlan_header_read(hello, &hk, NULL, NULL, NULL) && hk == DM_VLAN_HELLO,
@@ -126,7 +125,7 @@ int main(void) {
     dm_vlan_bind(liar, 0);
     dm_vlan_header_write(h, DM_VLAN_CONNECT, ip("10.13.0.2"), htons(6000), port_of(liar));
     sendto(relay, h, sizeof h, 0, (struct sockaddr *)&box, sizeof box);
-    connect(liar, (struct sockaddr *)&gl, sizeof gl);
+    CHECK(connect(liar, (struct sockaddr *)&gl, sizeof gl) == 0, "a connection named as this player");
     int itself = accept(game_listener, NULL, NULL);
     CHECK(dm_vlan_accepted(itself, &a, &p) < 0, "a name that is this player is not taken");
 

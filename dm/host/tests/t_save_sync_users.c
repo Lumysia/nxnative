@@ -265,7 +265,8 @@ static void slots_unnamed(void) {
 }
 
 int main(void) {
-    snprintf(root, sizeof root, "%s/dm-save-sync-users-XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    const char *tmp = getenv("TMPDIR");
+    snprintf(root, sizeof root, "%s/dm-save-sync-users-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(root)) return 1;
     snprintf(cloud, sizeof cloud, "%s/cloud", root);
     snprintf(game, sizeof game, "%s/0100A00000AB0000", cloud);

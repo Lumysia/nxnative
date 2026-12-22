@@ -108,8 +108,9 @@ int main(void) {
     uint8_t buf[8192];
     void *info = NULL;
     uint32_t ids[3] = {7, 1, 0x3e8};
-    CHECK(dm_online_builtin_certs(&info, buf, sizeof buf, ids, 3) == 0, "the game gets its authorities");
+    CHECK(dm_online_builtin_certs(&info, buf, sizeof buf, ids, 3) == 0 && info, "the game gets its authorities");
     online_cert_info *got = info;
+    if (!got) return 1;
     CHECK(got[0].id == 7 && got[1].id == 1 && got[2].id == 0x3e8 && got[3].id == 0 && got[3].data == NULL, "each under the id it asked for, then an empty entry");
     CHECK(got[0].status == 0 && got[2].size == n && got[2].data && !memcmp(got[2].data, der, n), "every entry is the room CA, enabled and trusted");
     uint32_t id = 7;
