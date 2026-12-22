@@ -5,6 +5,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define k_uid ((Uid[]){user_uid(0)}[0])
 void hle_signal_system_event(void *g) { (void)g; }
 void dm_applet_enter(const char *name) { (void)name; }
 void dm_applet_leave(void) {}

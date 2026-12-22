@@ -8,6 +8,7 @@ static ssize_t account_pwrite(int fd, const void *buf, size_t n, off_t off);
 #include "../hle_account.c"
 #include <assert.h>
 #include <sys/wait.h>
+#define k_uid ((Uid[]){user_uid(0)}[0])
 ssize_t pwrite(int, const void *, size_t, off_t);
 static int fail_write, selected;
 static ssize_t account_pwrite(int fd, const void *buf, size_t n, off_t off) {

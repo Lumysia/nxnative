@@ -11,8 +11,6 @@ typedef struct { uint64_t v[2]; } Uid;
 typedef struct { uint64_t v[3]; } UserHandle;
 _Static_assert(sizeof(Uid) == 16 && sizeof(UserHandle) == 24, "account ABI");
 static Uid user_uid(int i) { Uid uid; dm_user_uid(i, uid.v); return uid; }
-static const Uid *first_uid(void) { static Uid u; u = user_uid(0); return &u; }
-#define k_uid (*first_uid())
 #define RES_ACC_CANCELED (124u | 1u << 9)
 
 // The SDK's third handle word owns a session. Give each open a unique token:
