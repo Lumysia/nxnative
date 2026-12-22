@@ -32,7 +32,7 @@ MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ 
 TABLES = ('shader_map.tsv', 'c1_full.tsv', 'cb_extent.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')
 MANIFEST_TABLES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')   # prefer the compressed seed list when both exist
 RUNTIME_TABLES = ('game.tsv', 'shader_facts.tsv', 'bf_want.tsv')
-PSO_FILES = ('*.mtl4a', '*-prewarm-*.keys', 'prebuilt.tsv', 'rest_pairs.tsv', 'archive.tsv', 'prewarm.tsv')   # what the app takes of pso_offline.py's output folder
+PSO_FILES = ('*.mtl4a', '*.keys', 'prebuilt.tsv', 'rest_pairs.tsv', 'archive.tsv', 'prewarm.tsv')   # what the app takes of pso_offline.py's output folder
 EXE = 'nxnative'   # the launcher's file name (Contents/MacOS/nxnative)
 ICON_SIZES = (16, 32, 128, 256, 512)
 DETRITUS = ('.DS_Store',)   # Finder leftovers beside the AppleDouble "._name" files, see detritus() and strip_detritus()
@@ -510,6 +510,10 @@ def pack(a):
         a = argparse.Namespace(**vars(a))
         for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon', 'html', 'control_nacp', 'shaders_out', 'data_out'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
+        romfs_overlays = [str(Path(d).resolve()) for d in (getattr(a, 'romfs_overlay', None) or []) if d]
+        for d in romfs_overlays:
+            if not Path(d).is_dir(): raise SystemExit(f'no such RomFS overlay folder: {d}')
+        if romfs_overlays or hasattr(a, 'romfs_overlay'): a.romfs_overlay = romfs_overlays or None
         mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         gls = supplemental_gl(a.msl, a.tables)
         files += gls
@@ -552,7 +556,7 @@ def pack(a):
         commit = source_commit()   # The reuse key and Info.plist name the same checkout snapshot.
         # where the record is kept (--key) is not an input of the app
         inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
-                  'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
+                  'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *romfs_overlays, *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'runtime_python': inventory(runtime_python) if runtime_python else None,
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
@@ -582,7 +586,11 @@ def pack(a):
     if a.data_out: trees = {'romfs': None, 'aoc': None, 'programs': None}
     clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
     if is_chain_library(msl): clone['msl'] = False   # copy_msl writes it, which the free-space check below counts
-    need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
+    overlay_dirs = [Path(d) for d in romfs_overlays]
+    overlay_clone = [can_clone(d, res) for d in overlay_dirs]
+    need = (sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k])
+            + sum(tree_bytes(d) for d, cl in zip(overlay_dirs, overlay_clone) if not cl)
+            + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps))
     if need:
         free = vol_space.free_bytes(res)
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
@@ -633,6 +641,12 @@ def pack(a):
         step('shader libraries (outside the app)'); shutil.rmtree(a.shaders_out, ignore_errors=True); fill_msl(Path(a.shaders_out))
     else: place('ShaderLibraries', 'msl', 'shader libraries', [lib_code, msl_name, [took[str(p)] for p in msls + gls], program_lib_keys], fill_msl)
     if aoc and not a.data_out: place('AddOnContent', 'aoc', 'add-on content', inventory(aoc), lambda d: copy([aoc], d, clone['aoc']))
+    if overlay_dirs:
+        def fill_mods(d):
+            d.mkdir(parents=True)
+            for idx, (src, cl) in enumerate(zip(overlay_dirs, overlay_clone)):
+                copy([src], d / f'{idx:03d}', cl)
+        place('Mods', 'mods', 'mod folders', [(i, inventory(d)) for i, d in enumerate(overlay_dirs)], fill_mods)
     if pso: place('PipelineArchive', 'pso', 'pipeline archive', [took[str(p)] for p in pso], lambda d: (d.mkdir(parents=True), copy(pso, d, clone['pso'])))
     rtop = 'romfs.img' if romfs.is_file() else 'romfs'
     if a.data_out:
@@ -680,14 +694,14 @@ def pack(a):
     replace_app(tmp, out)
     # The large inputs as the keys took them, each with the SHA-256 of its bytes where one is known (as_packed): the app's copy's for a clone (the RomFS image, the pipeline
     # archive's files), the library image's read above, or kept from the last record when its bundle was cloned
-    sealed, sources = seals(out), {}
+    sealed, packed = seals(out), {}
     def note(path, row, sha):
-        if sha: sources[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
+        if sha: packed[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
     bundled = lambda name, rel: sealed.get(str(data_bundle(Path('Contents'), name) / 'Contents/Resources' / rel))
     if romfs.is_file(): note(romfs, [str(romfs), *romfs_rows[0][1:]], bundled('GameData', rtop))
     for f in pso: note(f, [str(f), *took[str(f)]], bundled('PipelineArchive', f'pso/{f.name}'))
     if image: note(image, [str(image), *took[str(image)]], read.get(str(image)) or (last.get(str(image)) or {}).get('sha256'))
-    try: write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': sources})
+    try: write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': packed})
     except BaseException:
         if had_old: replace_app(tmp, out)
         else: out.rename(tmp)
@@ -711,6 +725,7 @@ def parse(argv):
     ap.add_argument('--runtime-python', help='bundle the NVN shader compiler with this relocatable Python installation')
     ap.add_argument('--font', required=True, help='the folder of the shared-font stand-ins (nintendo_ext.ttf)')
     ap.add_argument('--aoc', help='the DLC RomFS images or folders by index')
+    ap.add_argument('--romfs-overlay', action='append', help='mod folder(s) of game files (each a RomFS root, first wins), packed into Mods.bundle as mods/000, mods/001, ...')
     ap.add_argument('--pso', help='the pipeline archive made offline for this Mac (pso_offline.py --platform macos output: <arch>.mtl4a, prebuilt.tsv)')
     ap.add_argument('--pso-pairs', help='pso_pairs.tsv for a profile that has none (the shader split\'s copy)')
     ap.add_argument('--html', help='the offline HTML pages (nx_extract --html; Resources/html, handed to the host as DM_HTML)')

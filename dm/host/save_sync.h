@@ -74,7 +74,8 @@ int save_sync_part_dir(const char *base, int part, char *out, size_t n);
 int save_sync_device_part(void);
 
 // ---- the host ----
-// Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
+// Process-level save store ownership (nonblocking OS-released flock on <base>.lock on macOS; no-op validator on iOS,
+// where one process runs per container and RunningBoard terminates an app suspended while holding a file lock, 0xdead10cc):
 // Prevents competing processes (two host runs, or a host and the Mac launcher's post-exit upload) from racing
 // on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
 // SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).

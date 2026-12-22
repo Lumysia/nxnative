@@ -20,7 +20,7 @@ concurrency:
 
 env:
   # The toolchain the project supports (README: Xcode 27.2; dm/gfx/tools/dmsh_chain.lock: its Metal compiler), on GitHub's xcode-27 image (macOS 27, a preview image),
-  # named by path so the image's default moving to another Xcode does not move CI. The build check checks the Metal compiler against the lock first.
+  # named by path so the image's default moving to another Xcode does not move CI. The build check checks the Metal compiler against the minimum and recommended lock first.
   # dm/tools/tests/test_ci_toolchain.py keeps this version, the image and README's in step
   DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
   GAME: 010015100B514000   # Super Mario Bros. Wonder: the profile the host and gfx tests are built for (any profile does; the tests are about code, not the game)
@@ -42,6 +42,7 @@ jobs:
     outputs:
       run_c: ${{ steps.filter.outputs.run_c }}
       run_ios: ${{ steps.filter.outputs.run_ios }}
+      run_gui: ${{ steps.filter.outputs.run_gui }}
       run_tool_linux: ${{ steps.filter.outputs.run_tool_linux }}
       run_tool_mac: ${{ steps.filter.outputs.run_tool_mac }}
       run_coverage: ${{ steps.filter.outputs.run_coverage }}
@@ -71,7 +72,7 @@ jobs:
                       print(f'{k}={val}')
 
           all_on = {
-              'run_c': True, 'run_ios': True, 'run_tool_linux': True, 'run_tool_mac': True,
+              'run_c': True, 'run_ios': True, 'run_gui': True, 'run_tool_linux': True, 'run_tool_mac': True,
               'run_coverage': True, 'run_coverage_c': True, 'run_coverage_py': True,
           }
 
@@ -129,6 +130,7 @@ jobs:
 
           run_c = any(not is_non_c_file(p) for p in files)
           run_ios = run_c or any(p.startswith('dm/ios/') and not p.startswith('dm/ios/tests/') for p in files)
+          run_gui = any(is_gui_only_file(p) or p == 'dm/tools/tests/test_gui_app.py' for p in files)
           run_tool_linux = any(not is_gui_only_file(p) for p in files)
           run_tool_mac = any(not (is_gui_only_file(p) or is_pure_doc_file(p)) for p in files)
           run_cov_c = run_c
@@ -143,6 +145,7 @@ jobs:
           emit({
               'run_c': run_c,
               'run_ios': run_ios,
+              'run_gui': run_gui,
               'run_tool_linux': run_tool_linux,
               'run_tool_mac': run_tool_mac,
               'run_coverage': run_cov,
@@ -572,3 +575,23 @@ jobs:
           name: logs-ios-build
           path: logs
           retention-days: 7
+
+  # Runs on pull_request (and workflow_dispatch) when gui/ changes; pushes to main run the same checks inside gui-release.yml.
+  gui-tests:
+    name: macOS GUI unit tests and bundle build
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.run_gui == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run GUI unit tests
+        run: swift test --package-path gui
+      - name: Check GUI privacy strings and bundled repo
+        run: python3 -m unittest dm/tools/tests/test_gui_app.py
+      - name: Build NxNative.app bundle (no DMG)
+        env:
+          MAKE_DMG: "0"
+        run: /bin/bash ./gui/build_app.sh

@@ -15,6 +15,7 @@ void dm_applet_enter(const char *name) { (void)name; }
 void dm_applet_leave(void) {}
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 void dm_thread_native_wait(int entering) { (void)entering; }
+void *front_metal_layer(void) { return NULL; }
 int front_user_select(const front_user *users, int n, int create, int skip) { (void)users; (void)n; (void)create; (void)skip; return FRONT_USER_CANCEL; }
 
 int main(void) {
