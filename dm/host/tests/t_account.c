@@ -38,6 +38,11 @@ static void *session_thread(void *unused) {
     }
     return NULL;
 }
+static void *picture_thread(void *jpeg) {
+    uint64_t len = 0; uint8_t got[16] = {0};
+    assert(h_acc_LoadImage(&len, got, sizeof got, &k_uid) == RES_OK && len == 6 && !memcmp(got, jpeg, 6));
+    return NULL;
+}
 struct pop_race_arg { UserHandle users[8]; int n; };
 static void *pop_race_thread(void *p) {
     struct pop_race_arg *a = p;
@@ -413,8 +418,10 @@ int main(int argc, char **argv) {
         setenv("DM_ROOM_NICK", "Room Hero", 1); setenv("DM_ROOM_PICTURE", tmpl, 1);
         char room_nick[33] = "";
         assert(h_acc_GetNick(room_nick, &k_uid) == RES_OK && !strcmp(room_nick, "Room Hero"));
-        uint64_t len = 0; uint8_t got[16] = {0};
-        assert(h_acc_LoadImage(&len, got, sizeof got, &k_uid) == RES_OK && len == sizeof jpeg && !memcmp(got, jpeg, sizeof jpeg));
+        pthread_t readers[4];
+        for (int i = 0; i < 4; i++) assert(!pthread_create(&readers[i], NULL, picture_thread, (void *)jpeg));
+        for (int i = 0; i < 4; i++) assert(!pthread_join(readers[i], NULL));
+        uint64_t len = 0;
         Uid second = user_uid(1);
         assert(h_acc_LoadImage(&len, NULL, 0, &second) == RES_OK && len == sizeof k_profile_jpeg - 1);
         unsetenv("DM_ROOM_NICK"); unsetenv("DM_ROOM_PICTURE"); unlink(tmpl);
