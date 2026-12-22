@@ -62,7 +62,7 @@ int main(void) {
     int ffd = mkstemp(friends);
     FILE *ff = ffd >= 0 ? fdopen(ffd, "w") : NULL;
     if (ff) {
-        fputs("a1b2c3d4e5f60718\t2\t1\tSelina\n00000000000000aa\t1\t0\tKaito\nbad\n00000000000000bb\t0\t0\t\n", ff);
+        fputs("a1b2c3d4e5f60718\t2\t1\tMia\n00000000000000aa\t1\t0\tKaito\nbad\n00000000000000bb\t0\t0\t\n", ff);
         fclose(ff);
         setenv("DM_ONLINE_FRIENDS", friends, 1);
         setenv("DM_NSA_ID", "00000000000000a0", 1);
@@ -73,7 +73,7 @@ int main(void) {
         uint64_t id = 0;
         CHECK(!dm_online_friends(&count, list, 0, 4, any, 0) && count == 3, "the friend list has every friend in the file and skips a bad line");
         memcpy(&id, list + 0x10, 8);
-        CHECK(id == 0xa1b2c3d4e5f60718ull && !strcmp((char *)list + 0x18, "Selina") && list[0x58] == 2 && list[0x5c] == 1 && list[0x120] == 1 && list[0x128] == 1,
+        CHECK(id == 0xa1b2c3d4e5f60718ull && !strcmp((char *)list + 0x18, "Mia") && list[0x58] == 2 && list[0x5c] == 1 && list[0x120] == 1 && list[0x128] == 1,
               "a friend in the room: account id, nickname, in-room status, favorite, valid");
         CHECK(!dm_online_friends(&count, list, 0, 4, in_room, 0) && count == 1, "the online-play filter keeps friends in the room");
         CHECK(!dm_online_friends(&count, list, 0, 4, favorites, 0) && count == 1, "the favorite filter keeps favorites");
@@ -82,7 +82,7 @@ int main(void) {
               "in a room the friend list is the room's, not the local play table's");
         static uint8_t profiles[2 * 0x100];
         uint64_t asked[2] = {0xa1b2c3d4e5f60718ull, 0x1234};
-        CHECK(!dm_online_profiles(profiles, asked, 2) && (memcpy(&id, profiles, 8), id == asked[0]) && !strcmp((char *)profiles + 8, "Selina") && profiles[0xd0] == 1,
+        CHECK(!dm_online_profiles(profiles, asked, 2) && (memcpy(&id, profiles, 8), id == asked[0]) && !strcmp((char *)profiles + 8, "Mia") && profiles[0xd0] == 1,
               "a friend's profile has their name");
         CHECK((memcpy(&id, profiles + 0x100, 8), id == 0x1234) && !profiles[0x108] && profiles[0x1d0] == 1, "someone who is not a friend gets a valid profile with no name");
         g_room_gone = 1;

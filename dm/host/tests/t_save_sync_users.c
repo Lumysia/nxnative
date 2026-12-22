@@ -137,29 +137,29 @@ static void swapped(void) {
     char line[1024], hash[64], path[PATH_MAX]; int dev = -1;
     name = "two people on swapped slots";
     fresh(); choice("ask", "ask");
-    users("p_liv,p_sel");   // device A: Livia is user 1, Selina user 2
+    users("p_ana,p_mia");   // device A: Ana is user 1, Mia user 2
     const int a_parts[] = {0, 1, SS_DEVICE};
-    const write_t a_writes[] = {{0, "liv-1"}, {1, "sel-1"}, {SS_DEVICE, "island-1"}};
+    const write_t a_writes[] = {{0, "ana-1"}, {1, "mia-1"}, {SS_DEVICE, "island-1"}};
     CHECK(start("A", a_parts, 3, a_writes, 3) == 0, "A's start sends all three");
-    CHECK(bundle_is("p_liv.dmsync", "liv-1", &dev) && !dev, "Livia's file: her save only");
-    CHECK(bundle_is("p_sel.dmsync", "sel-1", &dev) && !dev, "Selina's file: her save only");
+    CHECK(bundle_is("p_ana.dmsync", "ana-1", &dev) && !dev, "Ana's file: her save only");
+    CHECK(bundle_is("p_mia.dmsync", "mia-1", &dev) && !dev, "Mia's file: her save only");
     CHECK(bundle_is("device.dmsync", "island-1", &dev) && !dev, "the device file: the device save");
     in_cloud("save.dmsync", path, sizeof path); CHECK(!exists(path), "no slot-named file");
-    users("p_sel,p_liv");   // device B: Selina is user 1, Livia user 2
+    users("p_mia,p_ana");   // device B: Mia is user 1, Ana user 2
     report("B", 0, line, sizeof line);
-    CHECK(has(line, "cfile=p_sel.dmsync") && has(line, "cloud=1") && has(line, "conflict=0") && has(line, "files=0"), "B's report for user 1 names Selina's file");
+    CHECK(has(line, "cfile=p_mia.dmsync") && has(line, "cloud=1") && has(line, "conflict=0") && has(line, "files=0"), "B's report for user 1 names Mia's file");
     report("B", SS_DEVICE, line, sizeof line);
     CHECK(has(line, "cfile=device.dmsync") && has(line, "cfiles=1"), "B's report for the device save");
     const int b_parts[] = {0, 1, SS_DEVICE};
-    const write_t b_writes[] = {{0, "sel-2"}};
+    const write_t b_writes[] = {{0, "mia-2"}};
     CHECK(start("B", b_parts, 3, b_writes, 1) == 0, "B's start");
-    CHECK(saved_is("B", 1, "liv-1"), "Livia's save came to B's user 2");
+    CHECK(saved_is("B", 1, "ana-1"), "Ana's save came to B's user 2");
     CHECK(saved_is("B", SS_DEVICE, "island-1"), "the island came to B");
-    CHECK(bundle_is("p_sel.dmsync", "sel-2", NULL), "Selina's play on B went to her file");
-    users("p_liv,p_sel");
+    CHECK(bundle_is("p_mia.dmsync", "mia-2", NULL), "Mia's play on B went to her file");
+    users("p_ana,p_mia");
     const int a2_parts[] = {0, 1};
     CHECK(start("A", a2_parts, 2, NULL, 0) == 0, "A again");
-    CHECK(saved_is("A", 1, "sel-2") && saved_is("A", 0, "liv-1"), "Selina's save from B came to A's user 2, Livia's stays");
+    CHECK(saved_is("A", 1, "mia-2") && saved_is("A", 0, "ana-1"), "Mia's save from B came to A's user 2, Ana's stays");
     report("A", 1, line, sizeof line); field(line, "chash", hash, sizeof hash);
     CHECK(has(line, "conflict=0") && strcmp(hash, "-"), "in step afterwards");
 }
@@ -167,34 +167,34 @@ static void swapped(void) {
 static void bystander(void) {
     char line[1024], path[PATH_MAX], save[PATH_MAX];
     name = "a user the game mounts besides the player";
-    users("p_liv,p_sel"); choice("ask", "ask");   // continues from swapped(): A and B in step for Selina
-    folder("A", 1, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "sel-on-A");   // Selina played on A without the cloud
-    users("p_sel,p_liv");
+    users("p_ana,p_mia"); choice("ask", "ask");   // continues from swapped(): A and B in step for Mia
+    folder("A", 1, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "mia-on-A");   // Mia played on A without the cloud
+    users("p_mia,p_ana");
     const int b_parts[] = {0};
-    const write_t b_writes[] = {{0, "sel-on-B"}};
-    CHECK(start("B", b_parts, 1, b_writes, 1) == 0, "Selina on B sends hers");
-    users("p_liv,p_sel");
+    const write_t b_writes[] = {{0, "mia-on-B"}};
+    CHECK(start("B", b_parts, 1, b_writes, 1) == 0, "Mia on B sends hers");
+    users("p_ana,p_mia");
     report("A", 1, line, sizeof line);
-    CHECK(has(line, "conflict=1") && has(line, "cfile=p_sel.dmsync"), "A's report for Selina: both changed");
-    const int a_parts[] = {0, 1};   // Livia plays and picks Selina in the game
+    CHECK(has(line, "conflict=1") && has(line, "cfile=p_mia.dmsync"), "A's report for Mia: both changed");
+    const int a_parts[] = {0, 1};   // Ana plays and picks Mia in the game
     CHECK(start("A", a_parts, 2, NULL, 0) == 1, "not in step");
-    CHECK(saved_is("A", 1, "sel-on-A") && bundle_is("p_sel.dmsync", "sel-on-B", NULL), "replaced on neither");
+    CHECK(saved_is("A", 1, "mia-on-A") && bundle_is("p_mia.dmsync", "mia-on-B", NULL), "replaced on neither");
 }
 
 static void device_conflict(void) {
     char line[1024], hash[64], arg[80], save[PATH_MAX], path[PATH_MAX];
     name = "the device save changed on both";
-    users("p_liv,p_sel"); choice("ask", "ask");
+    users("p_ana,p_mia"); choice("ask", "ask");
     folder("A", SS_DEVICE, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "island-A");   // played on A without the cloud
-    users("p_sel,p_liv");
+    users("p_mia,p_ana");
     const int b_parts[] = {0, SS_DEVICE};
     const write_t b_writes[] = {{SS_DEVICE, "island-B"}};
     CHECK(start("B", b_parts, 2, b_writes, 1) == 0, "B sends its island");
-    users("p_liv,p_sel");
+    users("p_ana,p_mia");
     report("A", SS_DEVICE, line, sizeof line); field(line, "chash", hash, sizeof hash);
     CHECK(has(line, "conflict=1") && has(line, "cfile=device.dmsync"), "A's report: both changed");
     report("A", 0, line, sizeof line);
-    CHECK(has(line, "conflict=0"), "Livia's own save has nothing to choose");
+    CHECK(has(line, "conflict=0"), "Ana's own save has nothing to choose");
     const int a_parts[] = {0, SS_DEVICE};
     CHECK(start("A", a_parts, 2, NULL, 0) == 1 && saved_is("A", SS_DEVICE, "island-A") && bundle_is("device.dmsync", "island-B", NULL), "no device choice: replaced on neither");
     snprintf(arg, sizeof arg, "cloud:%s", hash);
@@ -204,35 +204,35 @@ static void device_conflict(void) {
     CHECK(start("A", a_parts, 2, NULL, 0) == 0 && saved_is("A", SS_DEVICE, "island-B"), "the device choice brings B's island in");
     snprintf(path, sizeof path, "%s-backups", save);
     CHECK(has_entries(path) > 0, "A's island is kept in its backups");
-    CHECK(saved_is("A", 0, "liv-1"), "Livia's save untouched by the device choice");
+    CHECK(saved_is("A", 0, "ana-1"), "Ana's save untouched by the device choice");
 }
 
 static void unsynced(void) {
     char line[1024], path[PATH_MAX];
     name = "'-' users";
-    fresh(); choice("ask", "ask"); users("p_liv,-");
+    fresh(); choice("ask", "ask"); users("p_ana,-");
     const int parts[] = {0, 1};
-    const write_t writes[] = {{0, "liv"}, {1, "guest"}};
+    const write_t writes[] = {{0, "ana"}, {1, "guest"}};
     CHECK(start("A", parts, 2, writes, 2) == 0, "the start");
     report("A", 1, line, sizeof line);
     CHECK(has(line, "sync=0") && has(line, "cfile=-"), "the report: no sync");
     DIR *d = opendir(game); int n = 0; struct dirent *e;
     while (d && (e = readdir(d))) if (e->d_name[0] != '.') n++;
     if (d) closedir(d);
-    in_cloud("p_liv.dmsync", path, sizeof path);
-    CHECK(n == 1 && exists(path), "only Livia's file in the cloud");
+    in_cloud("p_ana.dmsync", path, sizeof path);
+    CHECK(n == 1 && exists(path), "only Ana's file in the cloud");
 }
 
 static void new_person(void) {
     char line[1024], save[PATH_MAX], path[PATH_MAX];
     name = "a slot another person now plays";
-    fresh(); choice("ask", "ask"); users("p_liv,p_old");
+    fresh(); choice("ask", "ask"); users("p_ana,p_old");
     const int parts[] = {1};
     const write_t writes[] = {{1, "old"}};
     CHECK(start("A", parts, 1, writes, 1) == 0, "the old person syncs");
     in_cloud("p_old.dmsync", path, sizeof path); unlink(path);
     folder("A", 1, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "new");
-    users("p_liv,p_new");
+    users("p_ana,p_new");
     report("A", 1, line, sizeof line);
     CHECK(has(line, "conflict=0") && has(line, "cloud=0") && has(line, "cfile=p_new.dmsync"), "a first sync, not a cloud save gone");
     CHECK(start("A", parts, 1, NULL, 0) == 0 && bundle_is("p_new.dmsync", "new", NULL), "the new person's save goes to their file");
@@ -246,12 +246,12 @@ static void legacy_under_a_name(void) {
     snprintf(path, sizeof path, "%s_device/f", save); put(path, "dev");
     const int parts[] = {0};
     CHECK(start("A", parts, 1, NULL, 0) == 0, "A sends save.dmsync");
-    in_cloud("save.dmsync", from, sizeof from); in_cloud("p_liv.dmsync", to, sizeof to);
+    in_cloud("save.dmsync", from, sizeof from); in_cloud("p_ana.dmsync", to, sizeof to);
     int dev = 0; CHECK(bundle_is("save.dmsync", "one", &dev) && dev, "save.dmsync carries the device save");
     CHECK(!rename(from, to), "renamed");
-    users("p_liv");
+    users("p_ana");
     CHECK(start("B", parts, 1, NULL, 0) == 0 && saved_is("B", 0, NULL), "not taken: half of it would be lost");
-    dev = 0; CHECK(bundle_is("p_liv.dmsync", "one", &dev) && dev, "the file stays as it was");
+    dev = 0; CHECK(bundle_is("p_ana.dmsync", "one", &dev) && dev, "the file stays as it was");
 }
 
 static void slots_unnamed(void) {
