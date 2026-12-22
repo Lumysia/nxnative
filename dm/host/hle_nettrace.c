@@ -109,9 +109,19 @@ static unsigned g_lp_mode;
 static int lp_read(const char *path, lp_table *t) {
     FILE *f = fopen(path, "rb");
     if (!f) { LOG("[RED] localplay: cannot open %s", path); return -1; }
-    char *buf = NULL; size_t n = 0, cap = 0; size_t r;
-    do { if (n + 65536 > cap) { cap = cap ? cap * 2 : 131072; buf = realloc(buf, cap); } r = fread(buf + n, 1, cap - n, f); n += r; } while (r > 0);
+    char *buf = NULL; size_t n = 0, cap = 0;
+    while (!feof(f) && !ferror(f)) {
+        if (n + 65536 > cap) {
+            cap = cap ? cap * 2 : 131072;
+            char *more = realloc(buf, cap);
+            if (!more) break;
+            buf = more;
+        }
+        n += fread(buf + n, 1, cap - n, f);
+    }
+    int whole = feof(f) && !ferror(f);
     fclose(f);
+    if (!whole) { LOG("[RED] localplay: cannot read %s; it is not used", path); free(buf); return -1; }
     char err[160];
     int bad = lp_parse(buf, n, t, err, sizeof err);
     free(buf);
@@ -140,8 +150,7 @@ static void lp_load(void) {
         lp_table t = {0};
         t.has_trace = 1;
         for (char *p = strtok_r(list, ", ", &save); p; p = strtok_r(NULL, ", ", &save)) {
-            t.trace = realloc(t.trace, (size_t)(t.ntrace + 1) * sizeof *t.trace);
-            t.trace[t.ntrace++] = strdup(p);
+            if (lp_trace_add(&t, strdup(p))) { LOG("[RED] localplay: out of memory for DM_NET_TRACE_PREFIXES"); break; }
         }
         free(list);
         lp_merge(&g_lp, &t);

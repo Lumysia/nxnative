@@ -118,6 +118,14 @@ static int entry(lp_in *in, lp_entry *e) {
     return 0;
 }
 
+int lp_trace_add(lp_table *t, char *prefix) {
+    char **more = prefix ? realloc(t->trace, (size_t)(t->ntrace + 1) * sizeof *more) : NULL;
+    if (!more) { free(prefix); return -1; }
+    t->trace = more;
+    t->trace[t->ntrace++] = prefix;
+    return 0;
+}
+
 int lp_parse(const char *text, size_t n, lp_table *t, char *err, size_t errn) {
     memset(t, 0, sizeof *t);
     if (err && errn) err[0] = 0;
@@ -132,7 +140,12 @@ int lp_parse(const char *text, size_t n, lp_table *t, char *err, size_t errn) {
             if (!eat(&in, '[')) r = fail(&in, "entries is a list");
             else if (!eat(&in, ']')) {
                 do {
-                    if (t->count == cap) { cap = cap ? cap * 2 : 16; t->entries = realloc(t->entries, (size_t)cap * sizeof *t->entries); }
+                    if (t->count == cap) {
+                        cap = cap ? cap * 2 : 16;
+                        lp_entry *more = realloc(t->entries, (size_t)cap * sizeof *more);
+                        if (!more) { r = fail(&in, "out of memory"); break; }
+                        t->entries = more;
+                    }
                     r = entry(&in, &t->entries[t->count]);
                     if (r) { free(t->entries[t->count].symbol); break; }
                     t->count++;
@@ -147,8 +160,7 @@ int lp_parse(const char *text, size_t n, lp_table *t, char *err, size_t errn) {
                     char *v = NULL;
                     if ((r = str(&in, &v))) break;
                     if (!v[0] || (v[0] == '-' && !v[1])) { free(v); r = fail(&in, "a trace prefix is empty"); break; }
-                    t->trace = realloc(t->trace, (size_t)(t->ntrace + 1) * sizeof *t->trace);
-                    t->trace[t->ntrace++] = v;
+                    if (lp_trace_add(t, v)) { r = fail(&in, "out of memory"); break; }
                 } while (eat(&in, ','));
                 if (!r && !eat(&in, ']')) r = fail(&in, "expected ] after trace");
             }
@@ -192,8 +204,11 @@ void lp_merge(lp_table *base, lp_table *over) {
     for (int i = 0; i < over->count; i++) {
         int j = 0;
         while (j < base->count && strcmp(base->entries[j].symbol, over->entries[i].symbol)) j++;
-        if (j == base->count) base->entries = realloc(base->entries, (size_t)(base->count + 1) * sizeof *base->entries), base->count++;
-        else free(base->entries[j].symbol);
+        if (j == base->count) {
+            lp_entry *more = realloc(base->entries, (size_t)(base->count + 1) * sizeof *more);
+            if (!more) { free(over->entries[i].symbol); continue; }
+            base->entries = more; base->count++;
+        } else free(base->entries[j].symbol);
         base->entries[j] = over->entries[i];
     }
     free(over->entries); over->entries = NULL; over->count = 0;

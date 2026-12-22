@@ -38,7 +38,8 @@ static int other_owner_can_take(const char *lock) {
 
 int main(void) {
     char root[PATH_MAX], save[PATH_MAX], lock[PATH_MAX];
-    snprintf(root, sizeof root, "%s/dm-save-store-locks-XXXXXX", getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    const char *tmp = getenv("TMPDIR");
+    snprintf(root, sizeof root, "%s/dm-save-store-locks-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(root)) return 1;
     snprintf(save, sizeof save, "%s/save", root);
     snprintf(lock, sizeof lock, "%s.lock", save);

@@ -123,7 +123,14 @@ static int cmp_named(const char *s) { for (int i = 0; i < C_N; i++) if (!strcmp(
 static int region_named(const char *s) { for (int i = 0; i < R_N; i++) if (!strcmp(s, g_regions[i])) return i; return -1; }
 
 static uint64_t size_mask(unsigned size) { return size == 8 ? UINT64_MAX : ((uint64_t)1 << (8 * size)) - 1; }
-static int64_t as_signed(const type_t *t, uint64_t v) { unsigned sh = 64 - 8 * t->size; return (int64_t)(v << sh) >> sh; }
+static int64_t as_signed(const type_t *t, uint64_t v) {
+    switch (t->size) {
+    case 1: return (int8_t)v;
+    case 2: return (int16_t)v;
+    case 4: return (int32_t)v;
+    default: return (int64_t)v;
+    }
+}
 static double as_float(const type_t *t, uint64_t v) {
     if (t->size == 4) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }
     double d; memcpy(&d, &v, 8); return d;

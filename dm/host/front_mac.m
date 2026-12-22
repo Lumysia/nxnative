@@ -1605,7 +1605,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
         includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles error:NULL];
     NSPredicate *dumps = [NSPredicate predicateWithBlock:^BOOL(NSURL *url, NSDictionary *b) { (void)b; return [url.pathExtension caseInsensitiveCompare:@"bin"] == NSOrderedSame; }];
     return [[found filteredArrayUsingPredicate:dumps] sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
-        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent ?: @""];
     }];
 }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
@@ -1614,7 +1614,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     NSString *onReader = have ? @(name) : nil;
     NSArray<NSURL *> *collection = [DmAmiiboMenuDelegate collection];
     for (NSURL *dump in collection) {
-        NSString *figure = dump.lastPathComponent.stringByDeletingPathExtension;
+        NSString *figure = dump.lastPathComponent.stringByDeletingPathExtension ?: @"";
         NSMenuItem *it = [menu addItemWithTitle:figure action:@selector(scanFigure:) keyEquivalent:@""];
         it.target = self; it.representedObject = dump;
         it.state = [figure isEqualToString:onReader] ? NSControlStateValueOn : NSControlStateValueOff;
