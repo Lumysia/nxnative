@@ -1551,12 +1551,28 @@ static Result ldn_set_wireless_controller_restriction(ldn_ctx *ctx, int restrict
     return RES_OK;
 }
 
+// The guest selects a console radio protocol after Initialize. The host does not use
+// that radio: both peers speak ldn_mitm over LAN, regardless of this selector.
+static Result ldn_set_protocol(ldn_ctx *ctx, uint32_t protocol) {
+    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (protocol > 4) return LDN_RES_INVALID_ARG;
+    dm_host_mutex_lock(&ctx->mu);
+    Result rc = ctx->state == LDN_INIT ? RES_OK : LDN_RES_INVALID_STATE;
+    pthread_mutex_unlock(&ctx->mu);
+    return rc;
+}
+
 // ---------- nn::ldn HLE_FORCE takeovers ----------
 HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: ldn_mitm LAN protocol under DM_NETWORK=lan or vlan, else wireless off (0x2ECB)", Result, h_ldn_Init, void) {
     Result r = ldn_init(&g_ldn);
     static atomic_int told;
     if (dm_net_local_play() && !atomic_exchange(&told, 1)) LOG("ldn: Initialize for local play (%s): 0x%x", dm_net_vlan() ? "vlan" : "lan", (unsigned)r);
     return r;
+}
+HLE_FORCE("_ZN2nn3ldn11SetProtocolENS0_8ProtocolE",
+          "local wireless: accepts guest protocol selection without changing the LAN transport",
+          Result, h_ldn_SetProtocol, uint32_t protocol) {
+    return ldn_set_protocol(&g_ldn, protocol);
 }
 HLE_FORCE("_ZN2nn3ldn8FinalizeEv", "local wireless: closes active AP/station sessions", void, h_ldn_Fini, void) {
     ldn_fini(&g_ldn);

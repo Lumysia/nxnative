@@ -630,7 +630,8 @@ static void *vsync_thread(void *arg) {
     for (;;) {
         if (dm_dormant()) return NULL;   // the session has ended: no guest event is signaled (v stays in the table, which nothing reads again)
         if (!e) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // follows 120 fps (a game that waits for each vblank is held to its rate)
-        if (!e && mtl_link_wait_vsync(&seen, 2 * period)) { if (dm_dormant()) return NULL; if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
+        uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);   // never less than two 60 Hz periods: a moved 120 Hz ProMotion callback (17-29 ms) is not a silent link
+        if (!e && mtl_link_wait_vsync(&seen, lt)) { if (dm_dormant()) return NULL; if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
         vsync_sleep_until(next);
         if (dm_dormant()) return NULL;
         if (!vsync_tick(v)) break;

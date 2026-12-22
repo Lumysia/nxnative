@@ -17,6 +17,12 @@
 #include "hle.h"
 #include <math.h>
 #include <stdio.h>
+
+// UIKit stores a frame as center + bounds, so reading back a fractional-width frame can differ from the set rect in the last bits
+static BOOL DuoRectsMatch(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
+           fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
+}
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
 
@@ -605,7 +611,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 }
 
 - (void)testTallerPictureFillsAScreenOfItsShape {
-    // DM_SCREEN_ASPECT=1.43: the game presents 1920x1344, and an unfolded iPhone Duo's landscape view has that shape
+    // A sized vi::CreateLayer at 1920x1344 fills an unfolded iPhone Duo's matching landscape view
     CGFloat tall = 1920.0 / 1344.0;
     CGRect bounds = CGRectMake(0, 0, 1000, 700);
     DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, tall);
@@ -1157,7 +1163,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         root.view.frame = landscape;
         [root.view setNeedsLayout]; [root.view layoutIfNeeded];
         DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, fit.game));
 
         dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
         dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
@@ -1165,7 +1171,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_Y", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, custom.game));
 
         // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
         [pad setValue:@YES forKey:@"tap"];
@@ -1181,7 +1187,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         dm_setting_live("DM_VIEWPORT_X", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, moved.game));
         XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
         DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
         [self beginTouches:@[after] onPad:pad];
@@ -1284,7 +1290,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     BOOL duo = [[root valueForKey:@"hingeStatus"] integerValue] != 0 || !CGRectIsNull(division);
     UIEdgeInsets insets = dm_game_safe_insets(root.view.bounds, root.view.safeAreaInsets, duo);
     DmLayout layout = dm_layout(root.view.bounds, insets, partiallyOpen, division, DM_PICTURE_16_9);
-    XCTAssertTrue(CGRectEqualToRect(game.frame, layout.game),
+    XCTAssertTrue(DuoRectsMatch(game.frame, layout.game),
                   @"The production game view must use the current scene bounds and native division region: actual %@, expected %@",
                   NSStringFromCGRect(game.frame), NSStringFromCGRect(layout.game));
     XCTAssertTrue(CGRectEqualToRect(pad.frame, root.view.bounds));
@@ -1464,7 +1470,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
                           @"The root must query UIKit's IncludeInactive option for the division boundary");
             XCTAssertFalse(region.isActive, @"This boundary case must use an inactive native division");
             XCTAssertTrue(expected.separated);
-            XCTAssertTrue(CGRectEqualToRect(game.frame, expected.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, expected.game),
                           @"An inactive but valid horizontal division should still separate the panels");
 
             hinge.status = UIHingeStatusFullyOpen;
@@ -1473,7 +1479,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
             DmLayout fullyOpen = dm_layout(view.bounds, dm_game_safe_insets(view.bounds, view.safeAreaInsets, YES), NO, region.frame, DM_PICTURE_16_9);
             XCTAssertEqual(fullyOpen.separated, view.bounds.size.height > view.bounds.size.width,
                            @"A fully-open landscape display overlays while portrait remains separated");
-            XCTAssertTrue(CGRectEqualToRect(game.frame, fullyOpen.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, fullyOpen.game),
                           @"Fully-open layout follows the stable portrait-split, landscape-overlay policy");
         } @finally {
             object_setClass(view, originalClass);
@@ -2622,6 +2628,70 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     unsetenv("DM_SAVED_CHOICES");
     XCTAssertEqualObjects([defaults objectForKey:@"DmPadScale"], @120);
     XCTAssertEqualObjects([defaults objectForKey:@"DmPadOpacity"], @50);
+}
+
+static void *duo_invoke_exit_done(void *arg) {
+    void (*cb)(void) = (void (*)(void))arg;
+    cb();
+    return NULL;
+}
+
+- (BOOL)waitUntil:(NSTimeInterval)timeout condition:(BOOL (^)(void))cond {
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    while (!cond()) {
+        if ([limit timeIntervalSinceNow] <= 0) return NO;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    return YES;
+}
+
+- (void)testInGameQuitHonorsExitLockAndTimeout {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    [root.view layoutIfNeeded];
+    @try {
+        // 1. Unlocked game: front_ios_quit flushes cloud saves and shuts down at once; duplicate calls are ignored.
+        duo_harness_quit_reset(0);
+        front_ios_quit_reset_for_test(500ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        front_ios_quit();
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+
+        // 2. Locked game: shutdown waits until the guest's LeaveExitRequestHandlingSection callback runs,
+        // and the fallback timeout never triggers a second shutdown afterwards.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(200ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_exit_request_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        void (*done)(void) = duo_harness_exit_done_cb();
+        XCTAssertTrue(done != NULL);
+        pthread_t th;
+        XCTAssertEqual(pthread_create(&th, NULL, duo_invoke_exit_done, (void *)done), 0);
+        pthread_detach(th);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        XCTAssertEqual(duo_harness_shutdown_count(), 1);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+
+        // 3. Locked game that never unlocks: timeout forces flush + shutdown once.
+        duo_harness_quit_reset(1);
+        front_ios_quit_reset_for_test(120ull * NSEC_PER_MSEC);
+        front_ios_quit();
+        XCTAssertEqual(duo_harness_shutdown_count(), 0);
+        XCTAssertTrue([self waitUntil:2.0 condition:^BOOL { return duo_harness_shutdown_count() == 1; }]);
+        XCTAssertEqual(duo_harness_save_sync_flush_count(), 1);
+        XCTAssertEqual(duo_harness_shutdown_after_flush(), 1);
+        XCTAssertEqualObjects(@(duo_harness_shutdown_reason()), @"in-game quit");
+    } @finally {
+        front_ios_quit_reset_for_test(0);
+        duo_harness_quit_reset(0);
+    }
 }
 
 @end
