@@ -1187,7 +1187,7 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
             if group:
                 sfb_bases = {x for k, x in sfb if k == 'b'}
                 _record_batch_outcome([b for b in group if b not in sfb_bases], fb, known_bad, ever_clean)
-                sparse_bad_fns.update(sbf)
+                sparse_bad_fns.update(sbf or ())
             if reused and group:
                 for b in sfb_bases:
                     for lib, entry in _base_fns(b):
