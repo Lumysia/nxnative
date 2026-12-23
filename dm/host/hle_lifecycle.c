@@ -4,6 +4,7 @@
 // EXIT_DRAIN_MS), wait for the archive's write within DM_QUIT_ARCH_MS of the start, the same time a quit gives it, then the continuation (then: execve of the next program) or _exit(0).
 // The default action also exits in about 0.08 s (exit code 143); the value of this function is that order, exit code 0, the pipelines the run compiled kept, and the next program.
 #include "hle.h"
+#include "front.h"
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
 #include <signal.h>
@@ -13,6 +14,7 @@ __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_even
 __attribute__((weak)) void dm_session_events_frame(void) {}
 __attribute__((weak)) void save_sync_confirm(void) {}
 __attribute__((weak)) void front_first_frame(void) {}
+__attribute__((weak)) void front_progress(const char *title, long done, long total, long ahead) { (void)title; (void)done; (void)total; (void)ahead; }
 __attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c and memstat.m, which t_pso_archive does not link either
 __attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 __attribute__((weak)) int dm_sigaction_keep(int sig, const struct sigaction *sa) { return sigaction(sig, sa, NULL); }
@@ -20,11 +22,16 @@ __attribute__((weak)) int dm_host_quiesce(uint64_t deadline_ns) { (void)deadline
 __attribute__((weak)) void dm_memstat_log(const char *when) { (void)when; }
 __attribute__((weak)) int dm_end_check_seconds(void) { return 0; }
 __attribute__((weak)) void dm_end_check(void *arg) { (void)arg; _exit(0); }
+// The progress screen is up from the front end's surface until the game's first frame, so no stretch of a start is a bare black window: a step that ends before the
+// frame (front_progress(NULL)) goes back to "Starting game" (front_progress_title), and the first frame takes the screen down
 // The game's first frame on screen (the graphics layer's first present): the session is playable. DM_EVENTS gets its frame line, the saves held since the start may
 // go to the cloud (save_sync_confirm), and an app that hosts the engine hears it (front_first_frame, front.h). On the present thread: nothing here blocks
+static _Atomic int g_first_frame;
+const char *front_progress_title(const char *title) { return title || atomic_load(&g_first_frame) ? title : "Starting game"; }
 void dm_session_first_frame(void) {
-    static _Atomic int once; if (atomic_exchange(&once, 1)) return;
+    if (atomic_exchange(&g_first_frame, 1)) return;
     LOG("first frame on screen");
+    front_progress(NULL, 0, 0, 0);
     dm_session_events_frame();
     save_sync_confirm();
     front_first_frame();

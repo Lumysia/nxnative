@@ -2219,6 +2219,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `pipeline archive: N pipelines of the prepare step written and opened in … s before the first frame, progress screen shown` in the log of a first start; `t_pso_warm` runs the compile-only prepare through the same path.
 - **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md).
 
+### A bare black window between the steps of a start
+
+- **Symptom:** a start shows a black window with nothing on it: after "Preparing shaders" or "Saving shaders" goes away and before the first picture (Tears of the Kingdom on a Mac after a new shader chain, about 9 s between `written and opened … before the first frame` and `first frame on screen`), or before a step's screen comes up.
+- **Cause:** each step put the progress screen up and took it down for itself, so whatever ran between the surface and the first frame outside a step showed the empty surface.
+- **Fix:** the screen belongs to the start, not to a step: the front ends put it up with their surface (`front_progress(NULL, 0, 0, 0)`), a step that ends before the game's first frame goes back to "Starting game" with an activity indicator (`front_progress_title`, `hle_lifecycle.c`), and the first frame takes it down (`dm_session_first_frame`). A new stretch of a start needs no screen of its own.
+- **Check:** `make -C dm/host/tests launch-screen`.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md).
+
 ### The "Saving shaders" bar stays at 0 and then jumps
 
 - **Symptom:** on a first start the "Saving shaders" screen shows `0 of 3,550` for tens of seconds and then `2,009 of 3,550`: the bar and the count move only when a write ends. The log has the `pipeline archive: N new pipeline bases … written to <file>.mtl4a` lines at those moments.

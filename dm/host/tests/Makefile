@@ -360,8 +360,13 @@ $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) | $
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
 $(B)/t_crash_diag: t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m t_dyld_cache.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m -framework Foundation -framework Metal
-run: session-events
+run: session-events launch-screen
+.PHONY: launch-screen
 .PHONY: session-events
+launch-screen: $(B)/t_launch_screen
+	$(B)/t_launch_screen
+$(B)/t_launch_screen: t_launch_screen.c ../hle_lifecycle.c ../front.h ../front_mac.m ../../ios/Sources/front_ios.m $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_launch_screen.c ../hle_lifecycle.c -Wl,-undefined,dynamic_lookup
 session-events: $(B)/t_session_events
 	TMPDIR="$(abspath $(B))" $(B)/t_session_events
 $(B)/t_session_events: t_session_events.c t_altstack_stub.c ../crash.c ../session_events.c ../session_events.h ../session_end.h ../dm.h $(GAME_H) | $(B)
