@@ -116,7 +116,6 @@ static void *control_thread(void *arg) {
     while (reply) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { if (errno == EINTR) continue; break; }
-        int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         serve(fd, reply);
         close(fd);
     }
@@ -138,6 +137,8 @@ void dm_control_init(void) {
     strcpy(sa.sun_path, e);
     int ls = socket(AF_UNIX, SOCK_STREAM, 0);
     unlink(e);   // a socket a run that crashed left behind
+    // On the listener, for every connection to inherit: macOS refuses it (EINVAL) on one whose front end already hung up
+    int one = 1; setsockopt(ls, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     int bad = ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || chmod(e, 0600) || listen(ls, 1);
     if (bad) { LOG("[RED] DM_CONTROL: cannot listen at %s: %s", e, strerror(errno)); if (ls >= 0) close(ls); return; }
     strcpy(g_path, e);
