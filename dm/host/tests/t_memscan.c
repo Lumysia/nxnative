@@ -6,10 +6,12 @@
 // that finds more than is kept keeps none, searches all memory again for the next value and refuses a relative
 // comparison; write and hold reach only the two regions' extents, a hold is written back each frame and released; a
 // heap that shrank drops its places; the game's end refuses everything. An amiibo scan reaches the reader with its whole
-// path, spaces kept, and each answer of the reader comes back as its own line. Expectations are written by hand.
+// path, spaces kept, and each answer of the reader comes back as its own line. A front end that hung up before its
+// answer leaves the game running and the socket answering. Expectations are written by hand.
 #define MEMSCAN_KEEP_TEST 1
 #include "../hle_memscan.c"
 #include "../hle_control.c"
+#include <signal.h>
 
 static module_t mods[1]; module_t *g_mod = mods; int g_nmod = 1;
 void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
@@ -42,6 +44,28 @@ static void put32(uint8_t *base, uint64_t off, uint32_t v) { memcpy(base + off, 
 static uint32_t get32(uint8_t *base, uint64_t off) { uint32_t v; memcpy(&v, base + off, 4); return v; }
 static void putf(uint8_t *base, uint64_t off, float f) { memcpy(base + off, &f, 4); }
 
+static char socket_path[] = "/tmp/t_memscan.XXXXXX";
+static int front_end(void) {   // one connection may wait at a time: a refused one tries again
+    struct sockaddr_un sa = {.sun_family = AF_UNIX};
+    strcpy(sa.sun_path, socket_path);
+    struct timeval limit = {.tv_sec = 5};
+    for (int i = 0; i < 500; i++) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+        if (!connect(fd, (struct sockaddr *)&sa, sizeof sa)) return fd;
+        close(fd);
+        usleep(10000);
+    }
+    return -1;
+}
+static int greeted(int fd) {
+    static const char want[] = "ok 1 2222222222222222\n\n";
+    char got[sizeof want] = {0}; size_t have = 0;
+    if (send(fd, "hello\n", 6, 0) != 6) return 0;
+    while (have < sizeof want - 1) { ssize_t k = recv(fd, got + have, sizeof want - 1 - have, 0); if (k <= 0) return 0; have += (size_t)k; }
+    return !strcmp(got, want);
+}
+
 int main(void) {
     img = mmap(NULL, IMG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     heap = mmap(NULL, HEAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -53,6 +77,9 @@ int main(void) {
     snprintf(m->build_id, sizeof m->build_id, "2222222222222222bbbbbbbbbbbbbbbb");
 
     CHECK(says("scan state", "err no-game\n") && says("write u32 main 4000 1", "err no-game\n"), "before the modules are loaded every command is refused");
+    int made = mkstemp(socket_path); if (made < 0) { perror("mkstemp"); return 1; }
+    close(made); setenv("DM_CONTROL", socket_path, 1);
+    signal(SIGPIPE, SIG_DFL);   // as the game runs, whatever started this test ignored
     dm_control_init();
     CHECK(says("hello", "ok 1 2222222222222222\n"), "hello names the interface and the build");
     CHECK(says("frobnicate", "err unknown\n") && says("", "err usage\n") && says("scan", "err usage\n"), "an unknown or empty request is refused");
@@ -175,6 +202,12 @@ int main(void) {
     char small[8];
     ask("release all");
     CHECK(dm_control("holds", small, sizeof small) > 0 && dm_control("scan state", small, sizeof small) < 0, "an answer that does not fit its buffer is reported");
+    int first = front_end(), served = greeted(first), second = front_end();
+    CHECK(served && send(second, "hello\n", 6, 0) == 6, "one front end is served while a second one waits with its request");
+    close(second); close(first);
+    int third = front_end();
+    CHECK(greeted(third), "the second hung up before its answer, and the game still answers the next one");
+    close(third);
     end_fn();
     CHECK(says("scan first u32 eq 1", "err no-game\n") && says("holds", "err no-game\n") && says("hello", "ok 1 2222222222222222\n"), "after the game's end the value search refuses everything");
     printf("%d checks, %d failed\n", checks, fails);
