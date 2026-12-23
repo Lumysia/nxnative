@@ -28,6 +28,22 @@ __attribute__((weak)) void dm_end_check(void *arg) { (void)arg; _exit(0); }
 // go to the cloud (save_sync_confirm), and an app that hosts the engine hears it (front_first_frame, front.h). On the present thread: nothing here blocks
 static _Atomic int g_first_frame;
 const char *front_progress_title(const char *title) { return title || atomic_load(&g_first_frame) ? title : "Starting game"; }
+static void grouped(long n, char out[32]) {
+    char digits[24];
+    int len = snprintf(digits, sizeof digits, "%ld", n), at = 0;
+    for (int i = 0; i < len; i++) {
+        if (i && (len - i) % 3 == 0) out[at++] = ',';
+        out[at++] = digits[i];
+    }
+    out[at] = 0;
+}
+long front_progress_count(long done, long total, long ahead, char *text, size_t size) {
+    long shown = done + ahead < total ? done + ahead : total;
+    char of[32], all[32];
+    grouped(shown, of); grouped(total, all);
+    snprintf(text, size, "%s%s of %s", shown > done ? "About " : "", of, all);
+    return shown;
+}
 void dm_session_first_frame(void) {
     if (atomic_exchange(&g_first_frame, 1)) return;
     LOG("first frame on screen");

@@ -22776,11 +22776,11 @@ static void warm_task(WarmTask *t) {
 // compile-only prepare has one: the compiled pipelines are not kept in memory, so the first frame waits for their files (arch_save_shown)
 static int g_prepare_shown;
 // A compile-only prepare's pipelines go to the archive before the first frame (arch_flush_wait), and the files are opened from it. On a first start that write is long (Animal
-// Crossing: New Horizons on a Mac, 3,731 pipelines in two files of 368 MB, 24 s), so the prepare step's screen stays up for it as "Saving shaders", counting the pipelines written:
+// Crossing: New Horizons on a Mac, 3,731 pipelines in two files of 368 MB, 24 s), so the prepare step's screen stays up for it as "Saving shaders", counting the pipelines:
 // taken down when the compiles ended, it left the window black for those seconds. With no screen up yet it shows by the prepare step's own rule, once the write has run 0.5 s
 void front_progress(const char *title, long done, long total, long ahead);   // the front ends' (front.h); the weak default is below
 // Metal's serializer writes a period in one call that reports nothing from inside it, so the count of pipelines written moves only when a write ends: 0, then 2,009 of 3,550 after 40 s.
-// The bar goes on between those moments (front_progress's `ahead`) at the rate the last write took, until 95% of the write in flight; the count stays the pipelines written
+// The bar and the count go on between those moments (front_progress's `ahead`) at the rate the last write took, until 95% of the write in flight; the count says "About" meanwhile
 enum { ARCH_WRITE_PRIOR_PER_S = 150 };   // before any write has ended: Animal Crossing: New Horizons on a Mac wrote 3,731 pipelines in 24 s
 static long arch_write_ahead(long wave, uint64_t ns, double rate) {
     if (wave <= 0) return 0;
