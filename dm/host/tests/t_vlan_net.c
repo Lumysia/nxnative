@@ -63,9 +63,12 @@ static int hello_told(const uint8_t *buf, ssize_t got) {
     memcpy(g_told, buf + DM_VLAN_HEADER, g_told_len);
     return 1;
 }
+static ssize_t receive(int fd, void *buf, size_t n, int flags) {
+    return fd < 0 ? -1 : recv(fd, buf, n, flags);   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): no lock is held here; the analyzer takes the refused trylock in dm_host_mutex_lock for a second hold
+}
 static int reaches(int relay, uint8_t protocol, uint16_t to_n) {
     uint8_t buf[128];
-    while (readable(relay, 50)) (void)hello_told(buf, recv(relay, buf, sizeof buf, 0));
+    while (readable(relay, 50)) (void)hello_told(buf, receive(relay, buf, sizeof buf, 0));
     int count = 0;
     for (size_t i = 0; i + DM_VLAN_PORT <= g_told_len; i += DM_VLAN_PORT) count += g_told[i] == protocol && !memcmp(g_told + i + 1, &to_n, 2);
     return count;
@@ -84,9 +87,6 @@ static int loopback_socket(int type) {
     struct sockaddr_in self = dm_vlan_loopback(0);
     if (fd < 0 || bind(fd, (struct sockaddr *)&self, sizeof self) != 0) { perror("t_vlan_net: a socket on 127.0.0.1"); exit(1); }
     return fd;
-}
-static ssize_t receive(int fd, void *buf, size_t n, int flags) {
-    return fd < 0 ? -1 : recv(fd, buf, n, flags);   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): no lock is held here; the analyzer takes the refused trylock in dm_host_mutex_lock for a second hold
 }
 static int connect_in(uint16_t listener_n, const char *who, uint16_t who_port_n) {
     int fd = loopback_socket(SOCK_STREAM);
