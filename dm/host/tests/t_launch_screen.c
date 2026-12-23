@@ -21,7 +21,19 @@ static int holds(const char *path, const char *text) {
 }
 static int shows(const char *want) { return want ? screen && !strcmp(screen, want) : !screen; }
 
+static void counted(long done, long total, long ahead, long want, const char *words) {
+    char text[80];
+    CHECK(front_progress_count(done, total, ahead, text, sizeof text) == want, words);
+    CHECK(!strcmp(text, words), words);
+}
+
 int main(void) {
+    counted(0, 1572, 0, 0, "0 of 1,572");
+    counted(0, 1572, 850, 850, "About 850 of 1,572");
+    counted(2005, 3550, 0, 2005, "2,005 of 3,550");
+    counted(2005, 3550, 1200, 3205, "About 3,205 of 3,550");
+    counted(1572, 1572, 9, 1572, "1,572 of 1,572");
+    counted(0, 1234567, 1000, 1000, "About 1,000 of 1,234,567");
     front_progress(NULL, 0, 0, 0);
     CHECK(shows("Starting game"), "the front end's surface shows the screen at once");
     front_progress("Preparing shaders", 1, 2, 0);
@@ -36,6 +48,8 @@ int main(void) {
     const char *ends[] = {"../front_mac.m", "../../ios/Sources/front_ios.m"};
     for (int i = 0; i < 2; i++) {
         CHECK(holds(ends[i], "title = front_progress_title(title);"), ends[i]);
+        CHECK(holds(ends[i], "front_progress_count(done, total, ahead, count, sizeof count)"), ends[i]);
+        CHECK(!holds(ends[i], "done + ahead"), ends[i]);
         CHECK(holds(ends[i], "        front_progress(NULL, 0, 0, 0);\n") || holds(ends[i], "    front_progress(NULL, 0, 0, 0);\n"), ends[i]);
     }
     printf("t_launch_screen: %d checks, %d failed\n", checks, fails);

@@ -2813,9 +2813,9 @@ void front_progress(const char *title, long done, long total, long ahead) {
         g_prog_title.stringValue = tt; g_prog_bar.indeterminate = total <= 0;
         if (total <= 0) { [g_prog_bar startAnimation:nil]; g_prog_count.stringValue = @""; return; }
         [g_prog_bar stopAnimation:nil];
-        g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)(done + ahead);
-        g_prog_count.stringValue = [NSString stringWithFormat:@"%@ of %@", [NSNumberFormatter localizedStringFromNumber:@(done) numberStyle:NSNumberFormatterDecimalStyle],
-                                    [NSNumberFormatter localizedStringFromNumber:@(total) numberStyle:NSNumberFormatterDecimalStyle]];
+        char count[80];
+        g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)front_progress_count(done, total, ahead, count, sizeof count);
+        g_prog_count.stringValue = @(count);
     });
 }
 

@@ -493,9 +493,9 @@ void front_progress(const char *title, long done, long total, long ahead) {
         g_prog_title.text = tt; g_prog_bar.hidden = g_prog_count.hidden = total <= 0;
         if (total <= 0) { [g_prog_spin startAnimating]; return; }
         [g_prog_spin stopAnimating];
-        g_prog_bar.progress = (float)(done + ahead) / (float)total;
-        g_prog_count.text = [NSString stringWithFormat:@"%@ of %@", [NSNumberFormatter localizedStringFromNumber:@(done) numberStyle:NSNumberFormatterDecimalStyle],
-                             [NSNumberFormatter localizedStringFromNumber:@(total) numberStyle:NSNumberFormatterDecimalStyle]];
+        char count[80];
+        g_prog_bar.progress = (float)front_progress_count(done, total, ahead, count, sizeof count) / (float)total;
+        g_prog_count.text = @(count);
     });
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
