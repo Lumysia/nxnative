@@ -520,16 +520,18 @@ int dm_net_socket(int family, int type, int protocol) {
     int fd = socket(AF_INET, base == 1 ? SOCK_STREAM : SOCK_DGRAM, protocol), err = errno;
     return fd < 0 ? net_error(net_errno(err)) : net_register(fd, base, !!(flags & NX_SOCK_NONBLOCK));
 }
+static int net_vlan_reachable(const net_slot *s) { return dm_net_vlan() && (s->type == 2 || s->listener); }   // under g_net_lock: a socket dm_vlan_open may have been given
 int dm_net_close(int guest) {
     if (!dm_net_owns(guest)) return net_error(9);
     int slot = guest - DM_NET_FD_BASE;
     dm_host_mutex_lock(&g_net_lock);
     if (!g_net[slot].used) { pthread_mutex_unlock(&g_net_lock); return net_error(9); }
-    int fd = g_net[slot].native, peer = g_net[slot].peer; g_net[slot].used = 0;
+    int fd = g_net[slot].native, peer = g_net[slot].peer, reachable = net_vlan_reachable(&g_net[slot]); g_net[slot].used = 0;
     net_peer peers[NET_PEERS]; net_peers_take(slot, peers);
     pthread_mutex_unlock(&g_net_lock);
     net_peers_closed(guest, peers);
     if (peer >= 0) close(peer);   // an event descriptor's write end
+    if (reachable) dm_vlan_close(fd);
     // shutdown reaches the socket under every duplicate: a TCP waiter on another thread wakes now rather than at its next slice
     shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
     return net_host_result(result, err);
@@ -558,9 +560,10 @@ int dm_net_close_generation(int guest, uint64_t generation) {
         pthread_mutex_unlock(&g_net_lock);
         return -1;
     }
-    int fd = g_net[slot].native; g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
+    int fd = g_net[slot].native, reachable = net_vlan_reachable(&g_net[slot]); g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
     net_peer peers[NET_PEERS]; net_peers_take(slot, peers);
     pthread_mutex_unlock(&g_net_lock);
+    if (reachable) dm_vlan_close(fd);
     shutdown(fd, SHUT_RDWR);
     return close(fd) < 0 ? -1 : 0;
 }
@@ -701,7 +704,14 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
 int dm_net_listen(int guest, int backlog) {
     net_ref r; if (net_borrow(guest, &r)) return -1;
     if (!dm_net_lan_isolated()) {
-        int result = listen(r.fd, backlog), err = errno; close(r.fd); return net_host_result(result, err);
+        int result = listen(r.fd, backlog), err = errno;
+        net_slot *s = !result && dm_net_vlan() ? net_lock_slot(&r) : NULL;
+        if (s) {
+            s->listener = 1;
+            pthread_mutex_unlock(&g_net_lock);
+            dm_vlan_open(r.fd);
+        }
+        close(r.fd); return net_host_result(result, err);
     }
     net_slot *s = net_lock_slot(&r);
     if (!s) { close(r.fd); return -1; }
