@@ -51,6 +51,7 @@ static int front_end(void) {   // one connection may wait at a time: a refused o
     struct timeval limit = {.tv_sec = 5};
     for (int i = 0; i < 500; i++) {
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
         if (!connect(fd, (struct sockaddr *)&sa, sizeof sa)) return fd;
         close(fd);
