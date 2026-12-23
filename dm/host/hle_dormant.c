@@ -47,6 +47,7 @@ static void end_run(int stage) {   // in reverse order of registration, as atexi
     pthread_mutex_lock(&g_end_mu); int n = g_nend; pthread_mutex_unlock(&g_end_mu);
     for (int i = n - 1; i >= 0; i--) {
         if (g_end[i].stage != stage) continue;
+        if (stage == DM_END_STOP) LOG("the end: stopping %s", g_end[i].what);
         uint64_t t0 = now_ns();
         g_end[i].fn();
         uint64_t ms = (now_ns() - t0) / 1000000;
@@ -208,6 +209,7 @@ int dm_host_quiesce(uint64_t deadline_ns) {
     int stuck = dm_threads_park(park_by < deadline_ns ? park_by : deadline_ns, 1);
     if (stuck) LOG("the end: %d guest threads not paused in %d ms; the safe-point sweep takes them where they wait", stuck, PARK_MS);
     end_run(DM_END_STOP);
+    LOG("the end: suspending the session's threads");
     if (sweep(deadline_ns)) return -1;
     signals_restore();
     if (dm_end_check_seconds()) dm_memstat_log("before the release");
