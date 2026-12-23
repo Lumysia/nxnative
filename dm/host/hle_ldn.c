@@ -573,6 +573,10 @@ static int ldn_ap_accept_node(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS],
     return 0;
 }
 
+// A network's own sockets on a room's network: the relay brings players only to what is open (net_vlan.h)
+static void ldn_reachable(int fd) { if (dm_net_vlan()) dm_vlan_open(fd); }
+static void ldn_close_reachable(int fd) { if (dm_net_vlan()) dm_vlan_close(fd); close(fd); }
+
 static void *ldn_ap_thread(void *raw) {
     ldn_ap_arg *arg = raw;
     ldn_ctx *ctx = arg->ctx;
@@ -727,8 +731,8 @@ static void *ldn_ap_thread(void *raw) {
     }
 
     for (int i = 0; i < LDN_MAX_CLIENTS; i++) if (clients[i].fd >= 0) close(clients[i].fd);
-    close(udp_fd);
-    close(tcp_fd);
+    ldn_close_reachable(udp_fd);
+    ldn_close_reachable(tcp_fd);
     return NULL;
 }
 
@@ -1000,6 +1004,8 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         pthread_mutex_unlock(&ctx->mu);
         return RES_FAIL;
     }
+    ldn_reachable(tcp_fd);
+    ldn_reachable(udp_fd);
 
     uint32_t ip_h = ntohl(ip_n);
     ldn_mac mac;
@@ -1041,7 +1047,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     ldn_ap_arg *arg = malloc(sizeof *arg);
     if (!arg) {
         ldn_close_pipe(ctx->ap_wake);
-        close(tcp_fd); close(udp_fd);
+        ldn_close_reachable(tcp_fd); ldn_close_reachable(udp_fd);
         pthread_mutex_unlock(&ctx->mu);
         return RES_FAIL;
     }
@@ -1059,7 +1065,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     if (pthread_create(&ctx->ap_thread, NULL, ldn_ap_thread, arg) != 0) {
         free(arg);
         ldn_close_pipe(ctx->ap_wake);
-        close(tcp_fd); close(udp_fd);
+        ldn_close_reachable(tcp_fd); ldn_close_reachable(udp_fd);
         ctx->info = prev_info;
         ctx->state = LDN_AP;
         ctx->bound_port = 0;
@@ -1168,6 +1174,7 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
         close(fd);
         return RES_FAIL;
     }
+    ldn_reachable(fd);
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
     int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
@@ -1220,7 +1227,7 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
             if (!dup && nfound < (int)(sizeof found / sizeof *found)) found[nfound++] = ni;
         }
     }
-    close(fd);
+    ldn_close_reachable(fd);
 
     int written = 0;
     for (int i = 0; i < nfound && written < max; i++) {

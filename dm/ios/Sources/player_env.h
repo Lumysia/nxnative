@@ -52,8 +52,9 @@ static inline int dm_player_diagnostic_key(const char *key) {
         "DM_TOUCH_STICK_BUTTONS", "DM_TOUCH_SWAP_FACE", "DM_TOUCH_TAP", "DM_UE_TEXTURE_POOL",
         "DM_UPSCALER", "DM_USER", "DM_USER_UIDS", "DM_VIEWPORT_CUSTOM",
         "DM_VIEWPORT_SCALE", "DM_VIEWPORT_X", "DM_VIEWPORT_Y", "DM_VLAN_IP",
-        "DM_VLAN_RELAY", "DM_VRR", "DM_VSYNC_HZ", "DM_WINDOW",
-        "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP", "DM_XUSB", "DM_YIELD_BACKOFF",
+        "DM_VLAN_PORTS", "DM_VLAN_RELAY", "DM_VRR", "DM_VSYNC_HZ",
+        "DM_WINDOW", "DM_WINDOWLESS_ROLE", "DM_WINDOW_TOP", "DM_XUSB",
+        "DM_YIELD_BACKOFF",
     };
     size_t lo = 0, hi = sizeof allowed / sizeof *allowed;
     while (lo < hi) {

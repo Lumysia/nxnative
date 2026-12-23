@@ -23,6 +23,10 @@ static pthread_mutex_t g_vlan_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_vlan_inbox = -1;
 static struct { uint16_t from, port; uint32_t address; } g_vlan_arrivals[VLAN_ARRIVALS];
 static unsigned g_vlan_next;
+static uint8_t g_vlan_ports[DM_VLAN_PORTS_MAX][DM_VLAN_PORT];
+static unsigned g_vlan_open;
+static int g_vlan_tell;   // DM_VLAN_PORTS=1: the bridge takes the list of open ports
+enum { VLAN_TELL_MS = 2000 };   // the list again, in case the bridge lost one
 
 static void vlan_hello(void);
 static int vlan_drain(void);
@@ -51,10 +55,12 @@ static void *vlan_inbox_reader(void *unused) {
     (void)unused;
     for (;;) {
         struct pollfd p = {.fd = g_vlan_inbox, .events = POLLIN};
-        if (poll(&p, 1, -1) < 0 && errno != EINTR) return NULL;
+        int ready = poll(&p, 1, g_vlan_tell ? VLAN_TELL_MS : -1);
+        if (ready < 0 && errno != EINTR) return NULL;
         if (dm_dormant()) return NULL;   // the session has ended: nothing arriving is read, no room is left
         pthread_mutex_lock(&g_vlan_lock);
         int left = vlan_drain();
+        if (!ready) vlan_hello();
         pthread_mutex_unlock(&g_vlan_lock);
         if (left) vlan_leave_room_later();
     }
@@ -84,8 +90,10 @@ static void vlan_read(void) {
     const char *port = relay ? strrchr(relay, ':') : NULL;
     long p = port ? strtol(port + 1, NULL, 10) : relay ? strtol(relay, NULL, 10) : 0;
     (void)vlan_set(address, prefix, p > 0 && p < 65536 ? htons((uint16_t)p) : 0);
+    const char *ports = getenv("DM_VLAN_PORTS");
     if (atomic_load(&g_vlan_net)) {
         pthread_mutex_lock(&g_vlan_lock);
+        g_vlan_tell = ports && !strcmp(ports, "1");
         vlan_hello();
         pthread_mutex_unlock(&g_vlan_lock);
     }
@@ -154,9 +162,59 @@ static uint16_t vlan_local_port(int fd) {
     return getsockname(fd, (struct sockaddr *)&a, &n) ? 0 : a.sin_port;
 }
 
+static int vlan_udp(int fd) {
+    int type = 0;
+    socklen_t n = sizeof type;
+    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) && type == SOCK_DGRAM;
+}
+
+static int vlan_reached(int fd, uint8_t port[DM_VLAN_PORT]) {
+    uint16_t local = vlan_local_port(fd);
+    if (!local) return 0;
+    port[0] = vlan_udp(fd) ? IPPROTO_UDP : IPPROTO_TCP;
+    memcpy(port + 1, &local, 2);
+    return 1;
+}
+
+static unsigned vlan_known(const uint8_t port[DM_VLAN_PORT]) {   // under g_vlan_lock; g_vlan_open for none
+    unsigned i = 0;
+    while (i < g_vlan_open && memcmp(g_vlan_ports[i], port, DM_VLAN_PORT)) i++;
+    return i;
+}
+
+void dm_vlan_open(int fd) {
+    uint8_t port[DM_VLAN_PORT];
+    if (!vlan_reached(fd, port)) return;
+    int err = errno;
+    pthread_mutex_lock(&g_vlan_lock);
+    // Two UDP sockets may share a port (SO_REUSEPORT) and each is closed on its own; a listener may be told to listen again
+    if (g_vlan_open < DM_VLAN_PORTS_MAX && (port[0] == IPPROTO_UDP || vlan_known(port) == g_vlan_open)) {
+        memcpy(g_vlan_ports[g_vlan_open++], port, DM_VLAN_PORT);
+        if (g_vlan_tell) vlan_hello();
+    }
+    pthread_mutex_unlock(&g_vlan_lock);
+    errno = err;
+}
+
+void dm_vlan_close(int fd) {
+    uint8_t port[DM_VLAN_PORT];
+    if (dm_dormant() || !vlan_reached(fd, port)) return;   // at the session's end a paused thread may hold the lock, and the relay goes too
+    int err = errno;
+    pthread_mutex_lock(&g_vlan_lock);
+    unsigned i = vlan_known(port);
+    if (i < g_vlan_open) {
+        memcpy(g_vlan_ports[i], g_vlan_ports[--g_vlan_open], DM_VLAN_PORT);
+        if (g_vlan_tell) vlan_hello();
+    }
+    pthread_mutex_unlock(&g_vlan_lock);
+    errno = err;
+}
+
 int dm_vlan_bind(int fd, uint16_t port) {
     struct sockaddr_in a = dm_vlan_loopback(port);
-    return bind(fd, (const struct sockaddr *)&a, sizeof a);
+    if (bind(fd, (const struct sockaddr *)&a, sizeof a) < 0) return -1;
+    if (vlan_udp(fd)) dm_vlan_open(fd);
+    return 0;
 }
 
 static void vlan_hello(void) {
@@ -171,10 +229,12 @@ static void vlan_hello(void) {
         pthread_t reader;
         if (pthread_create(&reader, NULL, vlan_inbox_reader, NULL) == 0) pthread_detach(reader);
     }
-    uint8_t header[DM_VLAN_HEADER];
-    dm_vlan_header_write(header, DM_VLAN_HELLO, 0, 0, vlan_local_port(g_vlan_inbox));
+    static uint8_t hello[DM_VLAN_HEADER + sizeof g_vlan_ports];   // under g_vlan_lock
+    size_t ports = g_vlan_tell ? g_vlan_open * DM_VLAN_PORT : 0;
+    dm_vlan_header_write(hello, DM_VLAN_HELLO, 0, 0, vlan_local_port(g_vlan_inbox));
+    memcpy(hello + DM_VLAN_HEADER, g_vlan_ports, ports);
     struct sockaddr_in relay = dm_vlan_loopback(g_vlan_relay);   // not vlan_relay(): this runs inside vlan_read's pthread_once
-    (void)sendto(g_vlan_inbox, header, sizeof header, MSG_DONTWAIT, (const struct sockaddr *)&relay, sizeof relay);
+    (void)sendto(g_vlan_inbox, hello, DM_VLAN_HEADER + ports, MSG_DONTWAIT, (const struct sockaddr *)&relay, sizeof relay);
 }
 
 static void vlan_log(const uint8_t *text, size_t len) {

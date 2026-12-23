@@ -52,12 +52,30 @@ static void deliver(uint16_t to_n, const char *from, uint16_t from_port_n, const
     struct sockaddr_in to = dm_vlan_loopback(to_n);
     sendto(g_relay, out, DM_VLAN_HEADER + len, 0, (struct sockaddr *)&to, sizeof to);
 }
+// The ports the game last named in a hello (DM_VLAN_PORTS=1)
+static uint8_t g_told[DM_VLAN_PORT * 16];
+static size_t g_told_len;
+static int hello_told(const uint8_t *buf, ssize_t got) {
+    int kind;
+    if (got < DM_VLAN_HEADER || dm_vlan_header_read(buf, &kind, NULL, NULL, NULL) || kind != DM_VLAN_HELLO) return 0;
+    g_told_len = (size_t)got - DM_VLAN_HEADER;
+    if (g_told_len > sizeof g_told) g_told_len = sizeof g_told;
+    memcpy(g_told, buf + DM_VLAN_HEADER, g_told_len);
+    return 1;
+}
+static int reaches(int relay, uint8_t protocol, uint16_t to_n) {
+    uint8_t buf[128];
+    while (readable(relay, 50)) (void)hello_told(buf, recv(relay, buf, sizeof buf, 0));
+    int count = 0;
+    for (size_t i = 0; i + DM_VLAN_PORT <= g_told_len; i += DM_VLAN_PORT) count += g_told[i] == protocol && !memcmp(g_told + i + 1, &to_n, 2);
+    return count;
+}
 static ssize_t heard(uint8_t *buf, size_t cap, struct sockaddr_in *from) {
     for (;;) {
-        socklen_t n = sizeof *from; int kind;
+        socklen_t n = sizeof *from;
         if (!readable(g_relay, 2000)) return -1;
         ssize_t got = recvfrom(g_relay, buf, cap, 0, (struct sockaddr *)from, &n);
-        if (got == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, NULL, NULL, NULL) && kind == DM_VLAN_HELLO) continue;
+        if (hello_told(buf, got)) continue;
         return got;
     }
 }
@@ -91,6 +109,7 @@ int main(void) {
     char env[16]; snprintf(env, sizeof env, "%u", ntohs(host_port(g_relay)));
     setenv("DM_VLAN_RELAY", env, 1);
     setenv("DM_VLAN_IP", "10.13.0.2/16", 1);
+    setenv("DM_VLAN_PORTS", "1", 1);
     setenv("DM_NETWORK", "vlan", 1);
     CHECK(dm_net_vlan() && dm_net_local_play() && !dm_net_lan_isolated(), "DM_NETWORK=vlan with an address and a relay");
 
@@ -105,6 +124,7 @@ int main(void) {
     n = sizeof na;
     CHECK(u >= 0 && h_sk_Bind(u, na, 16) == 0 && h_sk_GetSockName(u, na, &n) == 0 && addr_of(na) == ip("10.13.0.2") && port_n(na), "GetSockName is the virtual LAN's address");
     uint16_t up = port_n(na);
+    CHECK(reaches(g_relay, 17, up) == 1 && g_told_len == DM_VLAN_PORT, "the relay is told the port the game bound, and no other");
     address(to, "10.13.0.9", htons(5000));
     CHECK(h_nsk_SendTo(u, "ping", 4, 0, to, 16) == 4, "SendTo another player");
     ssize_t got = heard(buf, sizeof buf, &from);
@@ -139,6 +159,12 @@ int main(void) {
     memset(data, 0, sizeof data);
     CHECK(h_sk_Recv(u, data, sizeof data, 0) == 3 && !memcmp(data, "any", 3), "a socket connected to a broadcast address hears everyone");
     h_sk_Close(u);
+    CHECK(!reaches(g_relay, 17, up) && !g_told_len, "a closed socket's port is taken back");
+    u = h_sk_Socket(2, 2, 0);
+    address(to, "10.13.0.9", htons(5000));
+    CHECK(h_nsk_SendTo(u, "ask", 3, 0, to, 16) == 3 && heard(buf, sizeof buf, &from) == DM_VLAN_HEADER + 3 && reaches(g_relay, 17, from.sin_port) == 1,
+          "a socket bound by its first send can be answered");
+    h_sk_Close(u);
 
     // A peer the game still sends to but has not heard from for 3 s is logged once, and again when it is heard; Close logs what each peer exchanged
     g_log[0] = 0;
@@ -163,7 +189,7 @@ int main(void) {
 
     int c = h_sk_Socket(2, 1, 0);
     address(to, "10.13.0.9", htons(6000));
-    CHECK(h_sk_Connect(c, to, 16) == 0, "Connect to another player");
+    CHECK(h_sk_Connect(c, to, 16) == 0, "Connect to another player");   // its own port takes no one in, so it is never told
     got = heard(buf, sizeof buf, &from);
     CHECK(got == DM_VLAN_HEADER && !dm_vlan_header_read(buf, &kind, &a, &p, &lp) && kind == DM_VLAN_CONNECT && a == ip("10.13.0.9") && p == htons(6000),
           "the relay hears where it goes");
@@ -178,6 +204,8 @@ int main(void) {
     int l = h_sk_Socket(2, 1 | 0x20000000, 0);
     address(na, "0.0.0.0", 0); n = sizeof na;
     CHECK(l >= 0 && h_sk_Bind(l, na, 16) == 0 && h_sk_GetSockName(l, na, &n) == 0 && h_sk_Listen(l, 4) == 0, "a non-blocking listener");
+    CHECK(reaches(g_relay, 6, port_n(na)) == 1, "the relay is told a listener");
+    CHECK(h_sk_Listen(l, 8) == 0 && reaches(g_relay, 6, port_n(na)) == 1, "once, however often it is told to listen");
     int silent = connect_in(port_n(na), NULL, 0);
     dm_guest_sleep_ns(20000000);
     uint64_t t0 = ms_now(); n = sizeof src;
@@ -195,7 +223,10 @@ int main(void) {
     memset(data, 0, sizeof data);
     CHECK(h_sk_Fcntl(s, 4, 0) == 0, "the accepted socket blocks, so the receive waits for the bytes on their way");
     CHECK(h_sk_Recv(s, data, 2, 0x40) == 2 && !memcmp(data, "yo", 2), "the stream is the player's bytes alone");
-    close(named); h_sk_Close(s); h_sk_Close(l);
+    close(named); h_sk_Close(s);
+    CHECK(reaches(g_relay, 6, port_n(na)) == 1, "a connection's end leaves the listener it came through");
+    h_sk_Close(l);
+    CHECK(!reaches(g_relay, 6, port_n(na)) && !g_told_len, "which goes when it closes");
 
     struct sockaddr_in box = dm_vlan_loopback(g_inbox);
     uint8_t change[DM_VLAN_HEADER];
@@ -216,6 +247,7 @@ int main(void) {
     CHECK(dm_net_local_play() && !dm_net_room_gone(), "local play again, without restarting the game");
     address(na, "0.0.0.0", 0); n = sizeof na;
     CHECK(h_sk_Bind(u, na, 16) == 0 && h_sk_GetSockName(u, na, &n) == 0 && addr_of(na) == ip("10.13.0.5"), "the socket is on the new room's address");
+    CHECK(reaches(bridge, 17, port_n(na)) == 1, "whose bridge is told its port");
     CHECK(h_nsk_SendTo(u, "back", 4, 0, to, 16) == 4 && readable(bridge, 2000) && receive(bridge, buf, sizeof buf, 0) == DM_VLAN_HEADER + 4 &&
           !dm_vlan_header_read(buf, &kind, &a, NULL, NULL) && kind == DM_VLAN_DATA && a == ip("10.13.0.9"), "and its datagrams go to the new bridge");
     h_sk_Close(u); close(bridge);
