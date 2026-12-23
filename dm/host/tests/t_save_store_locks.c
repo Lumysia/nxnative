@@ -5,15 +5,20 @@
 //   (2) another open file description cannot take the lock while the session runs
 //   (3) the registered end gives the lock back: another description takes it, then lets go, and this process takes it again
 //   (4) a temporary token released after the end is harmless
+//   (5) a released store can be taken again at once while other threads spawn children, which hold copies of the descriptors until their exec
 #include "save_sync.h"
 #include "session_end.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int checks, failures;
@@ -34,6 +39,35 @@ static int other_owner_can_take(const char *lock) {
     int ok = flock(fd, LOCK_EX | LOCK_NB) == 0;
     close(fd);
     return ok;
+}
+
+enum { SPAWNERS = 2, SPAWNS = 400 };
+extern char **environ;
+static atomic_int spawning = SPAWNERS, spawn_errors;
+static void *spawn_children(void *arg) {
+    (void)arg;
+    char *argv[] = { "true", NULL };
+    for (int i = 0; i < SPAWNS; i++) {
+        pid_t child;
+        if (posix_spawn(&child, "/usr/bin/true", NULL, NULL, argv, environ)) { atomic_fetch_add(&spawn_errors, 1); break; }
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    atomic_fetch_sub(&spawning, 1);
+    return NULL;
+}
+
+static int refused_while_spawning(const char *save, long *holds) {
+    pthread_t spawners[SPAWNERS];
+    int refused = 0;
+    for (int i = 0; i < SPAWNERS; i++) if (pthread_create(&spawners[i], NULL, spawn_children, NULL)) return -1;
+    for (*holds = 0; atomic_load(&spawning); ++*holds) {
+        uint64_t token = 0;
+        if (save_store_acquire_temp(save, &token) != SS_LOCK_OK) refused++;
+        else if (*holds & 1) save_store_release(token);
+        else save_store_release_all();
+    }
+    for (int i = 0; i < SPAWNERS; i++) pthread_join(spawners[i], NULL);
+    return refused;
 }
 
 int main(void) {
@@ -60,6 +94,12 @@ int main(void) {
     CHECK(other_owner_can_take(lock) == 0, "and holds it");
     save_store_release_all();
     CHECK(other_owner_can_take(lock) == 1, "released by hand as well");
+
+    long holds = 0;
+    int refused = refused_while_spawning(save, &holds);
+    if (refused) fprintf(stderr, "refused %d of %ld\n", refused, holds);
+    CHECK(refused == 0 && holds > 0, "a released store is free at once while children are spawned");
+    CHECK(atomic_load(&spawn_errors) == 0, "the children were spawned");
 
     unlink(lock);
     rmdir(root);
