@@ -2598,6 +2598,7 @@ void front_run(void (*guest)(void)) {
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
+        front_progress(NULL, 0, 0, 0);
         if (want_back) LOG("front end: window opened at the back, app not activated (DM_WINDOW_BACKGROUND)");
         else [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP orders the floating window in front without activation; the log still records every visibility change either way
@@ -2789,6 +2790,8 @@ static NSTextField *prog_label(NSRect r, CGFloat size, NSFontWeight w, NSColor *
 void (*front_progress_hook)(const char *title, long done, long total);
 void front_progress(const char *title, long done, long total, long ahead) {
     if (!g_layer) return;
+    if (!title) total = 0;
+    title = front_progress_title(title);
     NSString *tt = title ? @(title) : nil;
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }   // the host app draws it (front.h)
@@ -2807,7 +2810,10 @@ void front_progress(const char *title, long done, long total, long ahead) {
             [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
             [cv addSubview:g_prog];
         }
-        g_prog_title.stringValue = tt; g_prog_bar.maxValue = total > 0 ? (double)total : 1; g_prog_bar.doubleValue = (double)(done + ahead);
+        g_prog_title.stringValue = tt; g_prog_bar.indeterminate = total <= 0;
+        if (total <= 0) { [g_prog_bar startAnimation:nil]; g_prog_count.stringValue = @""; return; }
+        [g_prog_bar stopAnimation:nil];
+        g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)(done + ahead);
         g_prog_count.stringValue = [NSString stringWithFormat:@"%@ of %@", [NSNumberFormatter localizedStringFromNumber:@(done) numberStyle:NSNumberFormatterDecimalStyle],
                                     [NSNumberFormatter localizedStringFromNumber:@(total) numberStyle:NSNumberFormatterDecimalStyle]];
     });
