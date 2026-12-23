@@ -87,7 +87,8 @@ int save_store_acquire(const char *base);
 int save_store_acquire_temp(const char *base, uint64_t *token_out);
 void save_store_release(uint64_t token);
 // Give back every lock this process holds, persistent ones included. A session that ends in a process that goes on (a front end that starts the next game in it) registers this
-// as its end, so the next game, a new image with its own locks, mounts the save instead of finding it in use by another process.
+// as its end, so the next game, a new image with its own locks, mounts the save instead of finding it in use by another process. A hand-over by execve calls it first: XNU gives the new
+// image its own descriptor table and closes the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
 void save_store_release_all(void);
 
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
