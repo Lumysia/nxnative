@@ -16,8 +16,8 @@ static void test_prog_reset(long expected_total) {
     g_test_prog.last_done = -1;
     os_unfair_lock_unlock(&g_test_prog_lock);
 }
-void front_progress(const char *title, long done, long total, long ahead) {
-    (void)ahead;
+void front_progress(const char *title, long done, long total, int parts) {
+    (void)parts;
     os_unfair_lock_lock(&g_test_prog_lock);
     if (g_test_prog.expected_total > 0) {
         int preparing = title && !strcmp(title, "Preparing shaders");

@@ -14,7 +14,7 @@ __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_even
 __attribute__((weak)) void dm_session_events_frame(void) {}
 __attribute__((weak)) void save_sync_confirm(void) {}
 __attribute__((weak)) void front_first_frame(void) {}
-__attribute__((weak)) void front_progress(const char *title, long done, long total, long ahead) { (void)title; (void)done; (void)total; (void)ahead; }
+__attribute__((weak)) void front_progress(const char *title, long done, long total, int parts) { (void)title; (void)done; (void)total; (void)parts; }
 __attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c and memstat.m, which t_pso_archive does not link either
 __attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 __attribute__((weak)) int dm_sigaction_keep(int sig, const struct sigaction *sa) { return sigaction(sig, sa, NULL); }
@@ -37,12 +37,11 @@ static void grouped(long n, char out[32]) {
     }
     out[at] = 0;
 }
-long front_progress_count(long done, long total, long ahead, char *text, size_t size) {
-    long shown = done + ahead < total ? done + ahead : total;
+void front_progress_count(long done, long total, int parts, char *text, size_t size) {
     char of[32], all[32];
-    grouped(shown, of); grouped(total, all);
-    snprintf(text, size, "%s%s of %s", shown > done ? "About " : "", of, all);
-    return shown;
+    grouped(done, of); grouped(total, all);
+    if (parts && !done) snprintf(text, size, "Writing %s to disk", all);
+    else snprintf(text, size, "%s of %s%s", of, all, parts ? " written to disk" : "");
 }
 void dm_session_first_frame(void) {
     if (atomic_exchange(&g_first_frame, 1)) return;
