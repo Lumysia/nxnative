@@ -124,6 +124,24 @@ class Run(Tree):
         self.assert_gone(w, c)
         self.assertEqual(self.marks(), ['TERM'])
 
+    def test_a_tool_stopped_from_outside_stops_the_build(self):   # a host restarting under a build signals the tool's group too, before or without the script
+        for sig, want, fatal in ((signal.SIGTERM, nsp.Stopped, True), (signal.SIGHUP, nsp.Stopped, True), (signal.SIGINT, KeyboardInterrupt, True), (signal.SIGTERM, nsp.Stopped, False)):
+            with self.subTest(sig=sig.name, fatal=fatal):
+                r, secs, (w, c) = self.run_tree(stop=lambda: os.killpg(self.pgids[-1], sig), fatal=fatal)
+                self.assertIsInstance(r, want)
+                if want is nsp.Stopped: self.assertEqual(r.sig, sig)
+                self.assertLess(secs, BOUND)
+                self.assert_gone(w, c)
+
+    def test_a_tool_killed_from_outside_is_a_failed_step(self):
+        r, _, (w, c) = self.run_tree(stop=lambda: os.killpg(self.pgids[-1], signal.SIGKILL))
+        self.assertIsInstance(r, nsp.BuildError); self.assertIn('exit code -9', str(r))
+        self.assert_gone(w, c)
+
+    def test_stop_signal(self):
+        self.assertEqual([nsp.stop_signal(rc) for rc in (-15, -1, -2, 143, 129, 130)], [signal.SIGTERM, signal.SIGHUP, signal.SIGINT] * 2)
+        self.assertEqual([nsp.stop_signal(rc) for rc in (0, 1, 5, -9, 137, -6, 134)], [None] * 7)
+
     def test_a_log_that_cannot_be_written_stops_the_group(self):
         real = open
         class Full(io.StringIO):
