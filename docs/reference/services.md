@@ -541,6 +541,18 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** static analysis reported in [issue #313](https://github.com/seedds/nxnative/issues/313#issuecomment-6543080671); reproduced without game files.
 - **Check:** `t_save_sync_metadata` injects open, write, close and rename failures into the production writer, including simultaneous write/close failures and cleanup changing `errno`. It checks descriptor closure, preservation of existing metadata, diagnostics and a successful replacement. No cloud service or gameplay validation is claimed.
 
+### File range, cache and download queries
+
+- **Symptom:** a crash inside `sdk` under `fs::QueryRange`, `InvalidateCache`, `QueryUnpreparedRange` or `QueryLazyLoadCompletionRate`.
+- **Cause:** the SDK's own versions take the host's file handle for one of their objects.
+- **Fix:** `hle_fs.c` answers for host files: no storage facts, no cache to drop, and every file fully downloaded (100%). A file the SDK opened itself still goes to the SDK. No game reproduction; `t_fs` checks them.
+
+### Save data, rom and add-on content named by application
+
+- **Symptom:** an `nn::diag` abort under `fs::MountSaveData`, `MountDeviceSaveData`, `MountRom` or `MountAddOnContent` with an `ApplicationId`, or under `IsSaveDataExisting` with a `bool *`.
+- **Cause:** these overloads were not taken over and asked `fsp-srv`, which refuses them.
+- **Fix:** the game's own ID, or 0, is the call without the ID; another program's data is "target not found" (2002-1002), as on a console without that program. `GetDeviceSaveDataSizeMax` reads the control data, `GetTotalSpaceSize` answers as `GetFreeSpaceSize`. No game reproduction; `t_fs` checks them.
+
 ### SD card mounts (`MountSdCard`)
 
 - **Symptom:** a mod or title calling `nn::fs::MountSdCard`, `MountSdCardForDebug`, or `IsSdCardInserted` connects directly to `fsp-srv` and aborts (`Result 0xE15`).
@@ -760,6 +772,12 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** the merged motion stream for a lone physical Joy-Con uses the sideways frame. An upright game can see that motion a quarter turn off. The docked keyboard test covers buttons and sticks.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536), on the Mac with the keyboard and `DM_KEYS`: after the fix the applet is not opened once in 220 s, and Play leads to its one-controller screen ("press the button") and into a doubles Tennis match at its serve prompt. Pokémon: Let's Go, Eevee! (`0100187003A36000`, v131072, provisional profile) reports Handheld | JoyLeft | JoyRight | Palma (`0x5a`, `main+0x1400bc`). The PR author checked docked keyboard input on the Mac with the single-Joy-Con fallback.
 - **Check:** `t_hid` (`t_unsupported_style`, `t_single_joy_fallback`, `t_style_read_snapshot`).
+
+### GameCube, NES, Super NES, Nintendo 64 and Poké Ball Plus states
+
+- **Symptom:** an abort under `hid::GetNpadState` or `GetNpadStates` with an `NpadGcState`, `NpadLarkState`, `NpadLuciaState`, `NpadLagerState` or `NpadPalmaState`.
+- **Cause:** the SDK's own versions read `hid`'s shared memory, which the host does not fill.
+- **Fix:** `hle_hid.c` answers "not connected": no host controller is offered in these styles, and a player's controller keeps arriving in the styles it has. No game reproduction; `t_hid` checks them.
 
 ### Controls on an emulated single Joy-Con
 
@@ -2133,7 +2151,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 ### Shared fonts as separate lists
 
 - **Symptom:** abort in `nn::sm::Initialize` under `pl::GetSharedFontInOrderOfPriority`.
-- **Fix:** answered with the fonts `pl::GetSharedFont` returns, their types, addresses and sizes in one list each (`hle_sdk16.c`, checked in `t_shared_font.c`). No game reproduction.
+- **Fix:** `pl::RequestApplicationFunctionAuthorization` is allowed, and the list is answered with the fonts `pl::GetSharedFont` returns, their types, addresses and sizes in one list each (`hle_sdk16.c`, checked in `t_shared_font.c`). No game reproduction.
 
 ### Shared font load request
 

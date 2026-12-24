@@ -2307,7 +2307,15 @@ static void t_resort_split(void) {
     CHECK(atomic_load(&g_seats) == SEATS_HOME, "every player on their own npad at the end");
 }
 
+static void other_styles(void) {
+    uint8_t gc[2 * NPAD_GC_STATE]; NpadState nes[3]; uint32_t id = 0;
+    memset(gc, 0xff, sizeof gc); memset(nes, 0xff, sizeof nes);
+    CHECK(h_hid_StatesGc(gc, 2, &id) == 2 && h_hid_StatesLark(nes, 2, &id) == 2 && h_hid_StatesGc(gc, 0, &id) == 0, "states of styles the host offers no controller in");
+    int left = 0; for (int s = 0; s < 2; s++) for (int k = 8; k < NPAD_GC_STATE; k++) left |= gc[s * NPAD_GC_STATE + k];
+    CHECK(!left && !nes[1].attributes && !nes[1].buttons && *(uint8_t *)&nes[2] == 0xff, "read as not connected, within the caller's array");
+}
 int main(void) {
+    other_styles();
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
     // The plumbing tests (streams, interpolation, dither, pairs) were written with the samples negated: they keep that (DM_IMU_*_SIGN=-1); t_npad_imu_samples and

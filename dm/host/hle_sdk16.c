@@ -174,6 +174,7 @@ HLE_FORCE("_ZN2nn2pl13GetSharedFontEPiPNS0_14SharedFontDataEiNS_8settings12Langu
     }
     *count = n; return n > 0;
 }
+HLE_FORCE("_ZN2nn2pl39RequestApplicationFunctionAuthorizationENS0_34ApplicationFunctionAuthorizationIdE", "pl:u service; whether the system lets this game use a function: always", Result, h_pl_Authorize, uint32_t function) { (void)function; return RES_OK; }
 HLE_FORCE("_ZN2nn2pl30GetSharedFontInOrderOfPriorityEPiPNS0_14SharedFontTypeEPPKvPmiNS_8settings12LanguageCodeE", "every shared font as separate lists: as GetSharedFont", unsigned, h_pl_GetFontPriority,
           int *count, uint32_t *types, const void **addresses, size_t *sizes, int max, uint64_t lang) {
     pl_font_data_t font[FONT_TYPES];

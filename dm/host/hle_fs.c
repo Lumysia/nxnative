@@ -1202,6 +1202,7 @@ HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size:
 HLE_FORCE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
     (void)path; if (out) *out = 256 << 20; return RES_OK;
 }
+HLE_FORCE("_ZN2nn2fs17GetTotalSpaceSizeEPlPKc", "fsp-srv; size of a mount: as much as is free", Result, h_fs_TotalSpace, int64_t *out, const char *path) { return h_fs_FreeSpace(out, path); }
 HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: record the new size beside DM_SAVE", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) {
     int user = dm_account_user(uid);
     if (user < 0) return RES_TARGET_NOT_FOUND;
@@ -1296,6 +1297,22 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
 }
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }
 HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, 0, size, journal); }
+HLE_FORCE("_ZN2nn2fs24GetDeviceSaveDataSizeMaxEPlS1_", "fsp-srv; largest device save data size from control.nacp", Result, h_fs_DeviceSaveSizeMax, int64_t *size, int64_t *journal) {
+    const char *from; int64_t s = 0, j = 0;
+    save_size_max_limit(1, &s, &j, &from);
+    if (size) *size = s;
+    if (journal) *journal = j;
+    return RES_OK;
+}
+// By application: this game's own, by its ID or 0; the host has no other program's
+HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKcNS_13ApplicationIdE", "fsp-srv; an application's device save data: this game's own", Result, h_fs_MountDeviceSaveOf, const char *name, uint64_t app) {
+    if (save_app_self(app) == DM_GAME_PROGRAM_ID) return h_fs_MountDeviceSave(name);
+    LOG("fs device save data mount of another program %016llx: the host has none", (unsigned long long)app); return RES_TARGET_NOT_FOUND;
+}
+HLE_FORCE("_ZN2nn2fs24IsDeviceSaveDataExistingENS_13ApplicationIdE", "fsp-srv; whether an application has device save data: this game (returns bool)", int, h_fs_DeviceSaveExisting, uint64_t app) { return save_app_self(app) == DM_GAME_PROGRAM_ID; }
+HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_NS_13ApplicationIdE", "fsp-srv; an application's device save data size: this game's own", Result, h_fs_DeviceSaveSizeOf, int64_t *size, int64_t *journal, uint64_t app) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_DeviceSaveSize(size, journal) : RES_TARGET_NOT_FOUND;
+}
 // The restore flag marks save data the system restored from a backup (cloud save data backup), which a game may check once and then clear with the commit option below; the host never restores
 HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
@@ -2230,6 +2247,34 @@ HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", 
     struct stat st; if (fstat(fd, &st)) return err_res("fstat", "fd");
     *out = st.st_size; return RES_OK;
 }
+// What a file's storage still has to read ahead or download. Host files are whole and have no storage of their own to describe: no cache, no encryption key in use, nothing unprepared
+HLE_FORCE("_ZN2nn2fs10QueryRangeEPNS0_14QueryRangeInfoENS0_10FileHandleEll", "fsp-srv; storage facts of a file range: none apply to a host file", Result, h_fs_QueryRange, void *info, uint64_t h, int64_t offset, int64_t size) {
+    SDK_HANDLE(h, "_ZN2nn2fs10QueryRangeEPNS0_14QueryRangeInfoENS0_10FileHandleEll", Result (*)(void *, uint64_t, int64_t, int64_t), RES_FAIL, info, h, offset, size);
+    dm_guest_write_prepare(info, 0x40); memset(info, 0, 0x40); return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs15InvalidateCacheENS0_10FileHandleE", "fsp-srv; drop a file's read cache: the host keeps none", Result, h_fs_DropCache, uint64_t h) {
+    SDK_HANDLE(h, "_ZN2nn2fs15InvalidateCacheENS0_10FileHandleE", Result (*)(uint64_t), RES_FAIL, h);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs15InvalidateCacheENS0_10FileHandleEll", "fsp-srv; drop a file range's read cache: the host keeps none", Result, h_fs_DropCacheRange, uint64_t h, int64_t offset, int64_t size) {
+    SDK_HANDLE(h, "_ZN2nn2fs15InvalidateCacheENS0_10FileHandleEll", Result (*)(uint64_t, int64_t, int64_t), RES_FAIL, h, offset, size);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs20QueryUnpreparedRangeEPNS0_5RangeENS0_10FileHandleE", "fsp-srv; part of a file still downloading: none", Result, h_fs_Unprepared, int64_t *range, uint64_t h) {
+    (void)h; range[0] = range[1] = 0; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs26QueryUnpreparedRangeDetailEPNS0_19UnpreparedRangeInfoENS0_10FileHandleE", "fsp-srv; download progress of a file: complete", Result, h_fs_UnpreparedDetail, int64_t *info, uint64_t h) {
+    int64_t size = 0;
+    Result res = h_fs_GetFileSize(&size, h);
+    if (res) return res;
+    memset(info, 0, 0x40);
+    info[2] = info[3] = info[4] = size; info[5] = 100;   // after the empty range: the file's size, the prepared and total bytes, the percentage QueryLazyLoadCompletionRate reads (SDK 20's sdk, +0x28)
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs27QueryLazyLoadCompletionRateEPiNS0_10FileHandleEi", "fsp-srv; percentage of a file that is downloaded: all of it", Result, h_fs_LazyLoad, int *percent, uint64_t h, int guide) { (void)h; (void)guide; *percent = 100; return RES_OK; }
+HLE_FORCE("_ZN2nn2fs30QueryUnpreparedFileInformationEPNS0_25UnpreparedFileInformationEPKc", "fsp-srv; a mount's next file to download: none", Result, h_fs_UnpreparedFile, char *path, const char *mount) {
+    (void)mount; memset(path, 0, 0x301); return RES_OK;
+}
 HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", Result (*)(uint64_t, int64_t), RES_FAIL, h, sz);
     h = FH_IN(h);
@@ -2655,3 +2700,26 @@ HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv
 HLE_FORCE("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
 HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }
 HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEv", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLog, void) { return 0; }
+// The overloads that name an application: its own calls, for this game's ID or 0; the host has no other program's data
+static Result fs_other_app(const char *what, uint64_t app) {
+    LOG("fs %s of another program %016llx: the host has none", what, (unsigned long long)app); return RES_TARGET_NOT_FOUND;
+}
+HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; an application's save data: this game's own", Result, h_fs_MountSaveOf, const char *name, uint64_t app, const void *uid) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_MountSave(name, uid) : fs_other_app("save data mount", app);
+}
+HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingEPbNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; only this game's own save data exists (answer by pointer)", Result, h_fs_SaveExistingOut, uint8_t *out, uint64_t app, const void *uid) { *out = (uint8_t)h_fs_SaveExisting(app, uid); return RES_OK; }
+HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingEPbRKNS_7account3UidE", "fsp-srv; this game's own save data exists for registered users (answer by pointer)", Result, h_fs_SaveExistsOut, uint8_t *out, const void *uid) { *out = (uint8_t)h_fs_SaveExists(uid); return RES_OK; }
+HLE_FORCE("_ZN2nn2fs8MountRomEPKcNS_13ApplicationIdEPvm", "fsp-srv; an application's rom: this game's own", Result, h_fs_MountRomOf, const char *name, uint64_t app, void *cache, size_t sz) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_MountRom(name, cache, sz) : fs_other_app("rom mount", app);
+}
+HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmNS_13ApplicationIdE", "fsp-srv; an application's rom cache size: this game's own", Result, h_fs_QueryRomCacheOf, size_t *out, uint64_t app) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_QueryRomCache(out) : fs_other_app("rom cache size", app);
+}
+HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKcNS_13ApplicationIdEiPvm", "fsp-srv; an application's add-on content: this game's own", Result, h_fs_MountAocOf, const char *name, uint64_t app, int index, void *cache, size_t sz) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_MountAoc(name, index, cache, sz) : fs_other_app("add-on content mount", app);
+}
+HLE_FORCE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmNS_13ApplicationIdEi", "fsp-srv; an application's add-on content cache size: this game's own", Result, h_fs_QueryAocCacheOf, size_t *out, uint64_t app, int index) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID ? h_fs_QueryAocCache(out, index) : fs_other_app("add-on content cache size", app);
+}
+HLE_FORCE("_ZN2nn2fs10CreateFileEPKcli", "fsp-srv; create a file; the option for files over 4 GB needs nothing here", Result, h_fs_CreateFileOpt, const char *path, int64_t sz, int option) { (void)option; return h_fs_CreateFile(path, sz); }
+HLE_FORCE("_ZN2nn2fs25EnableGlobalFileDataCacheEPvmNS0_20ReplacementAlgorithmENS0_17PrefetchAlgorithmE", "fsp-srv global read cache; unused by the host", void, h_fs_EnableGlobalCacheAlgo, void *buf, size_t sz, int replace, int prefetch) { (void)replace; (void)prefetch; h_fs_EnableGlobalCache(buf, sz); }
