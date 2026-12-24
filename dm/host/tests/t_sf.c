@@ -10,6 +10,7 @@
 #include "../hle_bt_sv.c"
 #include "../hle_npns_sv.c"
 #include "../hle_app_sv.c"
+#include "../hle_am_sv.c"
 
 static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
@@ -19,6 +20,14 @@ static uint32_t signalled;
 int hle_signal_event_handle(uint32_t h) { signalled = h; return 1; }
 static uint64_t identity;
 uint64_t dm_account_identity(void) { return identity; }
+uint64_t dm_desired_language(void) { uint64_t v = 0; memcpy(&v, "en-US", 5); return v; }
+uint64_t dm_language_code(int lang) { return (uint64_t)'l' | (uint64_t)('0' + lang) << 8; }
+int dm_language_count(void) { return 3; }
+int dm_region_code(void) { return 1; }
+int dm_opmode(void) { return 1; }
+uint64_t guest_ticks(void) { return 19200000; }
+void *guest_sym(const char *name) { (void)name; return NULL; }
+void dm_host_shutdown(const char *why) { (void)why; }
 uint32_t hle_new_readonly_shmem(const hle_readonly_shmem *memory) { shared = memory; return 0x2001; }
 static uint8_t irs_work[2][0x13000];
 static uint8_t jcms_work[0x4000];
@@ -291,7 +300,11 @@ static void hid_service_checks(uint32_t *m) {
     CHECK(irs_run_request(hid, 0xc27, m, aruid_body, sizeof aruid_body, 0) == RES_OK && !hid_jcms_transfer.size,
           "hid FinalizeJcms accepts ARUID zero and releases transfer mapping");
 
-    CHECK(request(hid, m, 100) == RES_OK && m[6] == 0xf601u, "hid rejects unimplemented commands");
+    CHECK(request(hid, m, 9999) == RES_OK && m[6] == SF_UNKNOWN_COMMAND, "hid has no such command");
+    CHECK(request(hid, m, 401) == RES_OK && m[6] == RES_OK, "EnableUsbFullKeyController is accepted");
+    CHECK(request(hid, m, 402) == RES_OK && m[6] == RES_OK && m[8] == 0, "no USB controller is connected");
+    CHECK(request(hid, m, 500) == RES_OK && m[6] == HID_PALMA_INVALID_HANDLE, "no Poké Ball Plus is connected");
+
     h_sf_Close(hid);
 }
 
@@ -418,6 +431,7 @@ static void app_service_checks(uint32_t *m) {
         if (reg[k].iface) { tables++; check_table(reg[k].iface, 0); }
         for (unsigned long j = 0; j < k; j++) CHECK(strncmp(reg[j].name, reg[k].name, 8), "a service name is served once");
     }
+    check_table(&hid_commands, 0);
     CHECK(tables >= 20, "the application services have tables");
 
     // friend:u as the SDK's nn::friends client talks to it: the creator in a domain, the service and its notifications as objects of that domain
@@ -426,6 +440,21 @@ static void app_service_checks(uint32_t *m) {
     CHECK(object_request(h, 1, 0, NULL, 0, &out) == RES_OK && out[-8] == 1 && out[0] == 2, "CreateFriendService returns object 2 of the domain");
     CHECK(object_request(h, 1, 1, NULL, 0, &out) == RES_OK && out[0] == 3, "CreateNotificationService returns object 3");
     CHECK(events == before, "creating the services makes no event");
+
+    // set and olsc:u: the values the SDK's wrappers read, and a backup request that ends without the servers
+    uint32_t set = 0, first = 0; char codes[4][8], name[0x80];
+    CHECK(h_sf_Connect(&set, "set") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK, "set opens");
+    CHECK(object_request(set, 1, 0, NULL, 0, &out) == RES_OK && !memcmp(out, "en-US\0\0", 8), "GetLanguageCode");
+    CHECK(object_request(set, 1, 5, codes, sizeof codes, &out) == RES_OK && out[0] == 3 && !strcmp(codes[2], "l2") && !codes[3][0], "GetAvailableLanguageCodes2 lists them");
+    CHECK(object_request(set, 1, 6, NULL, 0, &out) == RES_OK && out[0] == 3, "GetAvailableLanguageCodeCount2");
+    CHECK(object_request(set, 1, 4, NULL, 0, &out) == RES_OK && out[0] == 1, "GetRegionCode");
+    h_sf_Close(set);
+    CHECK(h_sf_Connect(&set, "set") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK && domain_request(set, m, 11, 0, name, sizeof name) == RES_OK && !strcmp(name, "Nintendo Switch"), "GetDeviceNickName");
+    h_sf_Close(set);
+    CHECK(h_sf_Connect(&set, "olsc:u") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK && object_request(set, 1, 27, NULL, 0, &out) == RES_OK && out[0] == 2, "a backup starts a request");
+    CHECK(object_request(set, 2, 3, NULL, 0, &out) == RES_OK && events == before + 1 && object_request(set, 2, 0, NULL, 0, &out) == (110 | 300 << 9), "it ends at once, without the servers");
+    h_sf_Close(set);
+    before = events;
     identity = 0;
     CHECK(object_request(h, 2, 10120, NULL, 0, &out) == RES_OK && out[0] == 0, "no friend list without an identity");
     CHECK(object_request(h, 2, 10121, NULL, 0, &out) == NO_INTERNET, "and none to be fetched");
@@ -453,6 +482,16 @@ static void app_service_checks(uint32_t *m) {
     before = events;
     CHECK(request(service, m, 1457) == RES_OK && m[2] == 1u << 1 && events == before + 1, "the play timer's event is a handle");
     h_sf_Close(service); h_sf_Close(h);
+
+    // appletOE: the application proxy and its interfaces, as objects of one domain
+    CHECK(h_sf_Connect(&h, "appletOE") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK, "appletOE converts to a domain");
+    CHECK(object_request(h, 1, 0, NULL, 0, &out) == RES_OK && out[0] == 2, "OpenApplicationProxy returns the proxy");
+    CHECK(object_request(h, 2, 0, NULL, 0, &out) == RES_OK && out[0] == 3 && object_request(h, 2, 20, NULL, 0, &out) == RES_OK && out[0] == 4, "its interfaces are objects 3 and 4");
+    CHECK(object_request(h, 3, 1, NULL, 0, &out) == AM_NO_MESSAGES, "no applet message is waiting");
+    CHECK(object_request(h, 3, 5, NULL, 0, &out) == RES_OK && *(uint8_t *)out == 1, "the console is docked");
+    CHECK(object_request(h, 4, 1, NULL, 0, &out) == AM_NO_DATA && object_request(h, 4, 40, NULL, 0, &out) == RES_OK && *(uint8_t *)out == 1, "no launch parameter, and the game is running");
+    CHECK(object_request(h, 4, 123, NULL, 0, &out) == RES_OK && out[0] == UINT32_MAX, "no program ran before this one");
+    h_sf_Close(h);
 
     // An operation that is over when it starts: its event is signalled and its result says why
     CHECK(h_sf_Connect(&h, "bcat:u") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK, "bcat:u converts to a domain");

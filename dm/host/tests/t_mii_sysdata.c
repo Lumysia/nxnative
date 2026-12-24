@@ -16,6 +16,9 @@ int dm_game_imports(const char *prefix) { (void)prefix; return 0; }
 void dm_thread_service_request(void) {}
 void dm_applet_enter(const char *name) { (void)name; }   // the Mii editor (hle_mii.c), not used here
 void dm_applet_leave(void) {}
+Result sf_table_answer(sf_req *r) { (void)r; return RES_FAIL; }   // mii:u (hle_mii.c), not asked here
+uint32_t hle_new_event(uint32_t *write_end) { (void)write_end; return 0; }
+int hle_signal_event_handle(uint32_t write_end) { (void)write_end; return 0; }
 static int checks, fails;
 #define CHECK(c, text) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", text); } while (0)
 // Reads a whole file of a mount through the host's file calls, as the game's loader does

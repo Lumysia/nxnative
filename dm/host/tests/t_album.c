@@ -236,9 +236,12 @@ int main(void) {
     CHECK(fn_save4 && fn_save4(img720, 1280u * 720u * 4u, 0, 0) == ALBUM_RES_UNKNOWN, "file blocking DM_ALBUM_DIR returns album error");
 
     // 6. Offline/system-only album calls remain failing.
+    setenv("DM_ALBUM_DIR", bad_dir, 1);
     uint8_t uid[16] = {0}, sid[32] = {0}; char url[32] = "keep";
-    CHECK(fn_share && fn_share(img720, 1280u * 720u * 4u, 0, 0, 0, uid, "hi") == RES_FAIL, "SaveAndShareScreenshot fails");
-    CHECK(fn_share_id && fn_share_id(sid, img720, 1280u * 720u * 4u, 0, 0, uid, "hi") == RES_FAIL, "SaveAndShareScreenshot (ShareId) fails");
+    CHECK(fn_share && fn_share(img720, 1280u * 720u * 4u, 0, 0, 0, uid, "hi") == RES_FAIL, "SaveAndShareScreenshot is not posted");
+    CHECK(fn_share_id && fn_share_id(sid, img720, 1280u * 720u * 4u, 0, 0, uid, "hi") == RES_FAIL, "SaveAndShareScreenshot (ShareId) is not posted");
+    CHECK(h_album_ShareIdText(sid, img720, 1280u * 720u * 4u, 0, 1, 0, uid, "hi") == RES_FAIL && h_album_SaveData(img720, 1280u * 720u * 4u, 0, 0, 0, sid, sizeof sid) == RES_OK, "ShareId with an orientation, and a picture with the game's own data");
+    CHECK(list_pngs(bad_dir, files, 8, &tmps) == 4 && tmps == 0, "shared pictures are saved");
     CHECK(fn_share_url && fn_share_url(url, sizeof url, sid) == RES_FAIL && url[0] == 0, "GetSharePostedLastUrl clears buffer and fails");
     CHECK(fn_show && fn_show() == RES_FAIL, "ShowAlbumFiles fails");
     CHECK(fn_cur && fn_cur(0) == RES_FAIL, "SaveCurrentScreenshot fails");

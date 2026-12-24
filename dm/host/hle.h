@@ -132,6 +132,10 @@ struct sf_iface { const char *name; const sf_cmd *cmds; unsigned ncmds; };
 Result sf_table_answer(sf_req *r);
 #define SF_IFACE(var, label, ...) static const sf_cmd var##_cmds[] = {__VA_ARGS__}; static const sf_iface var = {label, var##_cmds, sizeof var##_cmds / sizeof *var##_cmds}
 #define SF_TABLE_SERVICE(svc, var) DM_REGISTER("swsf", sf_service_ent, sf_service_##var, {svc, sf_table_answer, &var})
+uint64_t dm_desired_language(void);   // hle_oe.c: the nn::settings::LanguageCode the game is given
+int dm_region_code(void);             // hle_oe.c: the nn::settings::system::RegionCode that fits it
+uint64_t dm_language_code(int lang);  // hle_sdk16.c: the LanguageCode of an nn::settings::Language, 0 past the last
+int dm_language_count(void);          // hle_sdk16.c: how many of them, from 0, the console offers
 // Operation mode (0 handheld / 1 docked): owned by hle_oe.c, and the hid controller style follows it; the front end can switch it at runtime
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on

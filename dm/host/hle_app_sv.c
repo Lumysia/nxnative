@@ -6,16 +6,9 @@
 #include "hle.h"
 #include "account_users.h"
 #include "online.h"
+#include "sf_table.h"
 #include <stdlib.h>
 #include <time.h>
-
-#define SF_R(module, description) ((module) | (description) << 9)
-#define OK(id) {id}
-#define OKS(first, last) {first, last}
-#define FAILS(first, last, result) {first, last, result}
-#define NEVER(id) {id, .event = 1}
-#define OBJECT(id, iface) {id, .object = &iface}
-#define CALL(id, fn) {id, .answer = fn}
 
 enum {
     NO_INTERNET = SF_R(110, 300),
@@ -29,14 +22,6 @@ enum {
     CAPS_FILE_NOT_FOUND = SF_R(206, 23),
 };
 
-static Result put(sf_req *r, const void *value, size_t size) {
-    memcpy(r->out, value, size);
-    r->out_len = size;
-    return RES_OK;
-}
-static Result put_u32(sf_req *r, uint32_t value) { return put(r, &value, sizeof value); }
-static Result put_u64(sf_req *r, uint64_t value) { return put(r, &value, sizeof value); }
-static Result one(sf_req *r) { return put_u32(r, 1); }
 static Result write_out(sf_req *r, const void *data, size_t size) {
     uint8_t *p = r->nc ? r->c[0].p : r->nb ? r->b[0].p : NULL;
     size_t room = r->nc ? r->c[0].size : r->nb ? r->b[0].size : 0;
@@ -46,13 +31,6 @@ static Result write_out(sf_req *r, const void *data, size_t size) {
     memcpy(p, data, size < room ? size : room);
     return RES_OK;
 }
-static Result finished(sf_req *r) {   // the event of a request that was over when it was made
-    uint32_t signal;
-    if (!(r->out_copy = hle_new_event(&signal))) return SF_R(1, 105);
-    hle_signal_event_handle(signal);
-    return RES_OK;
-}
-
 // friend:u. The friend list is the host's: empty, and there only with an identity in a room, as nn::friends answers (hle_friends.c)
 static Result friend_online(sf_req *r) { (void)r; return dm_account_identity() ? RES_OK : NO_INTERNET; }
 static Result friend_listed(sf_req *r) { return put_u32(r, dm_account_identity() != 0); }
@@ -101,7 +79,8 @@ SF_IFACE(alarm_service, "notif:a", OKS(500, 540), OK(1000));
 SF_TABLE_SERVICE("notif:a", alarm_service);
 
 // olsc:u: no save data is backed up, for any user, and what needs the servers says so
-SF_IFACE(backup_service, "olsc:u", OK(0), FAILS(10, 10, NO_INTERNET), OKS(13, 18), FAILS(19, 27, NO_INTERNET));
+SF_IFACE(backup_request, "olsc:req", FAILS(0, 0, NO_INTERNET), OK(1), CALL(2, one), CALL(3, finished));
+SF_IFACE(backup_service, "olsc:u", OK(0), OBJECT(10, backup_request), OKS(13, 18), OBJECT_RANGE(19, 27, backup_request));
 SF_TABLE_SERVICE("olsc:u", backup_service);
 
 // nim:eca, the shop: the request interface opens and every request ends without the servers
@@ -166,6 +145,32 @@ SF_IFACE(parental_service, "pctl:srv",
     OK(1), OKS(1001, 1005), OKS(1006, 1017), CALL(1018, one), OKS(1019, 1023), OKS(1031, 1032), OKS(1061, 1064), CALL(1065, one), OK(1403), NEVER(1432), NEVER(1457), OKS(1451, 1458));
 SF_IFACE(parental_factory, "pctl", OBJECT(0, parental_service), OBJECT(1, parental_service));
 SF_TABLE_SERVICE("pctl", parental_factory);
+
+// set: the language the game is given (hle_oe.c) and the languages the console has (hle_sdk16.c)
+static Result set_language(sf_req *r) { return put_u64(r, dm_desired_language()); }
+static Result set_languages(sf_req *r) {
+    if (!r->nb && !r->nc) return SF_R(10, 235);
+    char *out = (char *)(r->nc ? r->c[0].p : r->b[0].p);
+    int room = (int)((r->nc ? r->c[0].size : r->b[0].size) / 8);
+    int n = 0;
+    dm_guest_write_prepare(out, (size_t)room * 8);
+    for (; n < room && n < dm_language_count(); n++) { uint64_t code = dm_language_code(n); memcpy(out + 8 * n, &code, 8); }
+    return put_u32(r, (uint32_t)n);
+}
+static Result set_make_language(sf_req *r) { int lang = -1; if (r->in_len >= sizeof lang) memcpy(&lang, r->in, sizeof lang); return put_u64(r, dm_language_code(lang)); }
+static Result set_language_count(sf_req *r) { return put_u32(r, (uint32_t)dm_language_count()); }
+static Result set_region(sf_req *r) { return put_u32(r, (uint32_t)dm_region_code()); }
+static Result set_fill(sf_req *r, const char *text) {
+    if (!r->nb) return SF_R(10, 235);
+    dm_guest_write_prepare(r->b[0].p, r->b[0].size); memset(r->b[0].p, 0, r->b[0].size); memcpy(r->b[0].p, text, strnlen(text, r->b[0].size));
+    return RES_OK;
+}
+static Result set_key_map(sf_req *r) { return set_fill(r, ""); }   // the console's keyboard layouts are not the host's to ship: no key types a character
+static Result set_nickname(sf_req *r) { return set_fill(r, "Nintendo Switch"); }
+SF_IFACE(settings_service, "set",
+    CALL(0, set_language), CALL(1, set_languages), CALL(2, set_make_language), CALL(3, set_language_count), CALL(4, set_region), CALL(5, set_languages), CALL(6, set_language_count),
+    CALL(7, set_key_map), OK(8), CALL(9, set_key_map), CALL(11, set_nickname), CALL(12, set_key_map));
+SF_TABLE_SERVICE("set", settings_service);
 
 // apm and mm:u: clocks the game may ask for; the host's own governor sets them
 SF_IFACE(performance_session, "apm:ses", OKS(0, 2));

@@ -128,6 +128,9 @@ int main(void) {
     // The Switch 1 overload: at most 7, the same entries
     memset(set, 0, sizeof set);
     CHECK(h_pl_BuiltInSetNx(&got, set, types, 8, 0, 0) == 1 && got == 7 && set[6].type == 4 && set[6].address == standard + font_skip() && set[7].address == NULL, "font set (Switch 1 types): at most 7");
+    uint32_t kind[4]; const void *address[4]; size_t length[4];
+    CHECK(h_pl_GetFontPriority(&got, kind, address, length, 4, 0) == 1 && got == 4, "fonts as lists: no more than the lists hold");
+    CHECK(kind[3] == 3 && address[3] == traditional + 8 && length[3] == sizeof traditional - 8, "fonts as lists: each type's TTF");
     memset(font_by_type, 0, sizeof font_by_type);
     CHECK(h_pl_BuiltInSetOunce(&got, set, types, 3, 0, 0) == 0 && got == 0, "font set: no fonts, no entries");
     got = -1;
