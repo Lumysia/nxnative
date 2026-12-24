@@ -1,8 +1,8 @@
 // Services whose client a game links into its own main (nn::sf::hipc), and sessions the SDK gets from another service (the Switch 2's camera, below): Animal Crossing: New Horizons 3.0.3 carries the clients of olsc:u (cloud save data backup settings,
 // main+0x404bc6c) and npns (push notifications). The SDK's client code connects through sm (an abort in sm::Initialize under InitializeHipcServiceResolution, from main+0x5b8198) and talks
-// HIPC through svcSendSyncRequest; the host has neither. It hands out sessions of its own instead and answers each request in the message buffer, for the services listed in sf_served:
-// success, the output data zeroed, no objects or handles. For olsc that reads as "backup off for every user", so the game leaves the settings alone (main+0x2809c8c asks per user and
-// switches backup off where it is on). Any other service name is refused with a red line, as sm refuses a service that is not registered.
+// HIPC through svcSendSyncRequest; the host has neither. It hands out sessions of its own instead and answers each request in the message buffer. A service is a table of its commands
+// (SF_TABLE_SERVICE, hle.h; the application services are in hle_app_sv.c) or a function of its own (SF_SERVICE). The same path serves any function of the SDK the host does not take over:
+// it runs as shipped and its service answers. Any other service name is refused with a red line, as sm refuses a service that is not registered, and so is a command its service does not have.
 // The SDK's own client functions are taken over where they reach the kernel (their calls inside sdk go through its PLT): the session manager's CreateNewSession runs natively on
 // DuplicateSession, and ConvertToDomainImpl on QueryPointerBufferSize and ConvertSessionToDomain. DM_SF_TRACE=1 dumps every request.
 // Message layout (Atmosphère / libnx): HIPC header {u16 type, counts of X / A / B / W descriptors; u32 data words, receive list, special header flag}, the special header and descriptors,
@@ -13,29 +13,25 @@
 #include <stdatomic.h>
 
 #define SF_H0 0xd0000u   // session handles: outside the kernel handle table (0x1000 + slot, 4096 slots, hle_thread.c)
-#define SF_MAX 64
-// Shared owner for a host service session: duplicate handles and active requests share one owner, destroyed outside g_sf_mu on the last release.
-typedef struct {
+#define SF_MAX 256
+#define SF_UNKNOWN_COMMAND 0x1ba0au   // sf ResultUnknownCommandId
+#define SF_TARGET_NOT_FOUND 0x20a0au   // sf cmif ResultTargetNotFound
+// Shared owner for a host service object: session handles, the domains it is in and active requests share one owner, destroyed outside g_sf_mu on the last release.
+// A domain is an owner whose session holds other objects, by object ID from 1
+typedef struct sf_obj {
     char name[16];
     sf_answer answer;
     void *ctx;
     void (*close)(void *);
-    unsigned seen;
+    uint32_t seen;
     unsigned refs;
+    struct sf_obj **objects;
+    unsigned nobjects;
 } sf_obj;
-// Handle table: each slot keeps handle-specific flags (domain) and a reference to its shared owner.
-static struct { int used, domain; sf_obj *obj; } g_sf[SF_MAX];
+// Handle table: each slot refers to its shared owner.
+static struct { int used; sf_obj *obj; } g_sf[SF_MAX];
 static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
-// notif:a, the reminder alarms (nn::notification, linked by most SDKs; Fit Boxing 3 lists them when its Settings open, PR 1974): the SDK's client sends only 1000 Initialize (with the process
-// ID), 500 Register, 510 Update, 520 List, 530 LoadApplicationParameter and 540 Delete (SDK 21's sdk+0x58ac80..0x58ad10), and aborts on any failure; its notification event comes from am.
-// The host schedules no alarms, so zeroed output is its answer: no alarms listed, a registration that never fires (ID 0), a parameter of 0 bytes
-static const struct { const char *name; sf_answer answer; } sf_served[] = {
-    {"olsc:u", NULL}, {"caps:su", NULL}, {"caps:u", NULL}, {"caps:a", NULL}, {"caps:c", NULL}, {"caps:sc", NULL}, {"caps:ss", NULL}, {"notif:a", NULL},
-    // mnpp:app (13.0.0+): Initialize takes a PID and reserved u64; SubmitEvent takes a Uid and input buffer. Neither has output. SNES Classics 6.0.0 aborts when sm refuses it
-    // (0xe15, main+0x37080). Offline stand-in: acknowledge and discard events; no queue is retained for Nintendo's later upload (services.md, "Mission events through mnpp:app")
-    {"mnpp:app", NULL},
-};
-// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c), bt and btm:u (hle_bt_sv.c), npns:u (hle_npns_sv.c)
+// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c), bt and btm:u (hle_bt_sv.c), npns:u (hle_npns_sv.c), and the other application services (hle_app_sv.c)
 static const sf_service_ent *sf_registered(unsigned long *n) {
     unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swsf", &sz);
     *n = e ? sz / sizeof *e : 0; return e;
@@ -51,13 +47,16 @@ static int sf_slot(uint32_t h) {
     pthread_mutex_unlock(&g_sf_mu);
     return i;
 }
-static uint32_t sf_alloc_locked(int domain, sf_obj *o) {
+static uint32_t sf_alloc_locked(sf_obj *o) {
     unsigned i = 0; while (i < SF_MAX && g_sf[i].used) i++;
     if (i == SF_MAX) die("sf: more than %d host service sessions", SF_MAX);
-    g_sf[i].used = 1; g_sf[i].domain = domain; g_sf[i].obj = o;
+    g_sf[i].used = 1; g_sf[i].obj = o;
     return SF_H0 + i;
 }
+static void sf_obj_put(sf_obj *o);
 static void sf_obj_destroy(sf_obj *o) {
+    for (unsigned i = 0; o->objects && i < o->nobjects; i++) if (o->objects[i]) sf_obj_put(o->objects[i]);
+    free(o->objects);
     if (o->close) o->close(o->ctx);   // the session's own state ends with its last handle and active request (an audio renderer stops rendering)
     free(o);
 }
@@ -67,16 +66,56 @@ static void sf_obj_put(sf_obj *o) {
     pthread_mutex_unlock(&g_sf_mu);
     if (!left) sf_obj_destroy(o);
 }
-static uint32_t sf_new(const char *name, int domain, sf_answer answer, void *ctx, void (*close)(void *)) {
+static sf_obj *sf_obj_new(const char *name, sf_answer answer, void *ctx, void (*close)(void *)) {
     sf_obj *o = calloc(1, sizeof *o);
-    if (!o) die("sf: out of memory allocating host session");
+    if (!o) die("sf: out of memory allocating a host service object");
     strlcpy(o->name, name, sizeof o->name); o->answer = answer; o->ctx = ctx; o->close = close; o->refs = 1;
+    return o;
+}
+uint32_t sf_session(const char *name, sf_answer answer, void *ctx, void (*close)(void *)) {
+    sf_obj *o = sf_obj_new(name, answer, ctx, close);
     pthread_mutex_lock(&g_sf_mu);
-    uint32_t h = sf_alloc_locked(domain, o);
+    uint32_t h = sf_alloc_locked(o);
     pthread_mutex_unlock(&g_sf_mu);
     return h;
 }
-uint32_t sf_session(const char *name, sf_answer answer, void *ctx, void (*close)(void *)) { return sf_new(name, 0, answer, ctx, close); }
+static unsigned sf_domain_add_locked(sf_obj *domain, sf_obj *o) {
+    unsigned i = 0; while (i < domain->nobjects && domain->objects[i]) i++;
+    if (i == domain->nobjects) {
+        unsigned n = domain->nobjects ? domain->nobjects * 2 : 4;
+        sf_obj **grown = realloc(domain->objects, n * sizeof *grown);
+        if (!grown) die("sf: out of memory growing a domain");
+        memset(grown + domain->nobjects, 0, (n - domain->nobjects) * sizeof *grown);
+        domain->objects = grown; domain->nobjects = n;
+    }
+    domain->objects[i] = o;
+    return i + 1;
+}
+// A session a service moves to a domain client becomes an object of that domain; 0 when the handle is not a host session
+static unsigned sf_move_to_domain(sf_obj *domain, uint32_t h) {
+    pthread_mutex_lock(&g_sf_mu);
+    int i = sf_slot_locked(h);
+    unsigned id = 0;
+    if (i >= 0) { id = sf_domain_add_locked(domain, g_sf[i].obj); g_sf[i].used = 0; g_sf[i].obj = NULL; }
+    pthread_mutex_unlock(&g_sf_mu);
+    return id;
+}
+
+Result sf_table_answer(sf_req *r) {
+    const sf_iface *s = r->ctx;
+    for (unsigned i = 0; i < s->ncmds; i++) {
+        const sf_cmd *c = &s->cmds[i];
+        if (r->cmd < c->id || r->cmd > (c->last ? c->last : c->id)) continue;
+        if (c->answer) return c->answer(r);
+        if (c->result) return c->result;
+        for (unsigned k = 0; k < r->nc; k++) { dm_guest_write_prepare(r->c[k].p, r->c[k].size); memset(r->c[k].p, 0, r->c[k].size); }
+        if (c->event && !(r->out_copy = hle_new_event(NULL))) return 0xce01u;   // kernel ResultOutOfHandles
+        if (c->object) r->out_move = sf_session(c->object->name, sf_table_answer, (void *)(uintptr_t)c->object, NULL);
+        return RES_OK;
+    }
+    LOG("[RED] sf: %s has no command %u on the host (services.md, \"A service command the host does not know\")", s->name, r->cmd);
+    return SF_UNKNOWN_COMMAND;
+}
 
 // The Switch 2's camera (a USB camera, for GameChat's video). nn::camera::sdk::CreateCameraContext asks the graphics system's user session (gsv) for a session to the camera service and
 // gives it to the caller as a UniqueNativeHandle (a 32-bit handle; SDK 22.2.0 sdk+0x2c42c0 writes it), with 0x3af3 when the SDK has no gsv session, which the host never opens. The game then
@@ -103,7 +142,7 @@ HLE_FORCE("_ZN2nn6applet24BeginUsingCameraResourceEv", "applet camera resource: 
 HLE_FORCE("_ZN2nn6applet22EndUsingCameraResourceEv", "applet camera resource released", Result, h_applet_CamEnd, void) { return RES_OK; }
 HLE_FORCE("_ZN2nn6camera3sdk19CreateCameraContextEPNS_5gsdrv18UniqueNativeHandleE", "camera context (a camera service session through gsv) → a host session with no camera", Result, h_cam_Context,
           uint32_t *out) {
-    *out = sf_new("camera", 0, camera_answer, NULL, NULL); LOG("sf: camera context → host session %#x (no camera)", *out);
+    *out = sf_session("camera", camera_answer, NULL, NULL); LOG("sf: camera context → host session %#x (no camera)", *out);
     return RES_OK;
 }
 
@@ -111,14 +150,9 @@ HLE_FORCE("_ZN2nn2sf4hipc31InitializeHipcServiceResolutionEv", "service name res
 HLE_FORCE("_ZN2nn2sf4hipc29FinalizeHipcServiceResolutionEv", "service name resolution (sm)", void, h_sf_FinRes, void) {}
 HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect to a service through sm → a host session for the services the host serves", Result, h_sf_Connect,
           uint32_t *out, const char *name) {
-    for (size_t k = 0; k < sizeof sf_served / sizeof *sf_served; k++)
-        if (!strncmp(name, sf_served[k].name, 8)) {
-            *out = sf_new(sf_served[k].name, 0, sf_served[k].answer, NULL, NULL); LOG("sf: %s → host session %#x (every request succeeds with zeroed output)", sf_served[k].name, *out);
-            return RES_OK;
-        }
     unsigned long nreg; const sf_service_ent *reg = sf_registered(&nreg);
     for (unsigned long k = 0; k < nreg; k++)
-        if (!strncmp(name, reg[k].name, 8)) { *out = sf_new(reg[k].name, 0, reg[k].answer, NULL, NULL); LOG("sf: %s → host session %#x", reg[k].name, *out); return RES_OK; }
+        if (!strncmp(name, reg[k].name, 8)) { *out = sf_session(reg[k].name, reg[k].answer, (void *)(uintptr_t)reg[k].iface, NULL); LOG("sf: %s → host session %#x", reg[k].name, *out); return RES_OK; }
     LOG("[RED] sf: the game connects to service %.8s itself, which the host does not serve", name);
     return 0xe15u;   // sm ResultNotRegistered
 }
@@ -127,7 +161,7 @@ HLE_FORCE("_ZN2nn2sf4hipc24CloseClientSessionHandleENS_3svc6HandleE", "close a s
     int i = sf_slot_locked(h);
     if (i < 0) { pthread_mutex_unlock(&g_sf_mu); LOG("[RED] sf: CloseClientSessionHandle on %#x, not a host session", h); return; }
     sf_obj *o = g_sf[i].obj;
-    g_sf[i].used = 0; g_sf[i].domain = 0; g_sf[i].obj = NULL;
+    g_sf[i].used = 0; g_sf[i].obj = NULL;
     unsigned left = --o->refs;
     pthread_mutex_unlock(&g_sf_mu);
     if (!left) sf_obj_destroy(o);
@@ -143,7 +177,11 @@ HLE_FORCE("_ZN2nn2sf4hipc6client22ConvertSessionToDomainEPNS0_4cmif18CmifDomainO
     pthread_mutex_lock(&g_sf_mu);
     int i = sf_slot_locked(h);
     if (i < 0) { pthread_mutex_unlock(&g_sf_mu); LOG("[RED] sf: ConvertSessionToDomain on %#x, not a host session", h); return RES_FAIL; }
-    g_sf[i].domain = 1;
+    if (!g_sf[i].obj->objects) {
+        sf_obj *domain = sf_obj_new(g_sf[i].obj->name, NULL, NULL, NULL);
+        sf_domain_add_locked(domain, g_sf[i].obj);
+        g_sf[i].obj = domain;
+    }
     pthread_mutex_unlock(&g_sf_mu);
     *out = 1; return RES_OK;
 }
@@ -152,9 +190,8 @@ HLE_FORCE("_ZN2nn2sf4hipc6client16DuplicateSessionEPNS_3svc6HandleES4_", "contro
     int i = sf_slot_locked(h);
     if (i < 0) { pthread_mutex_unlock(&g_sf_mu); LOG("[RED] sf: DuplicateSession on %#x, not a host session", h); return RES_FAIL; }
     sf_obj *o = g_sf[i].obj;
-    int dom = g_sf[i].domain;
     o->refs++;
-    uint32_t dup = sf_alloc_locked(dom, o);
+    uint32_t dup = sf_alloc_locked(o);
     pthread_mutex_unlock(&g_sf_mu);
     *out = dup; return RES_OK;
 }
@@ -181,9 +218,8 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
         LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size);
         return 0xe401u;   // kernel ResultInvalidHandle
     }
-    int slot_dom = g_sf[i].domain;
-    sf_obj *o = g_sf[i].obj;
-    o->refs++;
+    sf_obj *session = g_sf[i].obj, *o = session;
+    session->refs++;
     pthread_mutex_unlock(&g_sf_mu);
 
     Result ret = RES_OK;
@@ -204,7 +240,7 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
         else if (k < na + nb) { if (q.nb < 4) { q.b[q.nb].p = a; q.b[q.nb++].size = n; } }
     }
     size_t data = (size_t)((uint8_t *)p - base), cm = (data + 15) & ~(size_t)15;
-    int dom = slot_dom && (type == 4 || type == 6);
+    int dom = session->objects && (type == 4 || type == 6);
     unsigned dtype = dom ? base[cm] : 1, obj = dom ? *(uint32_t *)(base + cm + 4) : 0;
     size_t hin = cm + (dom ? 16 : 0);
     if (hin + 16 > size || data + ndw * 4 > size) { LOG("[RED] sf: %s: request of %u data words does not fit %llu bytes", o->name, ndw, (unsigned long long)size); ret = 0xe401u; goto out; }
@@ -215,16 +251,38 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     if (trace) { char hx[3 * 0x80 + 1] = ""; for (unsigned k = 0; k < 0x80 && k < size; k++) snprintf(hx + 3 * k, 4, "%02x ", base[k]); LOG("sf: %s request: %s", o->name, hx); }
     if (type == 2) { ret = 0xf601u; goto out; }   // HIPC Close: the session ends, and the kernel answers the closed-session result (SDK 21's client sends one for a session it is done with: Star Fox's camera session)
     if (type != 4 && type != 6) { LOG("[RED] sf: %s: HIPC message type %u not served", o->name, type); ret = 0xe401u; goto out; }
-    if (dtype == 2) { memset(base, 0, 16); ret = RES_OK; goto out; }   // a domain object closed: nothing to answer
-    if (magic != 0x49434653) { LOG("[RED] sf: %s: request without SFCI (%#x)", o->name, magic); ret = 0xe401u; goto out; }
+    if (dom) {
+        pthread_mutex_lock(&g_sf_mu);
+        sf_obj *target = obj && obj <= session->nobjects ? session->objects[obj - 1] : NULL;
+        if (target && dtype == 2) session->objects[obj - 1] = NULL;   // the domain's own reference goes with the close
+        else if (target) target->refs++;
+        pthread_mutex_unlock(&g_sf_mu);
+        if (dtype == 2) { if (target) sf_obj_put(target); memset(base, 0, 16); goto out; }
+        if (!target) LOG("[RED] sf: %s: request for domain object %u, which is not open", session->name, obj);
+        o = target;
+    }
+    if (magic != 0x49434653) { LOG("[RED] sf: %s: request without SFCI (%#x)", session->name, magic); ret = 0xe401u; goto out; }
     size_t end_in = data + ndw * 4;
-    q.cmd = cmd & 0xffff; q.object = obj; q.in = base + hin + 16; q.in_len = end_in > hin + 16 ? end_in - hin - 16 : 0; q.ctx = o->ctx;
-    unsigned key = (obj & 0xff) << 16 | (cmd & 0xffff);   // log each object / command once
-    pthread_mutex_lock(&g_sf_mu); int first = o->seen != key; o->seen = key; pthread_mutex_unlock(&g_sf_mu);
-    Result res = o->answer ? o->answer(&q) : RES_OK;
-    if (q.out_move && dom) { LOG("[RED] sf: %s: command %u returns an object in a domain, which the host does not serve", o->name, q.cmd); q.out_move = 0; res = 0xe401u; }
-    if (first || trace) LOG("sf: %s object %u command %u (%u data words in): %s%s%s", o->name, obj, cmd, ndw, res ? "fails" : o->answer ? "success" : "success, zeroed output",
-                            q.out_copy ? ", a copied handle" : "", q.out_move ? ", a moved session" : "");
+    // The receive list, after the data words: buffers for what the server returns by pointer. Mode 2 is one entry, 3 and up that many less two; {address low; address high:16, size:16}
+    unsigned recv = m[1] >> 10 & 15, nrecv = recv == 2 ? 1 : recv > 2 ? recv - 2 : 0;
+    if (end_in + nrecv * 8 > size) { LOG("[RED] sf: %s: a receive list of %u does not fit %llu bytes", session->name, nrecv, (unsigned long long)size); ret = 0xe401u; goto out; }
+    const uint32_t *list = (const uint32_t *)(base + end_in);
+    for (unsigned k = 0; k < nrecv && q.nc < 4; k++, list += 2)
+        if (list[1] >> 16) { q.c[q.nc].p = (uint8_t *)(uintptr_t)sf_desc_addr(list[0], list[1] & 15, list[1] >> 4 & 0xfff); q.c[q.nc++].size = list[1] >> 16; }
+    q.cmd = cmd; q.object = obj; q.in = base + hin + 16; q.in_len = end_in > hin + 16 ? end_in - hin - 16 : 0;
+    if (dom) { size_t body = *(uint16_t *)(base + cm + 2); q.in_len = body > 16 && body - 16 < q.in_len ? body - 16 : body > 16 ? q.in_len : 0; }   // the object IDs a request carries follow its raw data
+    Result res = SF_TARGET_NOT_FOUND;
+    unsigned object = 0;
+    if (o) {
+        q.ctx = o->ctx;
+        pthread_mutex_lock(&g_sf_mu); int first = o->seen != cmd + 1; o->seen = cmd + 1; pthread_mutex_unlock(&g_sf_mu);
+        res = o->answer ? o->answer(&q) : RES_OK;
+        if (q.out_move && dom && (object = sf_move_to_domain(session, q.out_move))) q.out_move = 0;
+        if (first || trace) {
+            char result[40]; snprintf(result, sizeof result, res ? "fails, %#x" : o->answer ? "success" : "success, zeroed output", res);
+            LOG("sf: %s object %u command %u (%u data words in): %s%s%s", o->name, obj, cmd, ndw, result, q.out_copy ? ", a copied handle" : "", object ? ", a new domain object" : q.out_move ? ", a moved session" : "");
+        }
+    }
     // The response: no descriptors. The special header (its handle counts) and the handles come right after the HIPC header, when there are any; the CMIF part starts at the next
     // 16-byte boundary (+0x10 with none or one handle), the domain's out header first in a domain. Everything after it up to the buffer's end reads as zero
     unsigned nc = q.out_copy ? 1 : 0, nm = q.out_move ? 1 : 0;
@@ -233,9 +291,15 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     m[1] = (uint32_t)((end - dw) / 4 < 0x3ff ? (end - dw) / 4 : 0x3ff);
     if (nc + nm) { m[1] |= 1u << 31; m[2] = nc << 1 | nm << 5; if (nc) m[3] = q.out_copy; if (nm) m[3 + nc] = q.out_move; }
     size_t out = ((dw + 15) & ~(size_t)15) + (dom ? 16 : 0);
-    uint32_t *o_hdr = (uint32_t *)(base + out); o_hdr[0] = 0x4f434653; o_hdr[1] = ver; o_hdr[2] = res; o_hdr[3] = 0;   // "SFCO"; a domain's out-object count before it stays 0
+    uint32_t *o_hdr = (uint32_t *)(base + out); o_hdr[0] = 0x4f434653; o_hdr[1] = ver; o_hdr[2] = res; o_hdr[3] = 0;   // "SFCO"
     if (!res && q.out_len) memcpy(base + out + 16, q.out, q.out_len <= sizeof q.out && out + 16 + q.out_len <= end ? q.out_len : 0);
+    if (object) {   // the domain's header counts its new objects; their IDs follow the raw output
+        *(uint32_t *)(base + out - 16) = 1;
+        size_t ids = out + 16 + ((q.out_len + 3) & ~(size_t)3);
+        if (ids + 4 <= end) *(uint32_t *)(base + ids) = object;
+    }
 out:
-    sf_obj_put(o);
+    if (o && o != session) sf_obj_put(o);
+    sf_obj_put(session);
     return ret;
 }

@@ -9,11 +9,16 @@
 #include "../hle_hid_sv.c"
 #include "../hle_bt_sv.c"
 #include "../hle_npns_sv.c"
+#include "../hle_app_sv.c"
 
 static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 uint32_t hle_new_event(uint32_t *write_end) { events++; if (write_end) *write_end = 0x2000 + events; return 0x1000 + events; }
 static const hle_readonly_shmem *shared;
+static uint32_t signalled;
+int hle_signal_event_handle(uint32_t h) { signalled = h; return 1; }
+static uint64_t identity;
+uint64_t dm_account_identity(void) { return identity; }
 uint32_t hle_new_readonly_shmem(const hle_readonly_shmem *memory) { shared = memory; return 0x2001; }
 static uint8_t irs_work[2][0x13000];
 static uint8_t jcms_work[0x4000];
@@ -357,7 +362,7 @@ static void npns_service_checks(uint32_t *m) {
     CHECK(irs_request(npns, NPNS_RECEIVE, m, version, sizeof version, 0, notification, sizeof notification) == 0x69au, "an empty queue ends the client's Receive loop");
     CHECK(!memcmp(notification, untouched, sizeof notification), "Receive leaves the caller's notification alone");
 
-    char anna[NPNS_TOKEN_CHARS], again[NPNS_TOKEN_CHARS], ben[NPNS_TOKEN_CHARS];
+    char anna[NPNS_TOKEN_CHARS] = {0}, again[NPNS_TOKEN_CHARS] = {0}, ben[NPNS_TOKEN_CHARS] = {0};
     CHECK(npns_token(npns, m, 1, anna) == RES_OK && npns_token(npns, m, 1, again) == RES_OK && npns_token(npns, m, 7, ben) == RES_OK, "npns:u creates tokens");
     CHECK(!memchr(anna, 0, sizeof anna), "a token fills its 40 characters");
     CHECK(!memcmp(anna, again, sizeof anna) && memcmp(anna, ben, sizeof anna), "a token is the player's own and stays the same");
@@ -378,6 +383,85 @@ static Result domain_request(uint32_t h, uint32_t *m, unsigned cmd, int pid, voi
     d[0] = 1 | 16u << 16; d[1] = 1; d[2] = d[3] = 0;   // domain header: send a message to object 1, 16 bytes of data
     d[4] = 0x49434653; d[5] = 0; d[6] = cmd; d[7] = 0;
     return h_sf_Send(h, m, 0x100);
+}
+// A request on object id of a domain, with a receive list of one buffer when recv: the response's result, its raw output at *out
+static Result object_request(uint32_t h, uint32_t id, unsigned cmd, void *recv, uint16_t size, uint32_t **out) {
+    static uint32_t m[0x40];
+    memset(m, 0, sizeof m);
+    m[0] = 4; m[1] = 12 | (recv ? 3u << 10 : 0);   // 2 alignment words, the domain header's 4, SFCI's 4, 2 words of arguments; a receive list of one entry has flag 3
+    uint32_t *d = m + 4;
+    d[0] = 1 | 24u << 16; d[1] = id;
+    d[4] = 0x49434653; d[6] = cmd;
+    if (recv) { uint64_t a = (uint64_t)(uintptr_t)recv; m[14] = (uint32_t)a; m[15] = (uint32_t)(a >> 32 & 0xffff) | (uint32_t)size << 16; }
+    if (h_sf_Send(h, m, sizeof m) != RES_OK) return RES_FAIL;
+    size_t cm = 4;
+    if (m[1] >> 31) cm = m[2] >> 1 & 15 && m[2] >> 5 & 15 ? 8 : 4;
+    *out = m + cm + 8;   // past the domain's header and SFCO
+    return m[cm + 4] == 0x4f434653 ? m[cm + 6] : RES_FAIL;
+}
+static void check_table(const sf_iface *s, int depth) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s: the interface names end", s->name);
+    CHECK(strlen(s->name) < 16 && depth < 8, msg);
+    for (unsigned i = 0; i < s->ncmds; i++) {
+        unsigned first = s->cmds[i].id, last = s->cmds[i].last ? s->cmds[i].last : first;
+        snprintf(msg, sizeof msg, "%s: command %u is reached and its range is in order", s->name, first);
+        int shadowed = last < first;
+        for (unsigned k = 0; k < i; k++) shadowed |= s->cmds[k].id <= first && (s->cmds[k].last ? s->cmds[k].last : s->cmds[k].id) >= last;
+        CHECK(!shadowed, msg);
+        if (s->cmds[i].object && depth < 8) check_table(s->cmds[i].object, depth + 1);
+    }
+}
+static void app_service_checks(uint32_t *m) {
+    unsigned long n; const sf_service_ent *reg = sf_registered(&n); unsigned tables = 0;
+    for (unsigned long k = 0; k < n; k++) {
+        if (reg[k].iface) { tables++; check_table(reg[k].iface, 0); }
+        for (unsigned long j = 0; j < k; j++) CHECK(strncmp(reg[j].name, reg[k].name, 8), "a service name is served once");
+    }
+    CHECK(tables >= 20, "the application services have tables");
+
+    // friend:u as the SDK's nn::friends client talks to it: the creator in a domain, the service and its notifications as objects of that domain
+    uint32_t h = 0, creator = 0, *out = NULL; int before = events;
+    CHECK(h_sf_Connect(&h, "friend:u") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK && creator == 1, "friend:u converts to a domain");
+    CHECK(object_request(h, 1, 0, NULL, 0, &out) == RES_OK && out[-8] == 1 && out[0] == 2, "CreateFriendService returns object 2 of the domain");
+    CHECK(object_request(h, 1, 1, NULL, 0, &out) == RES_OK && out[0] == 3, "CreateNotificationService returns object 3");
+    CHECK(events == before, "creating the services makes no event");
+    identity = 0;
+    CHECK(object_request(h, 2, 10120, NULL, 0, &out) == RES_OK && out[0] == 0, "no friend list without an identity");
+    CHECK(object_request(h, 2, 10121, NULL, 0, &out) == NO_INTERNET, "and none to be fetched");
+    identity = 7;
+    CHECK(object_request(h, 2, 10120, NULL, 0, &out) == RES_OK && out[0] == 1, "a friend list with one");
+    CHECK(object_request(h, 2, 10200, NULL, 0, &out) == NO_INTERNET, "what needs the servers says so");
+    CHECK(object_request(h, 3, 2, NULL, 0, &out) == FRIENDS_QUEUE_EMPTY, "no friend notification is queued");
+    CHECK(object_request(h, 3, 0, NULL, 0, &out) == RES_OK && events == before + 1, "the notification event exists");
+    CHECK(object_request(h, 2, 65000, NULL, 0, &out) == SF_UNKNOWN_COMMAND, "a command no table has is unknown");
+    CHECK(object_request(h, 9, 0, NULL, 0, &out) == SF_TARGET_NOT_FOUND, "an object that is not in the domain is not found");
+    memset(m, 0, 0x100); m[0] = 4; m[1] = 8; m[4] = 2; m[5] = 3;   // the domain header's close message for object 3
+    CHECK(h_sf_Send(h, m, 0x100) == RES_OK, "closing a domain object");
+    CHECK(object_request(h, 3, 2, NULL, 0, &out) == SF_TARGET_NOT_FOUND, "a closed object is gone");
+    CHECK(object_request(h, 1, 1, NULL, 0, &out) == RES_OK && out[0] == 3, "its ID is used again");
+    uint32_t dup = 0;
+    CHECK(h_sf_Dup(&dup, h) == RES_OK && object_request(dup, 2, 10120, NULL, 0, &out) == RES_OK, "a duplicate session sees the domain's objects");
+    h_sf_Close(h);
+    CHECK(object_request(dup, 2, 10120, NULL, 0, &out) == RES_OK, "the domain lives until its last session closes");
+    h_sf_Close(dup);
+
+    // Outside a domain an object is a session of its own, moved to the client
+    CHECK(h_sf_Connect(&h, "pctl") == RES_OK && request(h, m, 0) == RES_OK && m[1] >> 31 && m[2] == 1u << 5 && m[6] == RES_OK, "pctl's service moves to the client");
+    uint32_t service = m[3];
+    CHECK(request(service, m, 1018) == RES_OK && m[6] == RES_OK && m[8] == 1, "free communication is available");
+    before = events;
+    CHECK(request(service, m, 1457) == RES_OK && m[2] == 1u << 1 && events == before + 1, "the play timer's event is a handle");
+    h_sf_Close(service); h_sf_Close(h);
+
+    // An operation that is over when it starts: its event is signalled and its result says why
+    CHECK(h_sf_Connect(&h, "bcat:u") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK, "bcat:u converts to a domain");
+    CHECK(object_request(h, 1, 0, NULL, 0, &out) == RES_OK && object_request(h, 2, 10100, NULL, 0, &out) == RES_OK && out[0] == 3, "a delivery cache sync is an object");
+    signalled = 0;
+    CHECK(object_request(h, 3, 0, NULL, 0, &out) == RES_OK && signalled == 0x2000u + (unsigned)events, "its event has fired");
+    uint32_t progress[0x80]; memset(progress, 0xa5, sizeof progress);
+    CHECK(object_request(h, 3, 1, progress, sizeof progress, &out) == RES_OK && progress[0] == 9 && progress[1] == NO_INTERNET && !progress[2], "the progress arrives through the receive list");
+    h_sf_Close(h);
 }
 int main(void) {
     uint32_t m[0x40], h = 0;
@@ -478,6 +562,7 @@ int main(void) {
     h_sf_Close(dup); h_sf_Close(cam); h_sf_Close(h);
     bt_service_checks(m);
     npns_service_checks(m);
+    app_service_checks(m);
 
     // Shared ownership across duplicate handles (closing in both orders), per-slot domain flags, and concurrent close during an in-flight request
     {

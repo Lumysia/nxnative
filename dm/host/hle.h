@@ -114,7 +114,7 @@ typedef struct {
     unsigned cmd, object;                              // CMIF command; domain object (0 outside a domain)
     const uint8_t *in; size_t in_len;                  // raw input data
     uint32_t copy[4], move[4]; unsigned ncopy, nmove;  // handles the client sent
-    struct { uint8_t *p; uint64_t size; } a[4], b[4], x[4]; unsigned na, nb, nx;
+    struct { uint8_t *p; uint64_t size; } a[4], b[4], x[4], c[4]; unsigned na, nb, nx, nc;   // c: the receive list, what the service returns by pointer
     uint8_t out[0xc0]; size_t out_len;                 // raw output data (zeroed; out_len is how much of it the service wrote)
     uint32_t out_copy, out_move;                       // handles for the client (0: none)
     void *ctx;                                         // the session's own state (sf_session)
@@ -122,8 +122,16 @@ typedef struct {
 typedef Result (*sf_answer)(sf_req *r);
 uint32_t sf_session(const char *name, sf_answer answer, void *ctx, void (*close)(void *ctx));   // a new host session (its handle), for a service to move to its client
 // A service the host serves in its own file: SF_SERVICE("name", answer) registers it (the __DATA,swsf section), and connecting to that name gives a session answered by it
-typedef struct { const char *name; sf_answer answer; } sf_service_ent;
-#define SF_SERVICE(svc, fn) DM_REGISTER("swsf", sf_service_ent, sf_service_##fn, {svc, fn})
+typedef struct sf_iface sf_iface;
+typedef struct { const char *name; sf_answer answer; const sf_iface *iface; } sf_service_ent;
+#define SF_SERVICE(svc, fn) DM_REGISTER("swsf", sf_service_ent, sf_service_##fn, {svc, fn, NULL})
+// An interface answered from a table: a command (or the range id..last) succeeds with zeroed output, plus an event that never fires or a new object; or it fails with result; or answer
+// takes it. A command the table does not name fails as an unknown command, with a red line
+typedef struct { uint32_t id, last; Result result; int event; const sf_iface *object; sf_answer answer; } sf_cmd;
+struct sf_iface { const char *name; const sf_cmd *cmds; unsigned ncmds; };
+Result sf_table_answer(sf_req *r);
+#define SF_IFACE(var, label, ...) static const sf_cmd var##_cmds[] = {__VA_ARGS__}; static const sf_iface var = {label, var##_cmds, sizeof var##_cmds / sizeof *var##_cmds}
+#define SF_TABLE_SERVICE(svc, var) DM_REGISTER("swsf", sf_service_ent, sf_service_##var, {svc, sf_table_answer, &var})
 // Operation mode (0 handheld / 1 docked): owned by hle_oe.c, and the hid controller style follows it; the front end can switch it at runtime
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
