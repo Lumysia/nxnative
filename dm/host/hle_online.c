@@ -101,15 +101,7 @@ const char *dm_online_route(const char *name, char *buf, size_t cap) {
     int nat = under(low, n, "n.n.srv.nintendo.net") && !strncmp(low, "nncs", 4) && (low[4] == '1' || low[4] == '2') && (low[5] == '-' || low[5] == '.');
     const char *server = nat ? getenv(low[4] == '1' ? "DM_ROOM_NAT" : "DM_ROOM_NAT_ALT") : NULL;
     snprintf(buf, cap, "%s", server && *server ? server : getenv("DM_ROOM_SERVER"));
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static char seen[32][96];
-    static int nseen;
-    pthread_mutex_lock(&lock);
-    int fresh = 1;
-    for (int i = 0; i < nseen && fresh; i++) fresh = strncmp(seen[i], low, sizeof seen[i] - 1) != 0;
-    if (fresh && nseen < 32) snprintf(seen[nseen++], sizeof seen[0], "%s", low);
-    pthread_mutex_unlock(&lock);
-    if (fresh) LOG("[net] online: %s goes to the room server at %s", low, buf);
+    if (dm_net_fresh_name(low)) LOG("[net] online: %s goes to the room server at %s", low, buf);
     return buf;
 }
 

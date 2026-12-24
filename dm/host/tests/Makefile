@@ -384,7 +384,7 @@ run: $(B)/t_net
 $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net.c ../hle_net_backend.c ../hle_net_resolve.c
 run: $(B)/t_net_resolve
-$(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../online.h ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
 # Local TLS context setup in offline and LAN modes, plus TLS transport against a loopback server.
 run: ssl

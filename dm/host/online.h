@@ -1,6 +1,9 @@
 #pragma once
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 // In-game online in a room (hle_online.c). Weak no-ops without it, so a build without online play links.
 #ifdef DM_ONLINE_IMPL
@@ -22,5 +25,17 @@ DM_ONLINE_FN(uint32_t, dm_online_builtin_certs, (void **out, uint8_t *buf, unsig
 DM_ONLINE_FN(uint32_t, dm_online_id_token, (uint64_t id, uint64_t device, uint64_t *n, char *buf, uint64_t cap), { (void)id; (void)device; (void)buf; (void)cap; if (n) *n = 0; return 1; })
 
 #include "net_socket.h"
+// Whether this file has not named this server in the log yet
+static inline int dm_net_fresh_name(const char *name) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static char seen[32][96];
+    static int nseen;
+    int fresh = 1;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < nseen && fresh; i++) fresh = strncmp(seen[i], name, sizeof seen[i] - 1) != 0;
+    if (fresh && nseen < 32) snprintf(seen[nseen++], sizeof seen[0], "%s", name);
+    pthread_mutex_unlock(&lock);
+    return fresh;
+}
 // Servers the game may reach (TLS, name resolution): every one in online mode, Nintendo's names in a room with a room server
 static inline int dm_net_servers(void) { return dm_net_online_enabled() || dm_online_enabled(); }

@@ -123,13 +123,17 @@ static void res_cancel_all(void *unused) {   // on the queue
     }
 }
 
+static void res_unanswered(const char *name) {
+    if (dm_net_fresh_name(name)) LOG("[net] no server answers for %s: %s", name, dm_online_enabled() ? "not one of the room server's names" : "this network mode has none");
+}
+
 // The IPv4 addresses (network order) of a host name. 0, a Linux errno number, or RES_NO_ADDRESS
 static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t *count) {
     char routed[NI_MAXHOST];
     name = dm_online_route(name, routed, sizeof routed);
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
-    if (!dm_net_online_enabled()) return dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE;
+    if (!dm_net_online_enabled()) { res_unanswered(name); return dm_net_enabled() ? NX_ENETDOWN : NX_ENETDOWN_OFFLINE; }
     dispatch_queue_t queue = res_queue();
     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
     if (!job) return NX_ENOMEM;
@@ -239,7 +243,7 @@ int dm_net_getaddrinfo(const char *host, const char *service, const void *hints,
         struct in_addr literal;
         if (inet_pton(AF_INET, host, &literal) == 1) addresses[0] = literal.s_addr;
         else if (in.flags & NX_AI_NUMERICHOST) return NX_EAI_NONAME;
-        else if (!dm_net_servers()) return NX_EAI_FAIL;
+        else if (!dm_net_servers()) { res_unanswered(host); return NX_EAI_FAIL; }
         else {
             int error = res_lookup(host, 0, addresses, &count);
             if (error == RES_NO_ADDRESS) return NX_EAI_NONAME;

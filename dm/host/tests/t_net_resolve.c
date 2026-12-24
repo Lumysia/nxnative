@@ -132,6 +132,7 @@ int main(void) {
     dm_net_freeaddrinfo(res);
     t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN, "LAN rejects external hostname lookup with ENETDOWN 100");
     CHECK(dm_net_getaddrinfo("example.test", "53", NULL, &res, DM_NET_AI_MODERN) == NX_EAI_FAIL && !res, "LAN rejects external GetAddrInfo with EAI_FAIL");
+    CHECK(!dm_net_fresh_name("example.test") && dm_net_fresh_name("other.test") && !dm_net_fresh_name("other.test"), "a refused name is logged once");
     t_errno = 0; CHECK(dm_net_request_cancel_handle() == 0 && t_errno == NX_ENETDOWN, "LAN RequestCancelHandle fails with ENETDOWN 100");
     t_errno = 0; CHECK(dm_net_cancel(1) == -1 && t_errno == NX_ENETDOWN, "LAN Cancel fails with ENETDOWN 100");
     CHECK(g_res_queue == NULL && g_start_count == 0, "LAN creates no resolver queue or DNS query");
