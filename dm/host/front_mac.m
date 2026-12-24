@@ -2788,7 +2788,7 @@ static NSTextField *prog_label(NSRect r, CGFloat size, NSFontWeight w, NSColor *
     t.font = [NSFont monospacedDigitSystemFontOfSize:size weight:w]; return t;
 }
 void (*front_progress_hook)(const char *title, long done, long total);
-void front_progress(const char *title, long done, long total, long ahead) {
+void front_progress(const char *title, long done, long total, int parts) {
     if (!g_layer) return;
     if (!title) total = 0;
     title = front_progress_title(title);
@@ -2810,12 +2810,13 @@ void front_progress(const char *title, long done, long total, long ahead) {
             [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
             [cv addSubview:g_prog];
         }
-        g_prog_title.stringValue = tt; g_prog_bar.indeterminate = total <= 0;
-        if (total <= 0) { [g_prog_bar startAnimation:nil]; g_prog_count.stringValue = @""; return; }
-        [g_prog_bar stopAnimation:nil];
-        char count[80];
-        g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)front_progress_count(done, total, ahead, count, sizeof count);
+        g_prog_title.stringValue = tt; g_prog_bar.indeterminate = parts || total <= 0;
+        char count[80] = "";
+        if (total > 0) front_progress_count(done, total, parts, count, sizeof count);
         g_prog_count.stringValue = @(count);
+        if (g_prog_bar.indeterminate) { [g_prog_bar startAnimation:nil]; return; }
+        [g_prog_bar stopAnimation:nil];
+        g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)done;
     });
 }
 

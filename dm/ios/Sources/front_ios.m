@@ -463,7 +463,7 @@ static UILabel *front_ios_fps_label(void) {
 // Progress screen of the prepare step (front.h front_progress): a dark view over the game's view and the pad, the title, a bar and a count, centered; UIKit views, so it draws while the game's thread waits
 static UIView *g_prog; static UILabel *g_prog_count; static UIProgressView *g_prog_bar; static UILabel *g_prog_title; static UIActivityIndicatorView *g_prog_spin;
 void (*front_progress_hook)(const char *title, long done, long total);
-void front_progress(const char *title, long done, long total, long ahead) {
+void front_progress(const char *title, long done, long total, int parts) {
     if (!g_layer) return;
     if (!title) total = 0;
     title = front_progress_title(title);
@@ -478,7 +478,7 @@ void front_progress(const char *title, long done, long total, long ahead) {
             g_prog = [[UIView alloc] initWithFrame:root.bounds]; g_prog.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             g_prog.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.94];
             g_prog.userInteractionEnabled = NO;   // the pad's menu stays reachable under it, should a start never reach a frame
-            UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - 320) / 2), floor((root.bounds.size.height - 96) / 2), 320, 96)];
+            UIView *box = [[UIView alloc] initWithFrame:CGRectMake(floor((root.bounds.size.width - 320) / 2), floor((root.bounds.size.height - 112) / 2), 320, 112)];
             box.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
             g_prog_title = [[UILabel alloc] initWithFrame:CGRectMake(0, 4, 320, 30)]; g_prog_title.textAlignment = NSTextAlignmentCenter; g_prog_title.textColor = UIColor.whiteColor;
             g_prog_title.font = [UIFont systemFontOfSize:20 weight:UIFontWeightSemibold];
@@ -490,12 +490,14 @@ void front_progress(const char *title, long done, long total, long ahead) {
             [box addSubview:g_prog_spin]; [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
             [root addSubview:g_prog];
         }
-        g_prog_title.text = tt; g_prog_bar.hidden = g_prog_count.hidden = total <= 0;
-        if (total <= 0) { [g_prog_spin startAnimating]; return; }
-        [g_prog_spin stopAnimating];
-        char count[80];
-        g_prog_bar.progress = (float)front_progress_count(done, total, ahead, count, sizeof count) / (float)total;
+        g_prog_title.text = tt; g_prog_bar.hidden = parts || total <= 0;
+        char count[80] = "";
+        if (total > 0) front_progress_count(done, total, parts, count, sizeof count);
         g_prog_count.text = @(count);
+        g_prog_count.frame = CGRectMake(0, g_prog_bar.hidden ? 86 : 64, 320, 22);   // under the indicator, which is taller than the bar
+        if (g_prog_bar.hidden) { [g_prog_spin startAnimating]; return; }
+        [g_prog_spin stopAnimating];
+        g_prog_bar.progress = (float)done / (float)total;
     });
 }
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }

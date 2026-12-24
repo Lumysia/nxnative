@@ -44,15 +44,15 @@ void front_picture_shape(int w, int h);
 void front_layer_hdr(int mode);
 void front_edr_poll(void);
 // Progress screen of the first-start prepare step (nvn_mtl.m warm_prepare: "Preparing shaders" while the pipelines of the prewarm lists are built before the game's first frame):
-// title and done of total shown over the game's view (a dark screen, the title, a bar and a count), updated on each call; title NULL hides it. `ahead` is how many more are estimated
-// done than are known to be, for a step that only reports when a part of it ends (0 for the others): bar and count both show done + ahead of total (front_progress_count). Any thread;
-// the front end switches to its main thread and does not block. Nothing is shown without a window
-void front_progress(const char *title, long done, long total, long ahead);
+// title and done of total shown over the game's view (a dark screen, the title, a bar and a count), updated on each call; title NULL hides it. parts 1: the step only
+// reports when a part of it ends (Metal's archive writes), so the screen shows an activity indicator in place of the bar, over the count of what has ended (0 for the others). Any
+// thread; the front end switches to its main thread and does not block. Nothing is shown without a window
+void front_progress(const char *title, long done, long total, int parts);
 // What a front end draws for a front_progress call (hle_lifecycle.c): title, or "Starting game" for NULL while the game has shown no frame yet; NULL takes the screen
 // down. total 0: how far is not known, so the screen shows an activity indicator. The front ends call front_progress(NULL, 0, 0, 0) once their surface is up
 const char *front_progress_title(const char *title);
-// The bar and the count under it as one (hle_lifecycle.c): returns how many of total the bar shows and writes the words for that same number, "About" when part of it is `ahead`
-long front_progress_count(long done, long total, long ahead, char *text, size_t size);
+// The words under the bar or the indicator (hle_lifecycle.c), the same on every front end: only what is known to be done
+void front_progress_count(long done, long total, int parts, char *text, size_t size);
 // An app that hosts the game view and has a look of its own (a launcher holding several games) can draw that progress itself: set before the game starts, with a window the hook gets each
 // front_progress call's values on the front end's main thread (title NULL when the step ends; the title is valid during the call) and the front end shows no screen of its own.
 // NULL (the default): the front end's screen above
