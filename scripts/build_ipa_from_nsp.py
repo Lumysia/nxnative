@@ -15,7 +15,7 @@
 # SEEN_SHADERS / --seen-shaders, with PLATFORM 'mac' or 'mac-app': only the shaders the profile's shader_seen.tsv lists and the last runs' logs reported missing, in minutes instead of hours; the rest do not draw (build_shaders).
 # Two ways to run it: open this file in Spyder and press F5 (it uses the values under "Settings" below; an empty NSP folder or prod.keys is asked for at run time);
 #   or in a terminal: python3 scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> [options] (values given on the command line override "Settings", -h lists every option;
-#   without keyboard input a missing value is not asked for but reported as an error; exit code 0 on success, 1 on error, 130 when interrupted, 143 when stopped by SIGTERM, 129 when the terminal closed (SIGHUP)). Command-line options entered in Spyder's run configuration work the same way.
+#   without keyboard input a missing value is not asked for but reported as an error; exit code 0 on success, 1 on error, 130 when interrupted, 143 when stopped by SIGTERM, 129 when the terminal closed (SIGHUP), the same three when a tool it runs is stopped by one of those signals from outside). Command-line options entered in Spyder's run configuration work the same way.
 # Uses only three things: this repository, a folder holding one game's NSPs (the base game, with or without an update; DLC NSPs, when present, are packed too and unlock the add-on content already in the game), and prod.keys.
 #   Instead of NSPs, the folder may hold the game's files as a dump (base/, updates/<version>/, dlc/; scripts/pack_dump.py lists the layout): that needs no prod.keys. A game with no profile is surveyed from those files. A dump may include extracted Control metadata (control/ or control/Acd_1/); otherwise the name comes from the profile (a provisional one takes the folder's name), and the app has no icon unless --icon / ICON gives it one (--fallback-icon / FALLBACK_ICON: only when the game has none); a Mac app rebuilt in place keeps the icon it had.
 #   Or the folder may hold the game as one NUP container (a .nup file: base game, updates and DLC; scripts/pack_nup.py), or the .nup file may be given in its place: it needs no prod.keys, like a dump; a game with no profile is surveyed from the container's files (its newest version's code modules and RomFS file headers),
@@ -394,13 +394,21 @@ def ask(prompt, what):   # what: what is missing, for the error message
     return os.path.expanduser(s)
 
 
+def stop_signal(rc):
+    """The signal that stopped a command from outside, read from its exit status (-N) or a shell's 128 + N: SIGINT, SIGTERM or SIGHUP, else None"""
+    sig = -rc if rc < 0 else rc - 128 if rc > 128 else None
+    return signal.Signals(sig) if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) else None
+
+
 def run(cmd, log, env=None, cwd=None, on_line=None, ok=(), fatal=True):
     """Run a subprocess with all its output written to log (the console shows the stage line instead: the shader build alone emits tens of thousands of compiler warnings);
     stop on a non-zero exit not in ok, printing the log's last lines. on_line: called with every output line (build_ipa.sh's own step lines move its stages on).
     fatal False: such an exit only prints those lines and returns its code (the caller ends the stage and goes on without what the command makes).
     The command and everything it starts run in a process group of their own (proc_group): an interrupt, a SIGTERM (cli) or an error here (a log that cannot be written)
     stops the whole group, not only the command; a process of the group still running proc_group.DRAIN s after the command's own exit is stopped, and the step fails
-    as for an exit code (what it writes may be incomplete; the code is 1 when the command's own was 0)"""
+    as for an exit code (what it writes may be incomplete; the code is 1 when the command's own was 0). A command stopped from outside by SIGINT, SIGTERM or SIGHUP (its exit status,
+    or a shell's 128 + the signal, not in ok), with nothing of its group left running, stops the build as that signal to this script does: KeyboardInterrupt or Stopped, fatal or
+    not, so a host restarting under a build reads it as a stop, not as a failed build"""
     cmd = [str(c) for c in cmd]
     log.parent.mkdir(parents=True, exist_ok=True)
     tail = collections.deque(maxlen=40)
@@ -411,6 +419,12 @@ def run(cmd, log, env=None, cwd=None, on_line=None, ok=(), fatal=True):
                 try: on_line(line.rstrip('\n'))
                 except Exception: pass   # progress never stops the build (an interrupt raised in it does)
         rc = g.finish()
+    stop = stop_signal(rc) if rc not in ok and not g.stragglers else None
+    if stop:
+        PROG.end(ok=False)
+        PROG.say(f'---- last lines of {log} ----\n' + ''.join(tail).rstrip('\n'))
+        if stop == signal.SIGINT: raise KeyboardInterrupt
+        raise Stopped(stop)
     bad = rc and rc not in ok
     if bad or g.stragglers:
         tool = Path(cmd[1] if cmd[0] in (sys.executable, 'bash') else cmd[0]).name
