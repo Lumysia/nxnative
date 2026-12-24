@@ -306,6 +306,14 @@ int main(void) {
         CHECK(h_fs_ExtendSave(uid1, 80 << 20, 2 << 20) == RES_OK && h_fs_ExtendSave(uid1, (80 << 20) + 1, (2 << 20) + 1) == RES_OK && h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (8 << 20), "extend save: smaller sizes are monotonic no-ops and never shrink");
         // Device save has its own record, isolated from account save
         CHECK(h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (32 << 20) && journal == (2 << 20), "device save size: unaffected by account ExtendSaveData");
+        CHECK(h_fs_DeviceSaveSizeOf(&size, &journal, 0) == RES_OK && size == (32 << 20) && h_fs_DeviceSaveSizeOf(&size, &journal, 1) == RES_TARGET_NOT_FOUND &&
+              h_fs_DeviceSaveExisting(DM_GAME_PROGRAM_ID) && !h_fs_DeviceSaveExisting(1) && h_fs_MountDeviceSaveOf("other", 1) == RES_TARGET_NOT_FOUND, "device save by application: this game's own only");
+        {   uint8_t exists = 2; size_t cache = 0;
+            CHECK(h_fs_SaveExistingOut(&exists, 1, uid1) == RES_OK && !exists && h_fs_SaveExistsOut(&exists, uid1) == RES_OK && exists == h_fs_SaveExists(uid1), "save data existence by pointer");
+            CHECK(h_fs_QueryRomCacheOf(&cache, 0) == RES_OK && cache && h_fs_QueryRomCacheOf(&cache, 1) == RES_TARGET_NOT_FOUND && h_fs_MountRomOf("r", 1, NULL, 0) == RES_TARGET_NOT_FOUND &&
+                  h_fs_MountSaveOf("s", 1, uid1) == RES_TARGET_NOT_FOUND && h_fs_MountAocOf("a", 1, 1, NULL, 0) == RES_TARGET_NOT_FOUND, "another program's rom, save data and add-on content: none");
+        }
+        CHECK(h_fs_DeviceSaveSizeMax(&size, &journal) == RES_OK && size == (64 << 20) && journal == (4 << 20), "device save size max from control data");
         CHECK(h_fs_ExtendDeviceSave(48 << 20, 4 << 20) == RES_OK && h_fs_DeviceSaveSize(&size, &journal) == RES_OK && size == (48 << 20) && journal == (4 << 20), "extend device save: recorded independently");
         CHECK(h_fs_SaveSize(&size, &journal, uid1) == RES_OK && size == (112 << 20) && journal == (8 << 20), "account save size: unaffected by ExtendDeviceSaveData");
         // Additional account user keeps its own record
@@ -383,6 +391,12 @@ int main(void) {
         uint64_t h; size_t n = 0; int64_t sz = 0; char b[16] = {0};
         CHECK(h_fs_OpenFile(&h, "rom:/data/a", MODE_READ) == RES_OK && h_fs_ReadFile(&n, h, 3, b, 10) == RES_OK && n == 2 && !memcmp(b, "lo", 2), "a read stops at the end of the file (got %zu)", n);
         CHECK(h_fs_GetFileSize(&sz, h) == RES_OK && sz == 5 && h_fs_GetFileOpenMode(h) == MODE_READ, "size 5, open for reading");
+        {   int64_t about[8], range[2]; int percent = 0; char path[0x301];
+            memset(about, 0xff, sizeof about);
+            CHECK(h_fs_QueryRange(about, h, 0, 5) == RES_OK && !about[0] && !about[7] && h_fs_DropCache(h) == RES_OK && h_fs_DropCacheRange(h, 0, 5) == RES_OK, "a host file has no storage facts and no cache to drop");
+            CHECK(h_fs_Unprepared(range, h) == RES_OK && !range[1] && h_fs_UnpreparedDetail(about, h) == RES_OK && !about[1] && about[3] == 5 && about[4] == 5 && about[5] == 100 &&
+                  h_fs_LazyLoad(&percent, h, 0) == RES_OK && percent == 100 && h_fs_UnpreparedFile(path, "save") == RES_OK && !path[0], "nothing of it is still downloading");
+        }
         // the overloads without a bytes-read output must read in full: a short read is a failure, with or without read options
         { const uint32_t opt = 0; memset(b, 0, sizeof b);
           CHECK(h_fs_ReadFileExact(h, 1, b, 4) == RES_OK && !memcmp(b, "ello", 4) && h_fs_ReadFileExactOpt(h, 0, b, 5, &opt) == RES_OK && !memcmp(b, "hello", 5), "full reads without a byte count succeed");

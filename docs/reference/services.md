@@ -541,6 +541,18 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** static analysis reported in [issue #313](https://github.com/seedds/nxnative/issues/313#issuecomment-6543080671); reproduced without game files.
 - **Check:** `t_save_sync_metadata` injects open, write, close and rename failures into the production writer, including simultaneous write/close failures and cleanup changing `errno`. It checks descriptor closure, preservation of existing metadata, diagnostics and a successful replacement. No cloud service or gameplay validation is claimed.
 
+### File range, cache and download queries
+
+- **Symptom:** a crash inside `sdk` under `fs::QueryRange`, `InvalidateCache`, `QueryUnpreparedRange` or `QueryLazyLoadCompletionRate`.
+- **Cause:** the SDK's own versions take the host's file handle for one of their objects.
+- **Fix:** `hle_fs.c` answers for host files: no storage facts, no cache to drop, and every file fully downloaded (100%). A file the SDK opened itself still goes to the SDK. No game reproduction; `t_fs` checks them.
+
+### Save data, rom and add-on content named by application
+
+- **Symptom:** an `nn::diag` abort under `fs::MountSaveData`, `MountDeviceSaveData`, `MountRom` or `MountAddOnContent` with an `ApplicationId`, or under `IsSaveDataExisting` with a `bool *`.
+- **Cause:** these overloads were not taken over and asked `fsp-srv`, which refuses them.
+- **Fix:** the game's own ID, or 0, is the call without the ID; another program's data is "target not found" (2002-1002), as on a console without that program. `GetDeviceSaveDataSizeMax` reads the control data, `GetTotalSpaceSize` answers as `GetFreeSpaceSize`. No game reproduction; `t_fs` checks them.
+
 ### SD card mounts (`MountSdCard`)
 
 - **Symptom:** a mod or title calling `nn::fs::MountSdCard`, `MountSdCardForDebug`, or `IsSdCardInserted` connects directly to `fsp-srv` and aborts (`Result 0xE15`).
@@ -760,6 +772,12 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** the merged motion stream for a lone physical Joy-Con uses the sideways frame. An upright game can see that motion a quarter turn off. The docked keyboard test covers buttons and sticks.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536), on the Mac with the keyboard and `DM_KEYS`: after the fix the applet is not opened once in 220 s, and Play leads to its one-controller screen ("press the button") and into a doubles Tennis match at its serve prompt. Pokémon: Let's Go, Eevee! (`0100187003A36000`, v131072, provisional profile) reports Handheld | JoyLeft | JoyRight | Palma (`0x5a`, `main+0x1400bc`). The PR author checked docked keyboard input on the Mac with the single-Joy-Con fallback.
 - **Check:** `t_hid` (`t_unsupported_style`, `t_single_joy_fallback`, `t_style_read_snapshot`).
+
+### GameCube, NES, Super NES, Nintendo 64 and Poké Ball Plus states
+
+- **Symptom:** an abort under `hid::GetNpadState` or `GetNpadStates` with an `NpadGcState`, `NpadLarkState`, `NpadLuciaState`, `NpadLagerState` or `NpadPalmaState`.
+- **Cause:** the SDK's own versions read `hid`'s shared memory, which the host does not fill.
+- **Fix:** `hle_hid.c` answers "not connected": no host controller is offered in these styles, and a player's controller keeps arriving in the styles it has. No game reproduction; `t_hid` checks them.
 
 ### Controls on an emulated single Joy-Con
 
@@ -1918,6 +1936,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Symptom:** with `DM_NETWORK=online`, a game that connects by name cannot reach its host: `GetAddrInfo` answers `EAI_FAIL` and `GetHostByName` NULL, the offline answers, and the SDK's cancellable `GetHostByName` (with `RequestCancelHandle` / `Cancel`, isolated in Splatoon 2 5.5.2, SDK 3.4.1) went to the red-reporting stub.
 - **Cause:** name resolution stayed cut when the sockets got their host transport ([network mode](#network-mode-the-games-sockets-on-the-hosts-own)). A plain `getaddrinfo` blocks its thread with no way to cancel a single lookup ID, so it cannot carry the SDK's cancellable lookup.
 - **Fix:** `hle_net_resolve.c` (`net_socket.h`) handles name resolution in network mode; offline parses numeric IPv4 host entries locally and rejects DNS names without creating a resolver queue. Under `DM_NETWORK=lan`, numeric IPv4 literals and `NULL` hosts (`INADDR_ANY` / `INADDR_LOOPBACK`) resolve locally without external DNS traffic, while hostnames and cancel handles fail with `EAI_FAIL` / `ENETDOWN`. Under `DM_NETWORK=online`, each non-numeric hostname query runs one IPv4 `DNSServiceGetAddrInfo` query (`kDNSServiceFlagsTimeout`) created, run, and deallocated on one serial GCD queue (`org.nxnative.resolver`) while the caller releases its guest core (`dm_thread_native_wait`). `Cancel` ends active lookups matching its handle with `ECANCELED` (125). `GetAddrInfo` writes Horizon's `AddrInfo` (addr before canonname) or SDK 4's plain `addrinfo` (canonname before addr); the C interface chooses SDK 4's plain layout whenever the binary imports that C++ overload (Super Mario Bros. Wonder 1.2.1 imports both and branches straight to the plain overload from `nnsocketGetAddrInfo` at `sdk+0x1481c0`, `DNSSerializer::FromBufferInternal<addrinfo>` at `sdk+0x1493f0`), `AddrInfo` when only that overload is imported, and `EAI_FAIL` with neither. Failures translate to Horizon's `AiErrno` (`EAI_NONAME`, `EAI_AGAIN`, `EAI_SYSTEM`) and `dm_sk_set_errno`; `GetHostByName` returns a per-thread 32-byte `hostent` valid until the thread's next call. IPv6 answers, `ResolverOption` overrides, and CNAME chains (echoing the queried hostname for `AI_CANONNAME`) are omitted.
+- **In the log:** `[net] no server answers for <name>` once for each name refused, `[net] online: <name> goes to the room server` once for each name a room serves.
 - **Check:** `t_net_resolve` (`make -C dm/host/tests GAME=<id> run`, also under ASan/UBSan and TSan) tests offline and LAN mode isolation (zero queue or DNS queries created) and, under `DM_NETWORK=online` with synthetic `DNSService` mocks on the resolver queue: numeric literals without a query, batched and repeated answers, negative answers leaving errno untouched, timeout, service-not-running, per-ID cancellation (with late replies ignored), concurrent out-of-order lookups, both `AddrInfo` layouts and the C interface overload rule, hints, service names, passive/loopback answers, and balanced `dm_thread_native_wait` depth. `t_net` and `t_net --online` check numeric literals and mode gating through the HLE entry points; `t_net_loopback` confirms offline stubs remain unchanged.
 - **Origins:** [RobiiAragon/nxnative, net/name-resolution](https://github.com/seedds/nxnative/pull/3504) (with `eyasbzour` C interface overload selection).
 - **Found on:** isolated cancellable `GetHostByName` in Splatoon 2 5.5.2 (SDK 3.4.1); SDK 4's `addrinfo` layout order is [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) 3.0.5's (`DNSSerializer` at `sdk+0xafa94`). Checked by the unit and sanitizer tests above, not yet in a game on `main`.
@@ -2132,7 +2151,7 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 ### Shared fonts as separate lists
 
 - **Symptom:** abort in `nn::sm::Initialize` under `pl::GetSharedFontInOrderOfPriority`.
-- **Fix:** answered with the fonts `pl::GetSharedFont` returns, their types, addresses and sizes in one list each (`hle_sdk16.c`, checked in `t_shared_font.c`). No game reproduction.
+- **Fix:** `pl::RequestApplicationFunctionAuthorization` is allowed, and the list is answered with the fonts `pl::GetSharedFont` returns, their types, addresses and sizes in one list each (`hle_sdk16.c`, checked in `t_shared_font.c`). No game reproduction.
 
 ### Shared font load request
 
