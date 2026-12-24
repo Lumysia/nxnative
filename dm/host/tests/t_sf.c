@@ -8,6 +8,7 @@
 #include "../hle_irs.c"
 #include "../hle_hid_sv.c"
 #include "../hle_bt_sv.c"
+#include "../hle_npns_sv.c"
 
 static int checks, fails, events, write_preps;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
@@ -331,6 +332,39 @@ static void bt_service_checks(uint32_t *m) {
     CHECK(request(core, m, 34) == RES_OK && m[6] == 0xf601u, "btm:uc rejects unimplemented post-connect commands");
     h_sf_Close(core);
 }
+// CreateToken as the client sends it: the process ID in a special header, then the Uid and a reserved u64
+static Result npns_token(uint32_t h, uint32_t *m, uint64_t player, char token[NPNS_TOKEN_CHARS]) {
+    const uint64_t body[3] = { player, 2, 0 };
+    Result res = irs_run_request(h, NPNS_CREATE_TOKEN, m, (const uint32_t *)body, sizeof body, 0);
+    memcpy(token, m + 8, NPNS_TOKEN_CHARS);
+    return res;
+}
+static void npns_service_checks(uint32_t *m) {
+    uint32_t npns = 0, unserved = 0;
+    CHECK(h_sf_Connect(&npns, "npns:u") == RES_OK && npns, "npns:u has a direct service session");
+    CHECK(h_sf_Connect(&unserved, "npns:s") == 0xe15u && h_sf_Connect(&unserved, "npns:a") == 0xe15u, "the system's npns names remain unserved");
+    if (!npns) return;
+
+    const uint32_t reserved[2] = {0};
+    CHECK(irs_run_request(npns, NPNS_LISTEN_TO_MY_APPLICATION_ID, m, reserved, sizeof reserved, 0) == RES_OK, "npns:u listens for the application");
+    int before = events;
+    CHECK(request(npns, m, NPNS_GET_RECEIVE_EVENT) == RES_OK && m[6] == RES_OK && m[1] >> 31 && m[2] == 2 && m[3] == (uint32_t)(0x1000 + before + 1),
+          "npns:u returns one copied receive event");
+
+    uint8_t notification[0x10a0], untouched[sizeof notification];
+    memset(notification, 0xa5, sizeof notification); memcpy(untouched, notification, sizeof untouched);
+    const uint32_t version[1] = {2};
+    CHECK(irs_request(npns, NPNS_RECEIVE, m, version, sizeof version, 0, notification, sizeof notification) == 0x69au, "an empty queue ends the client's Receive loop");
+    CHECK(!memcmp(notification, untouched, sizeof notification), "Receive leaves the caller's notification alone");
+
+    char anna[NPNS_TOKEN_CHARS], again[NPNS_TOKEN_CHARS], ben[NPNS_TOKEN_CHARS];
+    CHECK(npns_token(npns, m, 1, anna) == RES_OK && npns_token(npns, m, 1, again) == RES_OK && npns_token(npns, m, 7, ben) == RES_OK, "npns:u creates tokens");
+    CHECK(!memchr(anna, 0, sizeof anna), "a token fills its 40 characters");
+    CHECK(!memcmp(anna, again, sizeof anna) && memcmp(anna, ben, sizeof anna), "a token is the player's own and stays the same");
+    CHECK(irs_run_request(npns, NPNS_CREATE_TOKEN, m, reserved, sizeof reserved, 0) == 0x1ce0au, "CreateToken rejects a short body");
+    CHECK(request(npns, m, 103) == RES_OK && m[6] == 0xf601u, "npns:u rejects unimplemented commands");
+    h_sf_Close(npns);
+}
 // The same on a domain session as the SDK's notif:a client sends it: the process ID in a special header when pid, one B descriptor (the buffer buf) when buf, the domain header for
 // object 1 at the first 16-byte boundary after them, then "SFCI"
 static Result domain_request(uint32_t h, uint32_t *m, unsigned cmd, int pid, void *buf, uint32_t size) {
@@ -443,6 +477,7 @@ int main(void) {
     CHECK(request(dup, m, 4) == RES_OK && m[6] == RES_OK, "finalizing the camera library: success");
     h_sf_Close(dup); h_sf_Close(cam); h_sf_Close(h);
     bt_service_checks(m);
+    npns_service_checks(m);
 
     // Shared ownership across duplicate handles (closing in both orders), per-slot domain flags, and concurrent close during an in-flight request
     {
