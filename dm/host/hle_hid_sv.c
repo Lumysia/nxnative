@@ -3,8 +3,10 @@
 // (Donkey Kong Bananza 1.0, SDK 19.3.2) link the Joy-Con 2 mouse sensor (JCMS) client statically into main:
 // detail::InitializeJcms calls sdk's CreateHidServerProxy ("hid"), sends InitializeJcms (0xc26) with a
 // ReadOnly transfer-memory handle, and then activates AppletResourceHolder (CreateAppletResource ->
-// IAppletResource::GetSharedMemoryHandle, 0x40000 bytes). Unimplemented hid commands still log [RED].
+// IAppletResource::GetSharedMemoryHandle, 0x40000 bytes). The other commands, sent by functions of nn::hid the host does not take over, answer from a table: the
+// controllers are the ones hle_hid.c gives the game, so a setting is accepted and a query says "none" or the default.
 #include "hle.h"
+#include "sf_table.h"
 
 enum {
     HID_SHMEM_SIZE = 0x40000,
@@ -56,6 +58,15 @@ static Result hid_applet_resource_answer(sf_req *r) {
     }
 }
 
+enum { HID_PALMA_INVALID_HANDLE = SF_R(202, 3302) };   // no Poké Ball Plus is connected (hle_hid.c)
+static Result hid_full_strength(sf_req *r) { float f = 1.0f; return put(r, &f, sizeof f); }
+SF_IFACE(hid_vibration_devices, "hid:vib", OK(0));
+SF_IFACE(hid_commands, "hid",
+    OK(1), OK(11), OK(21), OKS(31, 32), NEVER(40), OK(41), OKS(51, 59), OKS(60, 61), OKS(63, 64), OKS(66, 67), CALL(68, one), OKS(69, 79), CALL(80, one), OK(81), CALL(82, one), OKS(83, 87), OK(89), OKS(91, 92),
+    OKS(100, 104), NEVER(106), OKS(107, 109), OKS(120, 139), OKS(200, 202), OBJECT(203, hid_vibration_devices), OK(204), CALL(205, one), OKS(206, 220), OKS(300, 308), CALL(309, hid_full_strength),
+    OKS(310, 324), OKS(400, 407), FAILS(500, 501, HID_PALMA_INVALID_HANDLE), NEVER(502), FAILS(503, 521, HID_PALMA_INVALID_HANDLE), OKS(522, 523), FAILS(524, 524, HID_PALMA_INVALID_HANDLE), OK(525),
+    FAILS(526, 526, HID_PALMA_INVALID_HANDLE), OK(527), FAILS(528, 528, HID_PALMA_INVALID_HANDLE), OK(529), OK(550), OKS(1000, 1005), OK(2000));
+
 static Result hid_server_answer(sf_req *r) {
     switch (r->cmd) {
     case HID_CMD_CREATE_APPLET_RESOURCE: {
@@ -95,8 +106,8 @@ static Result hid_server_answer(sf_req *r) {
         return hid_sv_aruid(r->in + 8);
     }
     default:
-        LOG("[RED] hid: unimplemented command %u", r->cmd);
-        return 0xf601u;
+        r->ctx = (void *)(uintptr_t)&hid_commands;
+        return sf_table_answer(r);
     }
 }
 SF_SERVICE("hid", hid_server_answer);

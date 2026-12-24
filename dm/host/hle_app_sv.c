@@ -6,16 +6,9 @@
 #include "hle.h"
 #include "account_users.h"
 #include "online.h"
+#include "sf_table.h"
 #include <stdlib.h>
 #include <time.h>
-
-#define SF_R(module, description) ((module) | (description) << 9)
-#define OK(id) {id}
-#define OKS(first, last) {first, last}
-#define FAILS(first, last, result) {first, last, result}
-#define NEVER(id) {id, .event = 1}
-#define OBJECT(id, iface) {id, .object = &iface}
-#define CALL(id, fn) {id, .answer = fn}
 
 enum {
     NO_INTERNET = SF_R(110, 300),
@@ -29,14 +22,6 @@ enum {
     CAPS_FILE_NOT_FOUND = SF_R(206, 23),
 };
 
-static Result put(sf_req *r, const void *value, size_t size) {
-    memcpy(r->out, value, size);
-    r->out_len = size;
-    return RES_OK;
-}
-static Result put_u32(sf_req *r, uint32_t value) { return put(r, &value, sizeof value); }
-static Result put_u64(sf_req *r, uint64_t value) { return put(r, &value, sizeof value); }
-static Result one(sf_req *r) { return put_u32(r, 1); }
 static Result write_out(sf_req *r, const void *data, size_t size) {
     uint8_t *p = r->nc ? r->c[0].p : r->nb ? r->b[0].p : NULL;
     size_t room = r->nc ? r->c[0].size : r->nb ? r->b[0].size : 0;
@@ -46,13 +31,6 @@ static Result write_out(sf_req *r, const void *data, size_t size) {
     memcpy(p, data, size < room ? size : room);
     return RES_OK;
 }
-static Result finished(sf_req *r) {   // the event of a request that was over when it was made
-    uint32_t signal;
-    if (!(r->out_copy = hle_new_event(&signal))) return SF_R(1, 105);
-    hle_signal_event_handle(signal);
-    return RES_OK;
-}
-
 // friend:u. The friend list is the host's: empty, and there only with an identity in a room, as nn::friends answers (hle_friends.c)
 static Result friend_online(sf_req *r) { (void)r; return dm_account_identity() ? RES_OK : NO_INTERNET; }
 static Result friend_listed(sf_req *r) { return put_u32(r, dm_account_identity() != 0); }
