@@ -442,7 +442,7 @@ static void app_service_checks(uint32_t *m) {
     CHECK(events == before, "creating the services makes no event");
 
     // set and olsc:u: the values the SDK's wrappers read, and a backup request that ends without the servers
-    uint32_t set = 0, first = 0; char codes[4][8], name[0x80];
+    uint32_t set = 0, first = 0; char codes[4][8] = {{0}}, name[0x80];
     CHECK(h_sf_Connect(&set, "set") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK, "set opens");
     CHECK(object_request(set, 1, 0, NULL, 0, &out) == RES_OK && !memcmp(out, "en-US\0\0", 8), "GetLanguageCode");
     CHECK(object_request(set, 1, 5, codes, sizeof codes, &out) == RES_OK && out[0] == 3 && !strcmp(codes[2], "l2") && !codes[3][0], "GetAvailableLanguageCodes2 lists them");
