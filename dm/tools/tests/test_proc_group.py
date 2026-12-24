@@ -127,9 +127,9 @@ class Run(Tree):
     def test_a_tool_stopped_from_outside_stops_the_build(self):   # a host restarting under a build signals the tool's group too, before or without the script
         for sig, want, fatal in ((signal.SIGTERM, nsp.Stopped, True), (signal.SIGHUP, nsp.Stopped, True), (signal.SIGINT, KeyboardInterrupt, True), (signal.SIGTERM, nsp.Stopped, False)):
             with self.subTest(sig=sig.name, fatal=fatal):
-                r, secs, (w, c) = self.run_tree(stop=lambda: os.killpg(self.pgids[-1], sig), fatal=fatal)
+                r, secs, (w, c) = self.run_tree(stop=lambda sig=sig: os.killpg(self.pgids[-1], sig), fatal=fatal)
                 self.assertIsInstance(r, want)
-                if want is nsp.Stopped: self.assertEqual(r.sig, sig)
+                self.assertEqual(getattr(r, 'sig', None), sig if want is nsp.Stopped else None)
                 self.assertLess(secs, BOUND)
                 self.assert_gone(w, c)
 
