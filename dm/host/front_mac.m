@@ -2782,7 +2782,7 @@ void front_run(void (*guest)(void)) {
 }
 
 // Progress screen of the prepare step (front.h front_progress): a dark view over the game's, the title, a bar and a count, centered; AppKit views, so it draws while the game's thread waits
-static NSView *g_prog; static NSTextField *g_prog_title, *g_prog_count; static NSProgressIndicator *g_prog_bar;
+static NSView *g_prog; static NSTextField *g_prog_title, *g_prog_count; static NSProgressIndicator *g_prog_bar, *g_prog_wait;   // a bar that was indeterminate can draw a wrong value afterwards (macOS 27.2), so each has its own
 static NSTextField *prog_label(NSRect r, CGFloat size, NSFontWeight w, NSColor *c) {
     NSTextField *t = [NSTextField labelWithString:@""]; t.frame = r; t.alignment = NSTextAlignmentCenter; t.textColor = c;
     t.font = [NSFont monospacedDigitSystemFontOfSize:size weight:w]; return t;
@@ -2806,16 +2806,19 @@ void front_progress(const char *title, long done, long total, int parts) {
             g_prog_title = prog_label(NSMakeRect(0, 62, 400, 30), 20, NSFontWeightSemibold, NSColor.whiteColor);
             g_prog_bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 36, 360, 20)];
             g_prog_bar.style = NSProgressIndicatorStyleBar; g_prog_bar.indeterminate = NO; g_prog_bar.minValue = 0;
+            g_prog_wait = [[NSProgressIndicator alloc] initWithFrame:g_prog_bar.frame]; g_prog_wait.style = NSProgressIndicatorStyleBar; g_prog_wait.indeterminate = YES;
+            g_prog_wait.displayedWhenStopped = NO;
             g_prog_count = prog_label(NSMakeRect(0, 4, 400, 22), 13, NSFontWeightRegular, [NSColor colorWithWhite:0.72 alpha:1]);
-            [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
+            [box addSubview:g_prog_title]; [box addSubview:g_prog_bar]; [box addSubview:g_prog_wait]; [box addSubview:g_prog_count]; [g_prog addSubview:box];
             [cv addSubview:g_prog];
         }
-        g_prog_title.stringValue = tt; g_prog_bar.indeterminate = parts || total <= 0;
+        g_prog_title.stringValue = tt;
         char count[80] = "";
         if (total > 0) front_progress_count(done, total, parts, count, sizeof count);
         g_prog_count.stringValue = @(count);
-        if (g_prog_bar.indeterminate) { [g_prog_bar startAnimation:nil]; return; }
-        [g_prog_bar stopAnimation:nil];
+        g_prog_bar.hidden = parts || total <= 0;
+        if (g_prog_bar.hidden) { [g_prog_wait startAnimation:nil]; return; }
+        [g_prog_wait stopAnimation:nil];
         g_prog_bar.maxValue = (double)total; g_prog_bar.doubleValue = (double)done;
     });
 }
