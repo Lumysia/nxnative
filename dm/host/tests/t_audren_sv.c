@@ -14,6 +14,7 @@ static int checks, fails, signals;
 uint32_t hle_new_event(uint32_t *write_end) { if (write_end) *write_end = 0x2001; return 0x1001; }
 uint32_t hle_dup_readable_handle(uint32_t h) { return h == 0x1001 ? 0x1002 : 0; }
 int hle_signal_event_handle(uint32_t w) { signals += w == 0x2001; return 1; }
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) { (void)fn; (void)arg; (void)prio; (void)stack_size; return NULL; }
 void dm_guest_thread_join(void *tt) { (void)tt; }
 void *dm_pcmout_open(int ch) { (void)ch; return NULL; }
