@@ -9,6 +9,7 @@ typedef struct {
 } prog_rec_t;
 static os_unfair_lock g_test_prog_lock = OS_UNFAIR_LOCK_INIT;
 static prog_rec_t g_test_prog;
+static const char *g_test_title; static long g_test_done, g_test_total; static int g_test_parts;
 static void test_prog_reset(long expected_total) {
     os_unfair_lock_lock(&g_test_prog_lock);
     memset(&g_test_prog, 0, sizeof g_test_prog);
@@ -17,8 +18,8 @@ static void test_prog_reset(long expected_total) {
     os_unfair_lock_unlock(&g_test_prog_lock);
 }
 void front_progress(const char *title, long done, long total, int parts) {
-    (void)parts;
     os_unfair_lock_lock(&g_test_prog_lock);
+    g_test_title = title; g_test_done = done; g_test_total = total; g_test_parts = parts;
     if (g_test_prog.expected_total > 0) {
         int preparing = title && !strcmp(title, "Preparing shaders");
         if (preparing && total != g_test_prog.expected_total) g_test_prog.total_bad++;
@@ -48,6 +49,16 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define EXPECT(name, want, got) do { uint64_t w_ = (want), g_ = (got); checks++; \
     if (w_ != g_) { fprintf(stderr, "%s: expected %llu, got %llu\n", name, (unsigned long long)w_, (unsigned long long)g_); failed++; } } while (0)
+
+static void prepare_shows_writes(void) {
+    atomic_store(&g_arch_writing, 2003);
+    prepare_progress("Preparing shaders", 2100, 5337);
+    EXPECT("a write during the prepare step: its own step", 1, !strcmp(g_test_title, "Saving shaders") && g_test_parts == 1);
+    EXPECT("a write during the prepare step: none of it is claimed", 1, g_test_done == 0 && g_test_total == 2003);
+    atomic_store(&g_arch_writing, 0);
+    prepare_progress("Preparing shaders", 2100, 5337);
+    EXPECT("after the write: the prepare step's count again", 1, !strcmp(g_test_title, "Preparing shaders") && g_test_parts == 0 && g_test_done == 2100 && g_test_total == 5337);
+}
 
 static int fixtures(NSString *dir) {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -1104,6 +1115,7 @@ static void run_compile_only_suite(const char *self_path, NSString *dir) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    prepare_shows_writes();
     alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
     if (argc == 4 && !strncmp(argv[1], "--compile-only-", 15))
         return run_compile_only_sub(argv[1], @(argv[2]), @(argv[3]));

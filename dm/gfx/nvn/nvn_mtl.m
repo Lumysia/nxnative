@@ -18375,6 +18375,7 @@ static void arch_mark(int on) {
     if (on < 0) g_mark_off = 1;
     os_unfair_lock_unlock(&g_mark_lock);
 }
+static _Atomic int g_arch_writing;   // the pipelines of the write under way, 0 between writes
 static dispatch_queue_t g_arch_q; static _Atomic int g_arch_new, g_arch_new_vd, g_arch_sched;   // bases captured and not written yet, those of them with a vertex layout
 // A flush period: a compiler of its own and the serializer it captures into. A compile the archive captures joins the current period (ep_enter) and leaves it when it returns; a
 // flush (arch_flush) hands the compiles after it to a new period and writes the old period's serializer once every compile in it has returned (arch_write), and that serializer is
@@ -20380,8 +20381,12 @@ static void arch_write_batch(int gate_held) {
         errs[i] = e;
         durs[i] = bp_now() - wt0;
     } };
+    int writing = 0;
+    for (ArchEpoch *ep in work) writing += atomic_load(&ep->n);
+    atomic_store(&g_arch_writing, writing);
     if (nw == 1) write_one(0);
     else dispatch_apply(nw, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), write_one);
+    atomic_store(&g_arch_writing, 0);
     if (any_compact) arch_mark(0);
     ser_end();
     uint64_t ser_ns = bp_now() - t0;
@@ -22777,8 +22782,7 @@ static void arch_save_shown(int shown) {
     uint64_t t0 = bp_now();
     __block long total = atomic_load(&g_arch_new);   // captured and not written yet; a capture still being harvested raises it, the timer's queue alone reads and writes it from here on
     __block int up = shown;
-    __block long said_done = -1, said_total = -1;
-    if (up && total > 0) { front_progress("Saving shaders", 0, total, 1); said_done = 0; said_total = total; }
+    if (up && total > 0) front_progress("Saving shaders", 0, total, 1);
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-save-progress", DISPATCH_QUEUE_SERIAL);
     dispatch_source_t tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
@@ -22787,10 +22791,7 @@ static void arch_save_shown(int shown) {
         if (left > total) total = left;
         if (!up && left > 0 && bp_now() - t0 >= 500000000ull) { up = 1; MLOG("pipeline archive: %ld of %ld pipelines still to write after %.1f s, the progress screen shows", left, total, (bp_now() - t0) / 1e9); }
         if (!up || total <= 0) return;
-        long done = total - left;
-        if (done == said_done && total == said_total) return;
-        said_done = done; said_total = total;
-        front_progress("Saving shaders", done, total, 1);
+        front_progress("Saving shaders", total - left, total, 1);
     });
     dispatch_resume(tick);
     arch_flush_wait();
@@ -22948,6 +22949,12 @@ static long warm_prog_done(const warm_prog_t *p) {
     if (done > p->total) done = p->total;
     return done;
 }
+// A write holds every compile back (ser_begin), so the count of the step stands still for as long as it takes: the screen shows the write as a step of its own meanwhile
+static void prepare_progress(const char *title, long done, long total) {
+    int writing = atomic_load(&g_arch_writing);
+    if (writing) front_progress("Saving shaders", 0, writing, 1);
+    else front_progress(title, done, total, 0);
+}
 static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
     NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
     long n = (long)ordered.count;
@@ -22975,13 +22982,13 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
             prog->shown = 1;
             MLOG("pipeline prepare: %ld of %ld lines done after %.1f s, the progress screen shows", done, prog->total, el / 1e9);
         }
-        if (prog->shown) front_progress("Preparing shaders", done, prog->total, 0);
+        if (prog->shown) prepare_progress("Preparing shaders", done, prog->total);
     }
     atomic_store(&g_warm_defer_on, 0);
     warm_later_reset();
     if (prog->shown) {
         long done = warm_prog_done(prog);
-        if (done < prog->total) front_progress("Preparing shaders", done, prog->total, 0);
+        if (done < prog->total) prepare_progress("Preparing shaders", done, prog->total);
     }
 }
 static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
@@ -23125,7 +23132,7 @@ static void prepare_prebuild(void) {
         if (!atomic_load(&g_pre_running) || atomic_load(&g_warm_stop) || (atomic_load(&g_pre_next) >= n && !later)) break;
         usleep(50000);
         if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
-        if (shown) front_progress("Preparing pipelines", g_pre_done, n, 0);
+        if (shown) prepare_progress("Preparing pipelines", g_pre_done, n);
     }
     // Wait briefly for the last in-flight compiles so the final flush period can be opened before frame 0; once every worker has returned (g_pre_flushing), wait for the flush
     uint64_t tail0 = bp_now();
@@ -23133,7 +23140,7 @@ static void prepare_prebuild(void) {
         if (!atomic_load(&g_pre_flushing) && bp_now() - tail0 >= (uint64_t)g_pre_tail_ms * NSEC_PER_MSEC) break;
         usleep(50000);
         if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
-        if (shown) front_progress("Preparing pipelines", g_pre_done, n, 0);
+        if (shown) prepare_progress("Preparing pipelines", g_pre_done, n);
     }
     arch_batch_end();
     int left = atomic_load(&g_pre_running) ? n - (int)g_pre_done : 0;   // a worker's last compile can still be under way
