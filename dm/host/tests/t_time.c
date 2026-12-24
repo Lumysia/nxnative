@@ -19,6 +19,7 @@ static time_t test_time(time_t *out) {
 }
 #define clock_gettime_nsec_np test_clock_gettime_nsec_np
 #define time test_time
+void hle_bind_system_event(void *ev, int autoclear) { (void)ev; (void)autoclear; }
 #include "../hle_time.c"
 #undef time
 #undef clock_gettime_nsec_np
@@ -356,6 +357,16 @@ int main(void) {
         char fallback_loc[LOCATION_NAME_SIZE];
         CHECK(get_loc(fallback_loc) == RES_OK && !memcmp(fallback_loc, loc, LOCATION_NAME_SIZE), "POSIX rule TZ falls back to system IANA zone");
         setenv("TZ", "UTC", 1); tzset();
+    }
+    {
+        int total = h_time_LocCount(), n = -1;
+        char (*names)[LOCATION_NAME_SIZE] = calloc((size_t)total + 1, sizeof *names);
+        CHECK(total > 300 && h_time_LocList(&n, names, total + 1, 0) == RES_OK && n == total, "every time zone name is listed");
+        CHECK(!strcmp(names[0], "UTC") && names[total][0] == 0 && location_name_from_tz(names[total - 1], (char[LOCATION_NAME_SIZE]){0}), "names are ones the host takes");
+        char part[2][LOCATION_NAME_SIZE];
+        CHECK(h_time_LocList(&n, part, 2, 5) == RES_OK && n == 2 && !memcmp(part, names[5], sizeof part), "names from an offset");
+        CHECK(h_time_LocList(&n, part, 2, total - 1) == RES_OK && n == 1 && h_time_LocList(&n, part, 2, total + 3) == RES_OK && n == 0, "names stop at the last");
+        free(names);
     }
     printf("time: %d checks, %d failed\n", checks, fails);
     return fails != 0;

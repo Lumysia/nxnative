@@ -7,6 +7,7 @@
 #define FAILS(first, last, result) {first, last, result}
 #define NEVER(id) {id, .event = 1}
 #define OBJECT(id, iface) {id, .object = &iface}
+#define OBJECT_RANGE(first, last, iface) {first, last, .object = &iface}
 #define CALL(id, fn) {id, .answer = fn}
 
 static inline Result put(sf_req *r, const void *value, size_t size) {

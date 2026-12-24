@@ -5,7 +5,7 @@
 // Verified on Pokemon Pokopia (0400A3A01EE4C000, SDK 20.5.25: main+0x10fedc0 decodes its gallery JPEG with nn::image::JpegDecoder's default PixelFormat_Rgba32 into 0x7e9000 bytes
 // and calls the 4-arg SaveScreenshot with ImageSize = 1 = 1920x1080), Pikmin 4 (Switch 1: BGRA->RGBA8888 loop at main+0x1e1b2bc + 4-arg SaveScreenshot with ImageSize = 0 = 1280x720),
 // and Resident Evil 4 / PRAGMATA (Switch 2: 5-arg SaveScreenshot with ImageOrientation).
-// Offline/system-only album features (SaveCurrentScreenshot compositor capture, SaveAndShareScreenshot social upload, ShowAlbumFiles system applet) still return failure.
+// Offline/system-only album features (SaveCurrentScreenshot compositor capture, ShowAlbumFiles system applet) still return failure.
 #include "hle.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -261,18 +261,61 @@ HLE_FORCE("_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientatio
     (void)uids; (void)nuid;
     return album_save_screenshot(p, n, size, orient, report);
 }
-HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKc",
-          "save and share a picture: offline, fails", Result, h_album_Share,
-          const void *p, size_t n, int size, int orient, int report, const void *uid, const char *text) {
-    (void)p; (void)n; (void)size; (void)orient; (void)report; (void)uid; (void)text;
+// Save and post to a social network: the picture goes to the album folder, the post fails as it does with no network service linked
+static Result album_share(const void *p, size_t n, int size, int orient, int report) {
+    album_save_screenshot(p, n, size, orient, report);
+    LOG("album::SaveAndShareScreenshot: saved, not posted (the host has no social network post)");
     return RES_FAIL;
 }
-// The SDK 20 overload that hands back a share ID, and the URL of the last post (Animal Crossing: New Horizons 3.0.3)
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKc",
+          "save and share a picture: saved, not posted", Result, h_album_ShareText,
+          const void *p, size_t n, int size, int orient, int report, const void *uid, const char *text) {
+    (void)uid; (void)text; return album_share(p, n, size, orient, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidE",
+          "save and share a picture: saved, not posted", Result, h_album_Share,
+          const void *p, size_t n, int size, int orient, int report, const void *uid) {
+    (void)uid; return album_share(p, n, size, orient, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionERKNS_7account3UidEPKc",
+          "save and share a picture: saved, not posted", Result, h_album_ShareFlatText,
+          const void *p, size_t n, int size, int report, const void *uid, const char *text) {
+    (void)uid; (void)text; return album_share(p, n, size, 0, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionERKNS_7account3UidE",
+          "save and share a picture: saved, not posted", Result, h_album_ShareFlat,
+          const void *p, size_t n, int size, int report, const void *uid) {
+    (void)uid; return album_share(p, n, size, 0, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPNS0_7ShareIdEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKc",
+          "save and share a picture: saved, not posted", Result, h_album_ShareIdText,
+          void *id, const void *p, size_t n, int size, int orient, int report, const void *uid, const char *text) {
+    (void)id; (void)uid; (void)text; return album_share(p, n, size, orient, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPNS0_7ShareIdEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidE",
+          "save and share a picture: saved, not posted", Result, h_album_ShareId,
+          void *id, const void *p, size_t n, int size, int orient, int report, const void *uid) {
+    (void)id; (void)uid; return album_share(p, n, size, orient, report);
+}
 HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPNS0_7ShareIdEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionERKNS_7account3UidEPKc",
-          "save and share a picture: offline, fails", Result, h_album_ShareId,
+          "save and share a picture: saved, not posted", Result, h_album_ShareIdFlatText,
           void *id, const void *p, size_t n, int size, int report, const void *uid, const char *text) {
-    (void)id; (void)p; (void)n; (void)size; (void)report; (void)uid; (void)text;
-    return RES_FAIL;
+    (void)id; (void)uid; (void)text; return album_share(p, n, size, 0, report);
+}
+HLE_FORCE("_ZN2nn5album22SaveAndShareScreenshotEPNS0_7ShareIdEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionERKNS_7account3UidE",
+          "save and share a picture: saved, not posted", Result, h_album_ShareIdFlat,
+          void *id, const void *p, size_t n, int size, int report, const void *uid) {
+    (void)id; (void)uid; return album_share(p, n, size, 0, report);
+}
+HLE_FORCE("_ZN2nn5album34SaveAndShareScreenshotWithUserDataEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKcS2_m",
+          "save and share a picture with the game's own data: saved, not posted", Result, h_album_ShareData,
+          const void *p, size_t n, int size, int orient, int report, const void *uid, const char *text, const void *data, size_t data_size) {
+    (void)uid; (void)text; (void)data; (void)data_size; return album_share(p, n, size, orient, report);
+}
+HLE_FORCE("_ZN2nn5album26SaveScreenshotWithUserDataEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionES2_m",
+          "save an RGBA8888 screenshot buffer to the local album folder; the game's own data is not kept", Result, h_album_SaveData,
+          const void *p, size_t n, int size, int orient, int report, const void *data, size_t data_size) {
+    (void)data; (void)data_size; return album_save_screenshot(p, n, size, orient, report);
 }
 HLE_FORCE("_ZN2nn5album21GetSharePostedLastUrlEPcmRKNS0_7ShareIdE",
           "URL of the last shared post: nothing was shared, fails", Result, h_album_ShareUrl, char *url, size_t n, const void *id) {

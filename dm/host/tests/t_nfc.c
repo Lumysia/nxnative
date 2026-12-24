@@ -268,6 +268,17 @@ int main(void) {
         nfp_init(); atomic_store(&signal_count, 0);
         CHECK(dm_amiibo_scan(path) == 1 && start(&h) == RES_OK && atomic_load(&signal_count) == 0, "finalize cleared old event bindings so later scans do not signal them");
         stop(&h);
+        // nn::nfc's own device calls reach the same device and amiibo
+        NfpDeviceHandle nh = {0}; int nn = 0; uint8_t tag[0x58], ev_nfc[0x40] = {0};
+        CHECK(h_nfc_List(&nh, &nn, 4) == RES_OK && nn == 1 && nh.id == h.id, "nfc lists nfp's device");
+        h_nfc_AttachAvail(ev_nfc);
+        CHECK(h_nfc_DevState(&nh) == NFP_STATE_INIT && h_nfc_TagInfo(tag, &nh) != RES_OK, "nfc has no tag before a scan");
+        CHECK(dm_amiibo_scan(path) == 1 && h_nfc_StartProto(&nh, 2) == RES_OK && h_nfc_DevState(&nh) == NFP_STATE_SEARCH, "nfc looking for NFC-B tags does not find an amiibo");
+        CHECK(h_nfc_StartProto(&nh, ~0u) == RES_OK && h_nfc_DevState(&nh) == NFP_STATE_FOUND && h_nfc_TagInfo(tag, &nh) == RES_OK && tag[0x0A] == 7, "nfc finds the amiibo and its UID");
+        size_t replied = 9;
+        CHECK(h_nfc_PassThrough(tag, &replied, &nh, tag, 1, sizeof tag, 0) == NFP_RES_TAG_NOT_FOUND && replied == 0 && h_nfc_ReadMifare(tag, &nh, tag, 1) == NFP_RES_TAG_NOT_FOUND, "no tag takes a raw command or has MIFARE blocks");
+        CHECK(h_nfc_Stop(&nh) == RES_OK && h_nfc_DevState(&nh) == NFP_STATE_INIT, "nfc stops detection");
+        CHECK(h_nfc_ErrVisible() == 1 && (h_nfc_SetErrVisible(0), h_nfp_ErrVisible() == 0), "error visibility is kept");
         // Concurrent reader/writer check (exercised under TSan as well)
         nfc_race_ctx rc = {path, h, 0}; pthread_t th;
         CHECK(!pthread_create(&th, NULL, nfc_race_worker, &rc), "start concurrent amiibo reader thread");

@@ -8,6 +8,10 @@ uint64_t dm_entropy64(void) { return g_entropy += 0x1111; }
 const char *dm_system_dir(char *buf, size_t n) { (void)buf; (void)n; const char *v = getenv("DM_SYSTEM_DIR"); return v ? v : "build/t_mii.none"; }
 void dm_applet_enter(const char *name) { (void)name; }
 void dm_applet_leave(void) {}
+void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
+uint32_t hle_new_event(uint32_t *write_end) { (void)write_end; return 0; }
+int hle_signal_event_handle(uint32_t write_end) { (void)write_end; return 0; }
+Result sf_table_answer(sf_req *r) { (void)r; return RES_FAIL; }
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); puts(""); fails++; } } while (0)
@@ -61,6 +65,18 @@ int main(void) {
     CHECK(h_mii_Index(NULL, &idx, &el[2].c) == MII_RES_NOT_FOUND, "a default Mii is not in the database");
     mii_charinfo latest = el[1].c; latest.height = 7;
     CHECK(h_mii_Latest(NULL, &latest, MII_SRC_DATABASE) == RES_OK && latest.height == c[1].height, "UpdateLatest gives the database's copy");
+
+    // CoreData both ways, and mii:u for a library that asks the service
+    uint8_t core[MII_CORE]; mii_charinfo unpacked;
+    CHECK(h_mii_InfoToCore(core, &el[0].c) == RES_OK && !memcmp(core, a, MII_CORE), "a CharInfo packs into the CoreData it came from");
+    CHECK(h_mii_CoreToInfo(&unpacked, core) == RES_OK && !memcmp(unpacked.nickname, el[0].c.nickname, sizeof(mii_charinfo) - 16) && memcmp(unpacked.create_id, el[0].c.create_id, 16), "and back, with a create ID of its own");
+    sf_req q = {.cmd = 3, .in = (const uint8_t *)&(int){3}, .in_len = 4, .b = {{(uint8_t *)el, 2 * sizeof el[0]}}, .nb = 1};
+    memset(el, 0, sizeof el);
+    CHECK(mii_list(&q) == RES_OK && q.out[0] == 2 && el[1].source == 0 && !memcmp(el[0].c.create_id, a + 0x30, 16), "mii:u Get fills the client's buffer");
+    q = (sf_req){.in = (const uint8_t *)&el[1].c, .in_len = sizeof(mii_charinfo)};
+    CHECK(mii_index(&q) == RES_OK && q.out[0] == 1 && mii_pack(&q) == RES_OK && !memcmp(q.out, b, MII_CORE), "mii:u GetIndex and ConvertCharInfoToCoreData");
+    q.in_len = 8; CHECK(mii_pack(&q) == MII_RES_INVALID && mii_unpack(&q) == MII_RES_INVALID && mii_latest(&q) == MII_RES_INVALID, "a short request is refused");
+    h_mii_GetE(NULL, &n, el, 10, 3);
 
     // AppendMii: the default Mii after the console's two, kept in the host's file; the console's file is not written
     struct stat before; stat(p, &before);

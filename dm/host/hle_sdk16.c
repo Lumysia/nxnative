@@ -174,6 +174,14 @@ HLE_FORCE("_ZN2nn2pl13GetSharedFontEPiPNS0_14SharedFontDataEiNS_8settings12Langu
     }
     *count = n; return n > 0;
 }
+HLE_FORCE("_ZN2nn2pl30GetSharedFontInOrderOfPriorityEPiPNS0_14SharedFontTypeEPPKvPmiNS_8settings12LanguageCodeE", "every shared font as separate lists: as GetSharedFont", unsigned, h_pl_GetFontPriority,
+          int *count, uint32_t *types, const void **addresses, size_t *sizes, int max, uint64_t lang) {
+    pl_font_data_t font[FONT_TYPES];
+    unsigned loaded = h_pl_GetSharedFont(count, font, FONT_TYPES, lang);
+    if (*count > max) *count = max;
+    for (int i = 0; i < *count; i++) { types[i] = font[i].type; addresses[i] = font[i].address; sizes[i] = font[i].size; }
+    return loaded;
+}
 // One built-in font (SDK 21's pl, Switch 2 and Switch 1 overloads; Splatoon Raiders, sdk+0x59a2b0 and sdk+0x59a670): fills {u8, u8, pad, const void *address, u64 size} from the service's reply and returns whether
 //   it is loaded. Unhooked, the SDK connects to pl:u and aborts. The two bytes are the low bits of the reply's first word, which the game does not read (main+0x36c8518). Types 0-5 are the shared font types, by the
 //   file names main maps to them (main+0x36c8020: nintendo_udsg-r_std, _org_zh-cn, _ext_zh-cn, udjxh-db_zh-tw, udsg-r_ko, nintendo_ext). The address is the same form as GetSharedFontAddress
@@ -261,6 +269,7 @@ static struct {
     uint64_t lift_ns, gen;   // lift_ns: now_ns() deadline to auto-lift after first Mount (0 = unarmed); gen: cancels stale dispatch_after_f timers
 } g_tag;
 static uint64_t g_nfp_ev_on, g_nfp_ev_off;
+static _Atomic int g_nfp_error_visible = 1;
 // A virtual amiibo scan models a physical tap: it waits indefinitely until the game finds and mounts it, then lifts automatically after a short hold window
 // (NFP_STATE_REMOVED, DeactivateEvent signalled), so games that keep StartDetection open across scans (Tears of the Kingdom, Breath of the Wild) or wait on
 // DeactivateEvent / GetDeviceState do not loop on a figure nobody lifts, and scanning another amiibo is not blocked. Unflushed area writes (area_dirty) defer
@@ -517,6 +526,8 @@ HLE_FORCE("_ZN2nn3nfp15GetRegisterInfoEPNS0_12RegisterInfoERKNS0_12DeviceHandleE
     nfp_register_info(out);
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
+HLE_FORCE("_ZN2nn3nfp14IsErrorVisibleEv", "whether the system shows NFC errors: what the game set, on at first", unsigned, h_nfp_ErrVisible, void) { return (unsigned)atomic_load(&g_nfp_error_visible); }
+HLE_FORCE("_ZN2nn3nfp15SetErrorVisibleEb", "whether the system shows NFC errors; the host shows none", void, h_nfp_SetErrVisible, unsigned on) { atomic_store(&g_nfp_error_visible, on & 1); }
 HLE_FORCE("_ZN2nn3nfp8GetStateEv", "amiibo library state: uninitialized (0) / initialized (1)", int, h_nfp_LibState, void) { return atomic_load(&g_nfp_lib); }
 HLE_FORCE("_ZN2nn3nfp8FinalizeEv", "amiibo library finalize: resets device state and event bindings", void, h_nfp_Fini, void) {
     atomic_store(&g_nfp_lib, 0);
@@ -526,6 +537,35 @@ HLE_FORCE("_ZN2nn3nfp8FinalizeEv", "amiibo library finalize: resets device state
     g_nfp_ev_on = 0; g_nfp_ev_off = 0;
     pthread_mutex_unlock(&g_nfp_mu);
 }
+// nn::nfc's device calls act on the same device and the same scanned amiibo as nn::nfp's: device handle, TagInfo, the states up to tag removed and the result module (115) are shared.
+// The SDK's own go through the session nfc::Initialize would have opened. Only an amiibo dump can be on the reader, so MIFARE Classic blocks and raw commands find no tag
+HLE_FORCE("_ZN2nn3nfc11ListDevicesEPNS0_12DeviceHandleEPii", "NFC device list: nfp's device", Result, h_nfc_List, NfpDeviceHandle *out, int *n, int max) { return h_nfp_List(out, n, max); }
+HLE_FORCE("_ZN2nn3nfc14GetDeviceStateERKNS0_12DeviceHandleE", "NFC device state: nfp's", int, h_nfc_DevState, const NfpDeviceHandle *h) { return h_nfp_State(h); }
+HLE_FORCE("_ZN2nn3nfc9GetNpadIdEPjRKNS0_12DeviceHandleE", "controller the NFC device is on", Result, h_nfc_NpadId, uint32_t *out, const NfpDeviceHandle *h) { return h_nfp_NpadId(out, h); }
+HLE_FORCE("_ZN2nn3nfc14StartDetectionERKNS0_12DeviceHandleE", "start tag detection: finds the scanned amiibo", Result, h_nfc_Start, const NfpDeviceHandle *h) { return h_nfp_Start(h); }
+HLE_FORCE("_ZN2nn3nfc14StartDetectionERKNS0_12DeviceHandleENS0_11NfcProtocolE", "start tag detection for a protocol: finds the scanned amiibo when it is NFC-A", Result, h_nfc_StartProto, const NfpDeviceHandle *h, uint32_t protocol) {
+    if (protocol & 1) return h_nfp_Start(h);
+    pthread_mutex_lock(&g_nfp_mu); g_nfp_state = NFP_STATE_SEARCH; pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
+}
+HLE_FORCE("_ZN2nn3nfc13StopDetectionERKNS0_12DeviceHandleE", "stop tag detection", Result, h_nfc_Stop, const NfpDeviceHandle *h) { return h_nfp_Stop(h); }
+HLE_FORCE("_ZN2nn3nfc10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", "tag info: the scanned amiibo's", Result, h_nfc_TagInfo, uint8_t *out, const NfpDeviceHandle *h) { return h_nfp_TagInfo(out, h); }
+HLE_FORCE("_ZN2nn3nfc19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", "tag placed event", Result, h_nfc_AttachAct, void *ev, const NfpDeviceHandle *h) { return h_nfp_AttachAct(ev, h); }
+HLE_FORCE("_ZN2nn3nfc21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", "tag removed event", Result, h_nfc_AttachDeact, void *ev, const NfpDeviceHandle *h) { return h_nfp_AttachDeact(ev, h); }
+HLE_FORCE("_ZN2nn3nfc29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", "NFC availability change event; never signalled", void, h_nfc_AttachAvail, void *ev) { hle_bind_system_event(ev, 0); }
+HLE_FORCE("_ZN2nn3nfc14IsErrorVisibleEv", "whether the system shows NFC errors", unsigned, h_nfc_ErrVisible, void) { return h_nfp_ErrVisible(); }
+HLE_FORCE("_ZN2nn3nfc15SetErrorVisibleEb", "whether the system shows NFC errors; the host shows none", void, h_nfc_SetErrVisible, unsigned on) { h_nfp_SetErrVisible(on); }
+HLE_FORCE("_ZN2nn3nfc10ReadMifareEPNS0_19MifareReadBlockDataERKNS0_12DeviceHandleEPKNS0_24MifareReadBlockParameterEm", "read MIFARE Classic blocks: no such tag", Result, h_nfc_ReadMifare, void *out, const NfpDeviceHandle *h, const void *blocks, size_t n) {
+    (void)out; (void)h; (void)blocks; (void)n; return NFP_RES_TAG_NOT_FOUND;
+}
+HLE_FORCE("_ZN2nn3nfc11WriteMifareERKNS0_12DeviceHandleEPKNS0_25MifareWriteBlockParameterEm", "write MIFARE Classic blocks: no such tag", Result, h_nfc_WriteMifare, const NfpDeviceHandle *h, const void *blocks, size_t n) {
+    (void)h; (void)blocks; (void)n; return NFP_RES_TAG_NOT_FOUND;
+}
+HLE_FORCE("_ZN2nn3nfc24SendCommandByPassThroughEPvPmRKNS0_12DeviceHandleEPKvmmNS_8TimeSpanE", "raw command to the tag: no tag that takes one", Result, h_nfc_PassThrough,
+          void *out, size_t *got, const NfpDeviceHandle *h, const void *command, size_t n, size_t max, int64_t timeout) {
+    (void)out; (void)h; (void)command; (void)n; (void)max; (void)timeout; if (got) *got = 0; return NFP_RES_TAG_NOT_FOUND;
+}
+HLE_FORCE("_ZN2nn3nfc22KeepPassThroughSessionERKNS0_12DeviceHandleE", "keep a raw command session: no tag that takes one", Result, h_nfc_KeepPass, const NfpDeviceHandle *h) { (void)h; return NFP_RES_TAG_NOT_FOUND; }
+HLE_FORCE("_ZN2nn3nfc25ReleasePassThroughSessionERKNS0_12DeviceHandleE", "end a raw command session: none is open", Result, h_nfc_ReleasePass, const NfpDeviceHandle *h) { (void)h; return NFP_RES_TAG_NOT_FOUND; }
 HLE_FORCE("_ZN2nn3nfp5FlushERKNS0_12DeviceHandleE", "flush: the application area goes to its file", Result, h_nfp_Flush, const NfpDeviceHandle *h) { (void)h;
     Result r = nfp_need("Flush", 1); if (r) return r;
     int was_dirty = g_tag.area_dirty;
@@ -713,14 +753,15 @@ HLE_FORCE("_ZN2nn8settingseqERKNS0_8LanguageERKNS0_12LanguageCodeE", "language e
 HLE_FORCE("_ZN2nn8settingseqERKNS0_12LanguageCodeERKNS0_8LanguageE", "language code vs. language enum comparison (returns bool)", unsigned, h_set_LangEq2, const char *code, const int32_t *lang) {
     return language_code_matches(*lang, code);
 }
-HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "language enum → language code (8 bytes returned by value)", uint64_t, h_set_LangMake, int lang) {
+uint64_t dm_language_code(int lang) {
     char code[8] = {0};
     if ((unsigned)lang < sizeof k_lang_code / sizeof *k_lang_code) strncpy(code, k_lang_code[lang], sizeof code);
     uint64_t v; memcpy(&v, code, 8); return v;
 }
+HLE_FORCE("_ZN2nn8settings12LanguageCode4MakeENS0_8LanguageE", "language enum → language code (8 bytes returned by value)", uint64_t, h_set_LangMake, int lang) { return dm_language_code(lang); }
 // Before SDK 4 the wrappers use set commands 1/3, whose list is fixed at
 // 15 entries. SDK 4+ uses the extensible commands 5/6 instead.
-static int settings_language_count(void) {
+int dm_language_count(void) {
     int major = dm_sdk_major();
     return major > 0 && major < 4 ? 15 : LANG_FALLBACK_COUNT;
 }
@@ -728,12 +769,12 @@ static int settings_language_count(void) {
 // Returns how many were written (Paper Mario: The Thousand-Year Door, SDK 15:
 // nnMain asks for 32 and takes the index of GetDesiredLanguage's code in the list as its language, main+0x327888; the SDK's own version aborted in sm::Initialize)
 HLE_FORCE("_ZN2nn8settings25GetAvailableLanguageCodesEPNS0_12LanguageCodeEi", "available language codes (settings-service fallback)", int, h_set_AvailLang, char *out, int count) {
-    int n = 0, limit = settings_language_count();
+    int n = 0, limit = dm_language_count();
     for (; n < count && n < limit; n++) { memset(out + 8 * n, 0, 8); strncpy(out + 8 * n, k_lang_code[n], 8); }
     return n;
 }
 // How many codes that list holds (Catherine: Full Body, SDK 8.2.1: nnMain compares LanguageCode::Make(0 … count − 1) with GetDesiredLanguage's code and keeps the matching index,
 // main+0x117590; the SDK's own version aborted in sm::Initialize)
 HLE_FORCE("_ZN2nn8settings29GetAvailableLanguageCodeCountEv", "number of available language codes (settings-service fallback)", int, h_set_AvailLangN, void) {
-    return settings_language_count();
+    return dm_language_count();
 }

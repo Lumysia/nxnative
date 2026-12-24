@@ -91,6 +91,10 @@ int main(void) {
     assert(h_bcat_FileSize(file) == 0 && h_bcat_FileRead(file, &got, 0, buf, 4) == RES_BCAT_NOT_OPENED && got == 0);
     assert(h_bcat_FileOpen(file, "raid/raid_enemy_array_3_0_0") == RES_OK && h_bcat_FileSize(file) == 5);
     h_bcat_FileDtor(file);
+    char event[BCAT_NAME] = "raid", data[BCAT_NAME] = "raid_enemy_array_3_0_0";
+    assert(h_bcat_FileOpenName(file, event, data) == RES_OK && h_bcat_FileSize(file) == 5);
+    h_bcat_FileClose(file);
+    assert(h_bcat_FileOpenName(file, event, "missing") == RES_BCAT_NOT_FOUND && h_bcat_FileOpenName(file, "..", "secret") == RES_BCAT_NOT_FOUND);
     assert(h_bcat_FileOpen(file, "stadium/../secret") == RES_BCAT_NOT_FOUND && h_bcat_FileOpen(file, "../secret") == RES_BCAT_NOT_FOUND);
     assert(h_bcat_FileOpen(file, "secret") == RES_BCAT_NOT_FOUND && h_bcat_FileOpen(file, "stadium/missing") == RES_BCAT_NOT_FOUND);
     h_bcat_Unmount();

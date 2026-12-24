@@ -20,6 +20,10 @@ static uint32_t signalled;
 int hle_signal_event_handle(uint32_t h) { signalled = h; return 1; }
 static uint64_t identity;
 uint64_t dm_account_identity(void) { return identity; }
+uint64_t dm_desired_language(void) { uint64_t v = 0; memcpy(&v, "en-US", 5); return v; }
+uint64_t dm_language_code(int lang) { return (uint64_t)'l' | (uint64_t)('0' + lang) << 8; }
+int dm_language_count(void) { return 3; }
+int dm_region_code(void) { return 1; }
 int dm_opmode(void) { return 1; }
 uint64_t guest_ticks(void) { return 19200000; }
 void *guest_sym(const char *name) { (void)name; return NULL; }
@@ -436,6 +440,21 @@ static void app_service_checks(uint32_t *m) {
     CHECK(object_request(h, 1, 0, NULL, 0, &out) == RES_OK && out[-8] == 1 && out[0] == 2, "CreateFriendService returns object 2 of the domain");
     CHECK(object_request(h, 1, 1, NULL, 0, &out) == RES_OK && out[0] == 3, "CreateNotificationService returns object 3");
     CHECK(events == before, "creating the services makes no event");
+
+    // set and olsc:u: the values the SDK's wrappers read, and a backup request that ends without the servers
+    uint32_t set = 0, first = 0; char codes[4][8], name[0x80];
+    CHECK(h_sf_Connect(&set, "set") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK, "set opens");
+    CHECK(object_request(set, 1, 0, NULL, 0, &out) == RES_OK && !memcmp(out, "en-US\0\0", 8), "GetLanguageCode");
+    CHECK(object_request(set, 1, 5, codes, sizeof codes, &out) == RES_OK && out[0] == 3 && !strcmp(codes[2], "l2") && !codes[3][0], "GetAvailableLanguageCodes2 lists them");
+    CHECK(object_request(set, 1, 6, NULL, 0, &out) == RES_OK && out[0] == 3, "GetAvailableLanguageCodeCount2");
+    CHECK(object_request(set, 1, 4, NULL, 0, &out) == RES_OK && out[0] == 1, "GetRegionCode");
+    h_sf_Close(set);
+    CHECK(h_sf_Connect(&set, "set") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK && domain_request(set, m, 11, 0, name, sizeof name) == RES_OK && !strcmp(name, "Nintendo Switch"), "GetDeviceNickName");
+    h_sf_Close(set);
+    CHECK(h_sf_Connect(&set, "olsc:u") == RES_OK && h_sf_ToDomain(&first, set) == RES_OK && object_request(set, 1, 27, NULL, 0, &out) == RES_OK && out[0] == 2, "a backup starts a request");
+    CHECK(object_request(set, 2, 3, NULL, 0, &out) == RES_OK && events == before + 1 && object_request(set, 2, 0, NULL, 0, &out) == (110 | 300 << 9), "it ends at once, without the servers");
+    h_sf_Close(set);
+    before = events;
     identity = 0;
     CHECK(object_request(h, 2, 10120, NULL, 0, &out) == RES_OK && out[0] == 0, "no friend list without an identity");
     CHECK(object_request(h, 2, 10121, NULL, 0, &out) == NO_INTERNET, "and none to be fetched");

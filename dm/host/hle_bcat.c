@@ -204,14 +204,22 @@ HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory4ReadEPiPNS0_27DeliveryCacheDirect
 }
 HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectory5CloseEv", "delivery cache directory: close", void, h_bcat_DirClose, void *self) { bcat_open_drop(g_bcat_dirs, self); }
 HLE_FORCE("_ZN2nn4bcat22DeliveryCacheDirectoryD1Ev", "delivery cache directory: forget it", void, h_bcat_DirDtor, void *self) { bcat_open_drop(g_bcat_dirs, self); }
-HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc", "delivery cache file <directory>/<file>: from the player's copy", Result, h_bcat_FileOpen, void *self, const char *path) {
-    char dir[PATH_MAX], full[PATH_MAX];
+static Result bcat_file_open(void *self, const char *dir, size_t dir_len, const char *file, size_t file_len) {
+    char path[PATH_MAX], full[PATH_MAX];
     struct stat st;
     if (!bcat_mounted()) return RES_BCAT_NOT_MOUNTED;
-    const char *slash = path ? strchr(path, '/') : NULL;
-    if (!slash || !bcat_name_ok(slash + 1, strlen(slash + 1)) || !bcat_dir_path(path, (size_t)(slash - path), dir, sizeof dir)) return RES_BCAT_NOT_FOUND;
-    if ((size_t)snprintf(full, sizeof full, "%s/%s", dir, slash + 1) >= sizeof full || stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return RES_BCAT_NOT_FOUND;
+    if (!bcat_name_ok(file, file_len) || !bcat_dir_path(dir, dir_len, path, sizeof path)) return RES_BCAT_NOT_FOUND;
+    if ((size_t)snprintf(full, sizeof full, "%s/%.*s", path, (int)file_len, file) >= sizeof full || stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return RES_BCAT_NOT_FOUND;
     return bcat_open_set(g_bcat_files, self, full) ? RES_OK : RES_FAIL;
+}
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc", "delivery cache file <directory>/<file>: from the player's copy", Result, h_bcat_FileOpen, void *self, const char *path) {
+    const char *slash = path ? strchr(path, '/') : NULL;
+    if (!slash) return bcat_mounted() ? RES_BCAT_NOT_FOUND : RES_BCAT_NOT_MOUNTED;
+    return bcat_file_open(self, path, (size_t)(slash - path), slash + 1, strnlen(slash + 1, BCAT_NAME));
+}
+HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4OpenERKNS0_13DirectoryNameERKNS0_8FileNameE", "delivery cache file of a directory: from the player's copy", Result, h_bcat_FileOpenName,
+          void *self, const char *dir, const char *file) {
+    return bcat_file_open(self, dir, strnlen(dir, BCAT_NAME), file, strnlen(file, BCAT_NAME));
 }
 HLE_FORCE("_ZN2nn4bcat17DeliveryCacheFile4ReadEPmlPvm", "delivery cache file: read at an offset", Result, h_bcat_FileRead, void *self, uint64_t *got, int64_t offset, void *buffer, uint64_t size) {
     char path[PATH_MAX];
