@@ -2017,6 +2017,7 @@ static uint32_t vib_valid(uint32_t h, int *motor) {
     if (!vib_handle_channel(h, motor)) return 0;
     unsigned type = h & 0xff, id = h >> 8 & 0xff, dev = (unsigned)*motor;
     npad_ref r = npad_resolve(id);
+    if (r.pad < 0) return 0;   // KIND_NONE: no controller on this npad; from here r.pad is a player, 0 to DM_PLAYERS - 1
     if (r.kind == KIND_PAD) {
         uint32_t st = pad_style(id);
         // A cached full-key handle still reaches a pair's motors or the exposed side of a single Joy-Con,
