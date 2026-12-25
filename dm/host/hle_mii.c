@@ -251,6 +251,9 @@ SF_IFACE(mii_database, "mii:db",
     FAILS(15, 19, MII_RES_TEST_MODE), FAILS(20, 20, MII_RES_DENIED), CALL(21, mii_index), OK(22), CALL(24, mii_unpack), CALL(25, mii_pack));
 SF_IFACE(mii_service, "mii:u", OBJECT(0, mii_database));
 SF_TABLE_SERVICE("mii:u", mii_service);
+// miiimg, the pictures of Miis kept by the Mii editor (Switchbrew "Shared Database services"): none, and only the system adds or deletes one
+SF_IFACE(mii_pictures, "miiimg", OK(0), OKS(10, 11), CALL(12, one), OK(13), FAILS(14, 15, MII_RES_INVALID), FAILS(16, 104, MII_RES_DENIED));
+SF_TABLE_SERVICE("miiimg", mii_pictures);
 
 // MiiModel system data (0100000000000802) stand-in, also the Switch 2's MiiResource (0400000000000849, below). The Mii rendering code an application links (Mario Kart 8 Deluxe 4.0.0: main+0x8f1400..+0x8fc000) reads one texture file
 // (NXTexture{Low,Mid}{Linear,SRGB}.dat) and one shape file (Shape{Mid,High}.dat) whole and builds each part of a head from them; the firmware's files are not the host's to ship, so it writes

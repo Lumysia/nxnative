@@ -270,20 +270,12 @@ static Result address_info(sf_req *r) {
     return name_done(r, 0, 0, (uint32_t)o.used);
 }
 static Result name_info(sf_req *r) {   // an address as text: numbers, which a name that must exist (NI_NAMEREQD) is not
-    uint32_t flags = 0;
+    int32_t flags = 0;
     args(r, &flags, sizeof flags);
     sf_span from = sf_in(r, 0), host = sf_out(r, 0), port = sf_out(r, 1);
-    nx_addr address;
-    int32_t out[2] = {0, 0};
-    char text[32];
-    if (from.size < sizeof address || (host.size && flags & 4)) out[1] = AI_NONAME;
-    else {
-        memcpy(&address, from.p, sizeof address);
-        struct in_addr ip = {address.address};
-        if (host.size && (!inet_ntop(AF_INET, &ip, text, sizeof text) || sf_fill(host, text, strlen(text) + 1))) out[1] = AI_OVERFLOW;
-        snprintf(text, sizeof text, "%u", ntohs(address.port));
-        if (port.size && sf_fill(port, text, strlen(text) + 1)) out[1] = AI_OVERFLOW;
-    }
+    if (host.size) dm_guest_write_prepare(host.p, host.size);
+    if (port.size) dm_guest_write_prepare(port.p, port.size);
+    int32_t out[2] = {0, dm_net_nameinfo(from.p, from.size, (char *)host.p, host.size, (char *)port.p, port.size, flags)};
     if (r->cmd >= 10) { out[0] = out[1]; out[1] = 0; }
     return put(r, out, sizeof out);
 }

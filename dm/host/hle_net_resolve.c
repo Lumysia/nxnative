@@ -178,7 +178,10 @@ int dm_net_cancel(uint32_t id) {
 
 // ---------- GetHostByName ----------
 // The entry stays valid until the thread's next GetHostByName, as Horizon's does
+static __thread int t_herrno;
+int *dm_net_herrno(void) { return &t_herrno; }
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) {
+    t_herrno = dm_net_servers() ? 1 : 2;
     static __thread struct { nx_hostent entry; char name[NI_MAXHOST]; char *aliases[1], *addresses[RES_ADDRESSES + 1]; uint32_t data[RES_ADDRESSES]; } h;
     if (!name || strnlen(name, NI_MAXHOST) == NI_MAXHOST) { dm_sk_set_errno(NX_EINVAL); return NULL; }
     uint32_t addresses[RES_ADDRESSES]; size_t count = 0;
@@ -187,7 +190,29 @@ void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) {
     memset(&h, 0, sizeof h); snprintf(h.name, sizeof h.name, "%s", name);
     for (size_t i = 0; i < count; i++) { h.data[i] = addresses[i]; h.addresses[i] = (char *)&h.data[i]; }
     h.entry = (nx_hostent){h.name, h.aliases, 2, 4, h.addresses};
+    t_herrno = 0;
     return &h.entry;
+}
+
+// ---------- GetNameInfo ----------
+// An address as text. The host asks for no reverse records, so the host's name is its number, and a caller that takes only a name (NI_NAMEREQD) is told there is none
+int dm_net_nameinfo(const void *address, size_t length, char *host, size_t host_size, char *service, size_t service_size, int flags) {
+    enum { NEED_NAME = 4, TOO_SMALL = 14 };
+    nx_addr from; char text[32];
+    if (!address || length < sizeof from || (!host_size && !service_size)) return NX_EAI_NONAME;
+    memcpy(&from, address, sizeof from);
+    if (host && host_size) {
+        if (flags & NEED_NAME) return NX_EAI_NONAME;
+        struct in_addr ip = {from.address};
+        if (!inet_ntop(AF_INET, &ip, text, sizeof text) || strlen(text) >= host_size) return TOO_SMALL;
+        strcpy(host, text);
+    }
+    if (service && service_size) {
+        snprintf(text, sizeof text, "%u", ntohs(from.port));
+        if (strlen(text) >= service_size) return TOO_SMALL;
+        strcpy(service, text);
+    }
+    return 0;
 }
 
 // ---------- GetAddrInfo ----------

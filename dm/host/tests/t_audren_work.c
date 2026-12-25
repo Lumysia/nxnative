@@ -21,6 +21,7 @@ static void work_free(void *p) {
 #define posix_memalign work_alloc
 #define free work_free
 #include "../hle_audren.c"
+#include "sf_stubs.h"
 #undef posix_memalign
 #undef free
 

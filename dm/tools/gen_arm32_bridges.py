@@ -322,6 +322,9 @@ def main():
         '_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv',
         '_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRenderingEv',
         '_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm',
+        # These return the address of a host thread variable, which a 32-bit pointer cannot hold
+        '_ZN2nn6socket9GetHErrnoEv',
+        '_ZN2nn6socket9GetHErrorEv',
         # glslcCompile calls guest_sym("glslcCompile")
         'glslcCompile',
         # AddressSpaceAllocator hooks call back into 64-bit sdk_sym()

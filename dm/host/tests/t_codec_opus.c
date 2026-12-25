@@ -15,6 +15,13 @@ static int g_die_catch, g_died;
 #define die(...) do { if (g_die_catch) { g_died = 1; longjmp(g_die_jmp, 1); } abort(); } while (0)
 
 #include "../hle_codec.c"
+#include "../hle_sf.c"
+static int checks;
+#define CHECK(c, what) do { checks++; if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); abort(); } } while (0)
+#include "sf_request.h"
+uint32_t hle_new_event(uint32_t *write_end) { if (write_end) *write_end = 0; return 0; }
+int hle_signal_event_handle(uint32_t h) { (void)h; return 1; }
+void dm_guest_write_prepare(void *a, size_t n) { (void)a; (void)n; }
 
 static struct { const void *k; void *v; } g_om[16];
 void *objmap_get(const void *k) { for (int i = 0; i < 16; i++) if (g_om[i].k == k) return g_om[i].v; return NULL; }
@@ -42,6 +49,34 @@ static int must_die(int (*fn)(void *, size_t *, int *, int16_t *, size_t, const 
     return g_died;
 }
 
+// hwopus by name: the sizes, the decoded samples and the service's errors
+static void by_name(const uint8_t *stereo, size_t stereo_size, const uint8_t *mono, size_t mono_size) {
+    CHECK(check_tables() == 1, "hwopus has a table");
+    uint32_t h = open_service("hwopus");
+    CHECK((uint32_t)ask_(h, 1, IN(48000, 2), NONE, NONE).w[0] == h_codec_HwOpusWorkSize(48000, 2, 0) && ask_(h, 5, IN(48000, 2, 1, 0), NONE, NONE).w[0] > 0, "GetWorkBufferSize");
+    CHECK(ask_(h, 1, IN(44100, 2), NONE, NONE).result == 0x7d26f && ask_(h, 0, IN(48000, 3, 0, 0), NONE, NONE).result == 0x7d46f, "a bad rate or channel count");
+    uint32_t d = ask_(h, 0, IN(48000, 2, 0x10000, 0), NONE, NONE).move;
+    static int16_t pcm[960 * 6];
+    answer r = ask_(d, 8, IN(1), BUFS({(void *)(uintptr_t)stereo, stereo_size}), BUFS({pcm, sizeof pcm}));
+    CHECK(d && !r.result && (size_t)r.w[0] == stereo_size && r.w[1] == 960, "DecodeInterleaved");
+    CHECK(ask_(d, 0, NONE, BUFS({(void *)(uintptr_t)stereo, stereo_size}), BUFS({pcm, 4})).result == 0x66f, "too little room");
+    uint8_t cut[16] = {0, 0, 0, 100}, broken[10] = {0, 0, 0, 2, 0, 0, 0, 0, 0xff, 0x00};
+    CHECK(ask_(d, 4, NONE, BUFS({cut, sizeof cut}), BUFS({pcm, sizeof pcm})).result == 0x66f, "a packet cut short");
+    CHECK(ask_(d, 4, NONE, BUFS({broken, sizeof broken}), BUFS({pcm, sizeof pcm})).result == 0x10a6f, "a broken packet");
+    h_sf_Close(d);
+    struct { int32_t rate, channels, streams, stereo, large, pad; uint8_t map[0x100]; } ex = {48000, 1, 1, 0, 1, 0, {0}};
+    struct { int32_t rate, channels, streams, stereo; uint8_t map[0x100]; } old = {48000, 1, 1, 0, {0}};
+    CHECK(ask_(h, 3, NONE, BUFS({&old, sizeof old}), NONE).w[0] > 0 && ask_(h, 9, NONE, BUFS({&ex, sizeof ex}), NONE).w[0] > 0, "the sizes for several streams");
+    for (int newer = 0; newer < 2; newer++) {
+        d = newer ? ask_(h, 6, IN(0x10000, 0), BUFS({&ex, sizeof ex}), NONE).move : ask_(h, 2, IN(0x10000, 0), BUFS({&old, sizeof old}), NONE).move;
+        r = ask_(d, 9, IN(0), BUFS({(void *)(uintptr_t)mono, mono_size}), BUFS({pcm, sizeof pcm}));
+        CHECK(d && !r.result && (size_t)r.w[0] == mono_size && r.w[1] == 960, "DecodeInterleavedForMultiStream");
+        h_sf_Close(d);
+    }
+    old.stereo = 2;
+    CHECK(ask_(h, 2, IN(0x10000, 0), BUFS({&old, sizeof old}), NONE).result == 0x7d06f, "more stereo streams than streams");
+    h_sf_Close(h);
+}
 int main(void) {
     // Valid 20 ms CELT stereo packet (TOC 0xfc = CELT FB 20 ms stereo, 1 frame) and 20 ms SILK WB mono packet (TOC 0x48 = SILK WB 20 ms mono, 1 frame).
     const uint8_t celt_stereo[] = {0xfc, 0xff, 0xfe};
@@ -49,6 +84,8 @@ int main(void) {
     uint8_t pkt_celt[8 + sizeof celt_stereo], pkt_silk[8 + sizeof silk_mono];
     pack_nn_opus(pkt_celt, celt_stereo, sizeof celt_stereo);
     pack_nn_opus(pkt_silk, silk_mono, sizeof silk_mono);
+
+    by_name(pkt_celt, sizeof pkt_celt, pkt_silk, sizeof pkt_silk);
 
     // 1. Single-stream C API: sizing, validation, decode, reset, error codes, finalize.
     size_t ws2 = h_codec_HwOpusWorkSize(48000, 2, 0);

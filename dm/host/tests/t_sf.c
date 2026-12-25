@@ -18,6 +18,17 @@ uint32_t hle_new_event(uint32_t *write_end) { events++; if (write_end) *write_en
 static const hle_readonly_shmem *shared;
 static uint32_t signalled;
 int hle_signal_event_handle(uint32_t h) { signalled = h; return 1; }
+uint32_t hle_new_bound_event(void *key) { (void)key; return hle_new_event(NULL); }
+void hle_drop_bound_event(void *key) { (void)key; }
+uint32_t hle_dup_readable_handle(uint32_t h) { return h; }
+void hle_close_event_handle(uint32_t h) { (void)h; }
+void hle_signal_system_event(void *key) { signalled = 0x1000 + *(uint32_t *)key % 0x1000 + 0x1000; }
+static uint8_t transfer[0x20];
+int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
+    if (handle != 0x3001) return 0;
+    *memory = (hle_transfer_memory){ .address = (uintptr_t)transfer, .size = sizeof transfer };
+    return 1;
+}
 static uint64_t identity;
 uint64_t dm_account_identity(void) { return identity; }
 uint64_t dm_desired_language(void) { uint64_t v = 0; memcpy(&v, "en-US", 5); return v; }
@@ -27,7 +38,13 @@ int dm_region_code(void) { return 1; }
 int dm_opmode(void) { return 1; }
 uint64_t guest_ticks(void) { return 19200000; }
 void *guest_sym(const char *name) { (void)name; return NULL; }
-void dm_host_shutdown(const char *why) { (void)why; }
+static int shutdowns;
+void dm_host_shutdown(const char *why) { (void)why; shutdowns++; }
+static struct { int calls, how; uint64_t index; uint8_t param[4]; size_t n; } started;   // hle_oe.c's ways to end this program and start one; here they return
+static void started_as(int how, uint64_t index, const void *param, size_t n) { started.calls++; started.how = how; started.index = index; started.n = n; memcpy(started.param, param, n < 4 ? n : 4); }
+void dm_oe_execute(int index, const void *param, size_t n) { started_as(1, (uint64_t)index, param, n); }
+void dm_oe_restart(const void *param, size_t n) { started_as(2, 0, param, n); }
+void dm_oe_relaunch(void) { started_as(3, 0, "", 0); }
 uint32_t hle_new_readonly_shmem(const hle_readonly_shmem *memory) { shared = memory; return 0x2001; }
 static uint8_t irs_work[2][0x13000];
 static uint8_t jcms_work[0x4000];
@@ -412,7 +429,65 @@ static Result object_request(uint32_t h, uint32_t id, unsigned cmd, void *recv, 
     *out = m + cm + 8;   // past the domain's header and SFCO
     return m[cm + 4] == 0x4f434653 ? m[cm + 6] : RES_FAIL;
 }
+// A request on an object with arguments, a buffer the service reads (send) or fills, and another object of the domain, which follows the raw data
+static Result object_call(uint32_t h, uint32_t id, unsigned cmd, const void *in, size_t n, void *buf, uint32_t size, int send, uint32_t object, uint32_t **out) {
+    static uint32_t m[0x40];
+    memset(m, 0, sizeof m);
+    unsigned nbuf = buf ? 1 : 0;
+    m[0] = 4 | (nbuf << (send ? 20 : 24)); m[1] = 20;
+    if (buf) { uint64_t a = (uint64_t)(uintptr_t)buf; m[2] = size; m[3] = (uint32_t)a; m[4] = (uint32_t)(a >> 32 & 0xf) << 28 | (uint32_t)(a >> 36 & 7) << 2; }
+    uint32_t *d = m + (buf ? 8 : 4);
+    d[0] = 1 | (object ? 1u << 8 : 0) | (uint32_t)(16 + n) << 16; d[1] = id;
+    d[4] = 0x49434653; d[6] = cmd;
+    if (n) memcpy(d + 8, in, n);
+    if (object) memcpy((uint8_t *)(d + 8) + n, &object, 4);
+    if (h_sf_Send(h, m, sizeof m) != RES_OK) return RES_FAIL;
+    size_t cm = 4;
+    if (m[1] >> 31) cm = m[2] >> 1 & 15 && m[2] >> 5 & 15 ? 8 : 4;
+    *out = m + cm + 8;
+    return m[cm + 4] == 0x4f434653 ? m[cm + 6] : RES_FAIL;
+}
 #include "sf_table_check.h"
+// What appletOE gives an application that starts a library applet or another program itself: objects 2 the proxy, 3 the applet creator, 4 its own functions
+static void am_checks(void) {
+    uint32_t h = 0, creator = 0, *out = NULL;
+    CHECK(h_sf_Connect(&h, "appletOE") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK && object_request(h, 1, 0, NULL, 0, &out) == RES_OK, "appletOE's proxy");
+    CHECK(object_request(h, 2, 11, NULL, 0, &out) == RES_OK && out[0] == 3 && object_request(h, 2, 20, NULL, 0, &out) == RES_OK && out[0] == 4, "the applet creator and the application's functions");
+
+    int64_t size = 8, at = 0; char text[8] = "param", back[8] = {0};
+    CHECK(object_call(h, 3, 10, &size, 8, NULL, 0, 0, 0, &out) == RES_OK && out[0] == 5, "CreateStorage");
+    CHECK(object_request(h, 5, 0, NULL, 0, &out) == RES_OK && out[0] == 6 && object_request(h, 5, 1, NULL, 0, &out) == AM_BAD_RANGE, "a storage of memory opens as data, not as a handle");
+    CHECK(object_request(h, 6, 0, NULL, 0, &out) == RES_OK && out[0] == 8, "its size");
+    CHECK(object_call(h, 6, 10, &at, 8, text, 8, 1, 0, &out) == RES_OK && object_call(h, 6, 11, &at, 8, back, 8, 0, 0, &out) == RES_OK && !strcmp(back, "param"), "what is written is read back");
+    at = 1; CHECK(object_call(h, 6, 10, &at, 8, text, 8, 1, 0, &out) == AM_BAD_RANGE, "a write past the end is refused");
+    at = -1; CHECK(object_call(h, 6, 11, &at, 8, back, 1, 0, 0, &out) == AM_BAD_RANGE, "so is a negative offset");
+    size = -1; CHECK(object_call(h, 3, 10, &size, 8, NULL, 0, 0, 0, &out) == AM_BAD_RANGE, "and a negative size");
+
+    // A library applet: it takes its arguments, and starting it ends it as canceled
+    uint32_t applet[2] = {0x11, 0}; signalled = 0;
+    CHECK(object_call(h, 3, 0, applet, 8, NULL, 0, 0, 0, &out) == RES_OK && out[0] == 7, "CreateLibraryApplet");
+    CHECK(object_request(h, 7, 1, NULL, 0, &out) == RES_OK && !*(uint8_t *)out && !signalled, "it has not ended before it starts");
+    CHECK(object_call(h, 7, 100, NULL, 0, NULL, 0, 0, 5, &out) == RES_OK, "PushInData takes a storage");
+    CHECK(object_request(h, 7, 0, NULL, 0, &out) == RES_OK && object_request(h, 7, 10, NULL, 0, &out) == RES_OK && signalled == 0x2000u + (unsigned)events, "Start signals its state event");
+    CHECK(object_request(h, 7, 1, NULL, 0, &out) == RES_OK && *(uint8_t *)out == 1 && object_request(h, 7, 30, NULL, 0, &out) == AM_CANCELED, "it has ended, canceled by the player");
+    CHECK(object_request(h, 7, 101, NULL, 0, &out) == AM_NO_DATA, "and gives no data back");
+
+    // Another program: the channel's storage is what it is given
+    struct { uint32_t kind, pad; uint64_t value; } program = {0, 0, 2};
+    CHECK(object_call(h, 4, 122, NULL, 0, NULL, 0, 0, 5, &out) == RES_OK, "UnpopToUserChannel");
+    CHECK(object_call(h, 4, 122, NULL, 0, NULL, 0, 0, 7, &out) == AM_BAD_RANGE && object_request(h, 4, 122, NULL, 0, &out) == AM_BAD_RANGE, "takes a storage only");
+    object_call(h, 4, 120, &program, sizeof program, NULL, 0, 0, 0, &out);
+    CHECK(started.calls == 1 && started.how == 1 && started.index == 2 && started.n == 8 && !memcmp(started.param, "para", 4), "ExecuteProgram starts program 2 with it");
+    CHECK(object_request(h, 4, 121, NULL, 0, &out) == RES_OK, "ClearUserChannel");
+    program.kind = 2; object_call(h, 4, 120, &program, sizeof program, NULL, 0, 0, 0, &out);
+    CHECK(started.calls == 2 && started.how == 2 && started.n == 0, "a restart, with nothing left to give");
+    program.kind = 1; CHECK(object_call(h, 4, 120, &program, sizeof program, NULL, 0, 0, 0, &out) == RES_FAIL && started.calls == 2, "a program the host cannot start is refused");
+    uint64_t other = 0x0100000000001234; int ended = shutdowns;
+    CHECK(object_call(h, 4, 12, &other, 8, NULL, 0, 0, 0, &out) == RES_OK && started.calls == 2 && shutdowns == ended + 1, "another application ends this one");
+    other = 0; object_call(h, 4, 12, &other, 8, NULL, 0, 0, 0, &out);
+    CHECK(started.calls == 3 && started.how == 3, "no ID is this one again");
+    h_sf_Close(h);
+}
 static void app_service_checks(uint32_t *m) {
     unsigned long n; const sf_service_ent *reg = sf_registered(&n); unsigned tables = 0;
     for (unsigned long k = 0; k < n; k++) {
@@ -480,6 +555,8 @@ static void app_service_checks(uint32_t *m) {
     CHECK(object_request(h, 4, 1, NULL, 0, &out) == AM_NO_DATA && object_request(h, 4, 40, NULL, 0, &out) == RES_OK && *(uint8_t *)out == 1, "no launch parameter, and the game is running");
     CHECK(object_request(h, 4, 123, NULL, 0, &out) == RES_OK && out[0] == UINT32_MAX, "no program ran before this one");
     h_sf_Close(h);
+
+    am_checks();
 
     // An operation that is over when it starts: its event is signalled and its result says why
     CHECK(h_sf_Connect(&h, "bcat:u") == RES_OK && h_sf_ToDomain(&creator, h) == RES_OK, "bcat:u converts to a domain");

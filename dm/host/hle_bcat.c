@@ -124,7 +124,7 @@ static Result bcat_dir_open(void *self, const char *name, size_t len) {
     return bcat_open_set(g_bcat_dirs, self, path) ? RES_OK : RES_FAIL;
 }
 
-HLE_FORCE("_ZN2nn4bcat10InitializeEv", "data delivery init (connects to the bcat service); the host has none, no-op", void, h_bcat_Init, void) {}
+HLE_FORCE("_ZN2nn4bcat10InitializeEv", "data delivery init: the SDK's own client to bcat:u", void, h_bcat_Init, void) { dm_sdk_open("_ZN2nn4bcat10InitializeEv"); }
 HLE_FORCE("_ZN2nn4bcat25MountDeliveryCacheStorageEv", "mount delivery cache: the player's copy if any, else empty in a room; fails offline without a copy", Result, h_bcat_Mount, void) {
     char root[PATH_MAX];
     if (!dm_online_enabled() && !bcat_root(root, sizeof root)) return RES_FAIL;

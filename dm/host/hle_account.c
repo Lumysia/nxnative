@@ -63,7 +63,7 @@ static Result open_user(UserHandle *h, const Uid *uid) {
     h->v[0] = uid->v[0]; h->v[1] = uid->v[1]; h->v[2] = s->token; g_last_user = i;
     pthread_mutex_unlock(&g_account_lock); return RES_OK;
 }
-HLE_FORCE("_ZN2nn7account10InitializeEv", "connects to the local account service", void, h_acc_Init, void) { (void)dm_account_users(); }
+HLE_FORCE("_ZN2nn7account10InitializeEv", "connects to the local account service, and the SDK's own client to acc:u0", void, h_acc_Init, void) { (void)dm_account_users(); dm_sdk_open("_ZN2nn7account10InitializeEv"); }
 HLE_FORCE("_ZN2nn7account13ListOpenUsersEPiPNS0_3UidEi", "only users with a live account session", Result, h_acc_ListOpen, int *n, Uid *out, int max) {
     pthread_mutex_lock(&g_account_lock); *n = list_users(out, max, opened_users()); pthread_mutex_unlock(&g_account_lock); return RES_OK;
 }

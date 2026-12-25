@@ -69,7 +69,8 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (or `sfdnsres`, `nifm:u`, `ssl`, `bsdcfg`), then an abort with `Result=0xe15` or a network library that never starts.
 - **Cause:** middleware can speak to these services directly, or through a copy of the SDK's client the host does not know, so taking over `nn::socket`, `nn::nifm` and `nn::ssl` by function name misses them.
 - **Fix:** `hle_net_sv.c` answers the services from command tables, on the same sockets, resolver, TLS connections and connection state as the functions, so both ways share descriptors. Offline, `nifm:u` refuses a request with "no internet connection", names do not resolve and TLS connections are not made. The service's errors are always Linux numbers, though the offline function hooks give a few as BSD ones. What only system software may do (`bsd:s`, `ssl:s`, device sockets) is refused.
-- **Check:** `t_net_sv`, and `t_net_sv --lan` on real loopback sockets. Not run in a game yet.
+- **The resolver's other functions:** `nn::socket`'s lookups with resolver options, `GetHostByAddr`, `GetNameInfo` and `GetHErrno` belong to a client the host's `Initialize` never opens, so they are taken over too (`hle_net.c`, `hle_offline.c`). The host asks for no reverse records: an address has no name, and `GetNameInfo` writes numbers.
+- **Check:** `t_net_sv`, `t_net_resolve`, and `t_net_sv --lan` on real loopback sockets. Not run in a game yet.
 - **Found on:** no game; from the services' command lists on Switchbrew.
 
 ### Account, time, add-on content, font and module services opened by name
@@ -79,6 +80,42 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** each service answers from a command table beside its functions (`hle_account.c`, `hle_time.c`, `hle_misc.c`, `hle_sdk16.c`, `hle_ro.c`) and from the same state: the signed-in user, the clocks, the installed add-on content, the shared fonts and the module loader. `time:u` and `pl:u` also hand out their shared memory. The time service's is 4 KB, less than a host page, so `MapSharedMemory` takes the host page around it whole. What only Nintendo's servers have (add-on content for sale, an account's network token) is refused with the service's own error, and so is setting a system clock.
 - **Check:** `t_core_sv`, `t_account`, `t_pctl` (add-on content), `t_shared_font`, `t_nro`, and `t_svc_memory` for the 4 KB mapping. Not run in a game yet.
 - **Found on:** no game; from the services' command lists on Switchbrew.
+
+### Audio services opened by name
+
+- **Symptom:** `[RED] sf: the game connects to service audout:u itself, which the host does not serve` (or `audin:u`, `hwopus`, `aud:u`), then an abort with `Result=0xe15` or a game without sound. Or a client that asks `audren:u` for its device service and gets no session, no device or silence.
+- **Cause:** as for the [network services](#network-services-opened-by-name). `audren:u` was served for its renderer only: its device service answered every query with zeros, and `GetAudioDeviceServiceWithRevisionInfo` (command 4) succeeded without a session.
+- **Fix:** `hle_audio_sv.c` answers `audout:u` and `audin:u` on the outputs and inputs behind `nn::audio::AudioOut` and `AudioIn`: a buffer comes as its 40-byte descriptor and a tag, and the tag goes back once it is played or filled. `aud:u` hands out the same managers. `hwopus` (`hle_codec.c`) decodes on the host's libopus. The device service of `audren:u` gives the output's name, volume, channels and change events. An input's gain is remembered, not applied. A renderer the client runs itself (`OpenAudioRendererForManualExecution`) is refused.
+- **Check:** `t_audio_sv`, `t_codec_opus`, `t_audren_sv`. Not run in a game yet. `auddmg:u` and `audsmx:u` (Switch 2) stay refused: what their commands take is not public, and the SDK's functions over them are taken over instead.
+- **Found on:** no game; from the services' command lists on Switchbrew.
+
+### Local wireless, display and driver services opened by name
+
+- **Symptom:** `[RED] sf: the game connects to service ldn:u itself, which the host does not serve` (or `lp2p:app`, `vi:u`, `nvdrv`, `miiimg`), then an abort with `Result=0xe15`.
+- **Cause:** as for the [network services](#network-services-opened-by-name). `lp2p:app` (the console as an access point for a game's own accessory, such as a remote-controlled kart) has no SDK library to take over: its client is part of the game.
+- **Fix:**
+  - `ldn:u` (`hle_ldn.c`): the same room as the `nn::ldn` functions, or "wireless is off" (0x2ecb) without local play. The radio's own settings are taken without effect. Action frames (commands 500 to 503) fail with a red line: the LAN protocol has nothing for them.
+  - `lp2p:app` (`hle_lp2p_sv.c`): the group is created, named and described as on the console, and no accessory is ever near. The group's address is the loopback one. The results of its refusals are `ldn`'s, since the service's own are not documented.
+  - `vi:u` (`hle_vi_sv.c`): the display, its size, its vsync event and a layer. Pictures reach the screen through NVN, Vulkan or OpenGL only: the layer's buffer queue refuses with 0x272 and a red line (`vi:u: the game queues its own buffers to the display`).
+  - `nvdrv` (`hle_nvdrv.c`): the service answers and no device opens, [as for the SDK's own calls](movies.md#the-sdks-hardware-decoder-opens-nvdrv).
+  - `miiimg` (`hle_mii.c`): no stored Mii picture.
+- **Check:** `t_device_sv`, `t_ldn`. Not run in a game yet. `chat:u`, `cam:u` and `stpl:u` (Switch 2) stay refused by name: the public lists number their commands without saying what they do, and the SDK's functions over them are taken over instead. So does `jit:u`, whose plugin the host loads itself (`hle_jit.c`).
+- **Found on:** no game; from the services' command lists on Switchbrew.
+
+### The SDK's own clients
+
+- **Symptom:** a null pointer read inside `nnSdk` a few instructions into a function of `nn::ldn`, `nn::nifm`, `nn::account`, `nn::aoc` or `nn::bcat` that the host does not take over: the radio's transmit power and channel, action frames, an older `Connect` overload, a network request's extra options, an account's image.
+- **Cause:** the host takes over the module's `Initialize`, so the SDK's own client was never opened, and every function of the module the host does not take over reads that client. Which functions a module has differs from one SDK version to the next, so taking the rest over one by one never ends.
+- **Fix:** the take-over of `Initialize` calls the SDK's own as well (`dm_sdk_open` / `dm_sdk_own` in `hle.h`, over `guest_sym`). It opens the module's service by name, which the host answers from a command table, and the functions left to the SDK then ask the host for each thing they do. `nn::ldn::Finalize` closes that client too. The 32-bit games keep the take-overs alone.
+- **Check:** `t_ldn` (the client opens and closes with the take-over, and is refused outside a room). Running the exported functions of these modules from six SDK builds, old and new, in an emulator, over the host's real answers: every `Initialize` opens its client, and the null pointers left belong to system-only functions (`ldn:m`, a network error applet that was never started). Five games, SDK 4.4 to 20.5, start headless on the Mac and run for 50 seconds or more with these clients open and no red line from a service. They ran without their shaders, so nothing was drawn, and local wireless was not played.
+- **Found on:** no game; from the functions the SDK builds export against those the host takes over.
+
+### A game that starts a system applet or another program through am
+
+- **Symptom:** `[RED] sf: am:applets: unknown command 0`, `3` or `10`, or `am:app: unknown command 12`, `120` or `122`, then an abort: a game, or a function of the SDK the host does not take over, that uses `appletOE`'s objects itself.
+- **Fix:** `hle_am_sv.c`. Storages (`CreateStorage`, `CreateTransferMemoryStorage`, `CreateHandleStorage`) hold what they are given. A library applet of any ID opens, takes its arguments, and ends as soon as it starts, as if the player had closed it: a red line names its ID (`the game starts library applet 0x11 itself`). The applets the host has (the keyboard, the web pages, the user selection, the error screen) are taken over at their own functions and do not come here. `ExecuteProgram` and a request for this application again go the way of `nn::oe`'s. Another application's ID ends this one, as on the console, with a red line, since the host runs one title. A domain request may carry other objects, which a table reads in `sf_req.in_objects`.
+- **Check:** `t_sf`. Not run in a game yet.
+- **Found on:** no game; from the command lists on Switchbrew.
 
 ### Applet manager interfaces opened on first use
 

@@ -64,6 +64,10 @@ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", "name resolution:
     if (dm_net_enabled()) return dm_net_getaddrinfo(h, s, hint, res, DM_NET_AI_SDK4);
     if (res) *res = NULL; return SK_EAI_FAIL;
 }
+HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_PKNS0_14ResolverOptionEm", "name resolution with resolver options (ignored), as the call without them", int, h_sk_Gai2Opt,
+          const char *h, const char *s, const void *hint, void **res, const void *o, unsigned long c) {
+    (void)o; (void)c; return h_sk_Gai2(h, s, hint, res);
+}
 HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", "pairs with GetAddrInfo", void, h_sk_FreeAi2, void *ai) { if (dm_net_enabled()) dm_net_freeaddrinfo(ai); }
 HLE_FORCE("_ZN2nn6socket11GAIStrErrorENS0_7AiErrnoE", "resolver error text", const char *, h_sk_GaiStr, int e) { return dm_net_enabled() ? dm_net_gai_strerror(e) : "network unavailable"; }
 // SDK 11's overloads with plain sockaddr / int arguments (Big Brain Academy: Brain vs. Brain, through Pia)

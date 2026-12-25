@@ -411,14 +411,16 @@ static void oe_start(int index, const void *param, size_t n, enum oe_start_kind 
     for (;;) pause();   // another thread is ending the host
 }
 void dm_oe_execute(int index, const void *param, size_t n) { oe_start(index, param, n, OE_EXECUTE); }
+void dm_oe_restart(const void *param, size_t n) { oe_start((int)(DM_GAME_PROGRAM_ID & 0xfff), param, n, OE_RESTART); }
+void dm_oe_relaunch(void) { oe_start(0, NULL, 0, OE_RELAUNCH); }
 HLE_FORCE("_ZN2nn2oe14ExecuteProgramEiPKvm", "end this program and start another of the application (DM_PROGRAMS on the Mac); never returns", void, h_oe_ExecProgram, int index, const void *param, size_t n) { dm_oe_execute(index, param, n); }
 // DELTARUNE launches its chapters by restarting the current program with a command line.
 HLE_FORCE("_ZN2nn2oe14RestartProgramEPKvm", "restart the current program with its launch parameter; never returns", void, h_oe_RestartProgram, const void *param, size_t n) {
-    oe_start((int)(DM_GAME_PROGRAM_ID & 0xfff), param, n, OE_RESTART);
+    dm_oe_restart(param, n);
 }
 // Super Smash Bros. Ultimate 13.0.5 calls it after Options > Language > Yes ("the software will restart"), once the new language is saved. The SDK asks the am application proxy, which the
 // host never opens: applet::RequestToLaunchApplication read through the null proxy (sdk+0x804c8, SIGSEGV at address 0)
-HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, OE_RELAUNCH); }
+HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { dm_oe_relaunch(); }
 // The SDK 3 entry point transfers a work buffer to the am capture applet. The host has no system recorder or application proxy, so leave the caller's buffer alone.
 HLE_FORCE("_ZN2nn2oe23EnableGamePlayRecordingEPvm", "start system video recording with a work buffer; the host has no system recording", void, h_oe_EnableGameplayRec, void *work, size_t size) { (void)work; (void)size; }
 HLE_FORCE("_ZN2nn2oe16DisableRecordingEv", "video recording switch; the host has no system recording", void, h_oe_DisableRec, void) {}

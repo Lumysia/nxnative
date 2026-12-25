@@ -5,6 +5,7 @@
 #include "dm.h"
 #include "registration.h"
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <unistd.h>
 
@@ -36,6 +37,7 @@ typedef uint32_t Result;   // nn::Result: w0, 0 = success
 #define RES_OK 0u
 #define RES_FAIL 0x2A2u      // Generic failure (cut features such as networking uniformly return this)
 enum { DM_APPLET_RESOURCE_USER_ID = 0x80 };   // identity of the game's applet in the single-process host
+enum { DM_VI_LAYER_ID = 1 };                  // its one layer, as am and vi:u name it to a client of their own
 
 // Guest address → host object side table
 void *objmap_get(const void *guest);
@@ -102,6 +104,15 @@ typedef struct { const char *name; void *fn; const char *why; const char *to; } 
 // writes there. The host's entry (hle_bigstack.c) replaces it at link time
 __attribute__((weak, naked, visibility("hidden"))) void dm_bigstack_enter(void) { __asm__ volatile("br x16"); }
 __attribute__((weak, naked, visibility("hidden"))) void dm_bigstack_enter_n(void) { __asm__ volatile("br x16"); }
+// The SDK's own definition of a function the host takes over (loader.c), NULL when there is none to call: no loaded module has it, or the game is a 32-bit one. A take-over of a module's
+// Initialize calls it when the host answers the module's service: the SDK then holds a client of its own, which the module's functions the host does not take over read instead of a null
+// pointer (services.md, "The SDK's own clients"). The weak one is for the same programs as above;
+// loader.c, which has the real one, leaves it out
+void *dm_sdk_own(const char *mangled);
+#ifndef DM_LOADER
+__attribute__((weak, visibility("hidden"))) void *dm_sdk_own(const char *mangled) { (void)mangled; return NULL; }
+#endif
+static inline void dm_sdk_open(const char *mangled) { void (*open)(void) = (void (*)(void))dm_sdk_own(mangled); if (open) open(); }
 // The game's call site inside a HLE_FORCE implementation: pass __builtin_return_address(0), which after a stack switch is the entry's own (hle_bigstack.c). The weak one is for the
 // same programs as above
 void *dm_bigstack_caller(void *ra);
@@ -114,6 +125,7 @@ typedef struct {
     unsigned cmd, object;                              // CMIF command; domain object (0 outside a domain)
     const uint8_t *in; size_t in_len;                  // raw input data
     uint32_t copy[4], move[4]; unsigned ncopy, nmove;  // handles the client sent
+    void *in_objects[2];                               // the state of the objects it sent (sf_state_session's, in a domain), NULL for any other
     struct { uint8_t *p; uint64_t size; } a[4], b[4], x[4], c[4]; unsigned na, nb, nx, nc;   // c: the receive list, what the service returns by pointer
     uint8_t out[0xc0]; size_t out_len;                 // raw output data (zeroed; out_len is how much of it the service wrote)
     uint32_t out_copy, out_copy2, out_move;            // handles for the client (0: none)
@@ -183,6 +195,28 @@ int dm_audio_route(void);             // cached route, initialized on the callin
 // In-process DeviceSink PCM: L R C LFE Ls Rs, followed by the stereo fold made before clamping/resampling.
 // Both representations stay queued together; a device route change selects one without losing the original mix.
 enum { DM_AUDIO_SINK_CHANNELS = 8 };
+// AudioOut and AudioIn for the audout:u and audin:u services (hle_audio.c, hle_audio_sv.c): g is four words the device is found by, filled at open with its sample rate, channels,
+// sample format and state; name and param as OpenAudioOut takes them; event a bound key (hle_new_bound_event). played and set_volume are an output's only
+typedef struct {
+    int (*list)(char *names, int n);
+    Result (*open)(void *g, void *event, const char *name, const uint8_t *param);
+    void (*close)(void *g);
+    Result (*start)(void *g);
+    void (*stop)(void *g);
+    bool (*flush)(void *g);
+    int (*state)(const void *g);
+    unsigned (*append)(void *g, aout_buf *b);
+    aout_buf *(*released)(void *g, int *more);
+    unsigned (*count)(const void *g);
+    uint64_t (*played)(const void *g);
+    void (*set_volume)(void *g, float volume);
+} hle_audio_ops;
+extern const hle_audio_ops hle_audio_out, hle_audio_in;
+uint32_t dm_audren_session(void);                  // hle_audren_sv.c: a session to audren:u, for aud:u to hand out
+void dm_audio_out_device_name(char name[0x100]);   // hle_audren.c: the output device, for audren:u's device service
+float dm_audio_device_volume(const float *set);    // its volume, after setting it when set is not NULL
+int dm_audio_device_autotune(int set);             // its volume auto-tune, after setting it when set is not negative
+uint32_t dm_audio_device_event(int input);         // a read end of the event signaled when the output (or input) devices change
 void *dm_pcmout_open_sink(void);
 void dm_audio_device_changed(void);   // signal the game's bound output-device notifications (hle_audren.c)
 void dm_audio_input_device_changed(void);   // signal the game's bound input-device notifications (hle_audren.c)

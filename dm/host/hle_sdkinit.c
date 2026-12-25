@@ -8,7 +8,7 @@ static void once(const char *what) { LOG("init takeover: %s (no-op)", what); }
 
 HLE_FORCE("nndiagStartup", "connect to the lm log service; the host prints diagnostic logs itself", void, h_nndiagStartup, void) { once("nndiagStartup"); }
 HLE_FORCE("_ZN2nn2oe10InitializeEv", "connect to the am/oe environment services; environment queries are wired one by one to host defaults", void, h_oe_Initialize, void) { once("oe::Initialize"); }
-HLE_FORCE("_ZN2nn3aoc10InitializeEv", "add-on content (DLC) service: no session opened (no service process); the owned list comes from the aoc interface in hle_misc.c (Reign of the Warlock, non-empty)", void, h_aoc_Initialize, void) { once("aoc::Initialize"); }
+HLE_FORCE("_ZN2nn3aoc10InitializeEv", "add-on content (DLC) service: the SDK's own client opens to aoc:u; the owned list comes from the aoc interface in hle_misc.c (Reign of the Warlock, non-empty)", void, h_aoc_Initialize, void) { once("aoc::Initialize"); dm_sdk_open("_ZN2nn3aoc10InitializeEv"); }
 HLE_FORCE("_ZN2nn3err26InitializeContextWriterApiEv", "connect to the err error context service; the host does not report", void, h_err_InitCtx, void) { once("err::InitializeContextWriterApi"); }
 HLE_FORCE("_ZN2nn2fs24InitializeForApplicationEv", "connect to the fsp-srv file service; the file interface goes to the host file system + RomFS", void, h_fs_InitApp, void) { once("fs::InitializeForApplication"); }
 HLE_FORCE("_ZN2nn4pctl10InitializeEv", "connect to the pctl parental controls service; single-player has no parental controls", void, h_pctl_Initialize, void) { once("pctl::Initialize"); }

@@ -67,6 +67,8 @@ int dm_net_getaddrinfo(const char *host, const char *service, const void *hints,
 void dm_net_freeaddrinfo(void *result);
 const char *dm_net_gai_strerror(int code);
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id);
+int *dm_net_herrno(void);   // the thread's h_errno: 0 after a lookup that answered, 1 host not found, 2 try again (no servers in this mode)
+int dm_net_nameinfo(const void *address, size_t length, char *host, size_t host_size, char *service, size_t service_size, int flags);   // GetNameInfo: numbers only; an EAI code
 uint32_t dm_net_request_cancel_handle(void);
 int dm_net_cancel(uint32_t id);
 // What those answers are made of, as nn::socket lays it out; numbers in network order where BSD has them so

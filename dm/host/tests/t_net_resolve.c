@@ -118,7 +118,15 @@ int main(void) {
     CHECK(h && h->addresses[0] && entry_address(h, 0) == 0 && !h->addresses[1], "offline wildcard address for bind");
     h = dm_net_gethostbyname("127.0.0.1", 0);
     CHECK(h && entry_address(h, 0) == 0x7f000001, "offline loopback address");
+    CHECK(*dm_net_herrno() == 0, "a lookup that answers clears h_errno");
     t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN_OFFLINE, "offline hostname fails with ENETDOWN");
+    CHECK(*dm_net_herrno() == 2, "h_errno says to try again when there is no network");
+    const nx_addr from = {.len = 16, .family = 2, .port = htons(8080), .address = htonl(0xc0a80009)};
+    char host[16], port[8];
+    CHECK(dm_net_nameinfo(&from, sizeof from, host, sizeof host, port, sizeof port, 0) == 0 && !strcmp(host, "192.168.0.9") && !strcmp(port, "8080"), "an address and port as numbers");
+    CHECK(dm_net_nameinfo(&from, sizeof from, NULL, 0, port, sizeof port, 4) == 0 && dm_net_nameinfo(&from, sizeof from, host, sizeof host, NULL, 0, 4) == NX_EAI_NONAME, "a name that must exist does not");
+    CHECK(dm_net_nameinfo(&from, sizeof from, host, 11, NULL, 0, 0) == 14 && dm_net_nameinfo(&from, sizeof from, NULL, 0, port, 4, 0) == 14, "one byte short is refused");
+    CHECK(dm_net_nameinfo(&from, 8, host, sizeof host, NULL, 0, 0) == NX_EAI_NONAME && dm_net_nameinfo(NULL, 16, host, sizeof host, NULL, 0, 0) == NX_EAI_NONAME, "so is a short address, or none");
     CHECK(dm_net_getaddrinfo("127.0.0.1", NULL, NULL, &res, DM_NET_AI_MODERN) == NX_EAI_FAIL && !res, "offline GetAddrInfo fails with EAI_FAIL");
     CHECK(g_res_queue == NULL && g_start_count == 0, "offline creates no resolver queue or DNS query");
 
@@ -159,6 +167,9 @@ int main(void) {
     a = (lookup_arg){"missing.test", 0}; pthread_create(&t, NULL, lookup, &a);
     reply(wait_started(2), 0, kDNSServiceErr_NoSuchRecord, 0); pthread_join(t, NULL);
     CHECK(!a.found && a.error == 0, "no such record: NULL, errno untouched");
+    g_start_error = kDNSServiceErr_ServiceNotRunning;
+    CHECK(!dm_net_gethostbyname("gone.test", 0) && *dm_net_herrno() == 1, "h_errno says the host was not found when there is a network");
+    g_start_error = 0;
     a = (lookup_arg){"slow.test", 0}; pthread_create(&t, NULL, lookup, &a);
     reply(wait_started(3), 0, kDNSServiceErr_Timeout, 0); pthread_join(t, NULL);
     CHECK(!a.found && a.error == NX_ETIMEDOUT, "the system's timeout: ETIMEDOUT 110");
