@@ -3560,7 +3560,7 @@ def scan_mod_shaders(py, repo, roms, mains, mods, pkg, env, logs, inputs, g):
     """The shaders the RomFS mod folders hold, in a file beside pkg; None when they hold none. The split takes that file, not the folders, so a mod
     that changes no shader leaves the split and all it feeds as they are. A mod the readers cannot read is named and left out: the game's own shaders still build."""
     found, kf = pkg.with_name(pkg.name + '.mods.json'), pkg.with_name(pkg.name + '.mods.key')
-    key = fingerprint(*inputs, *(('stat', Path(folder)) for folder in mods), *split_profile_settings(g))
+    key = fingerprint(*inputs, ('files', [repo / 'dm/gfx/tools/mod_shaders.py']), *(('stat', Path(folder)) for folder in mods), *split_profile_settings(g))
     note = reused(kf, key) if found.is_file() else None
     if note is None:
         rmtree(kf); rmtree(found)
@@ -3568,7 +3568,7 @@ def scan_mod_shaders(py, repo, roms, mains, mods, pkg, env, logs, inputs, g):
         found.parent.mkdir(parents=True, exist_ok=True)
         log = logs / 'mod_shaders.log'
         lists = [json.dumps(list(map(str, paths))) for paths in (roms, mains, mods)]
-        if run([py, repo / 'dm/gfx/tools/shader_split.py', '--write-mod-shaders', found, *lists], log, env=env, fatal=False):
+        if run([py, repo / 'dm/gfx/tools/mod_shaders.py', '--write-mod-shaders', found, *lists], log, env=env, fatal=False):
             say(f'the mod folders could not be read for shaders, the build goes on without them (see {log})')
             return None
         note = re.findall(r'^mod shaders: .*$', log.read_text(errors='replace'), re.M)[-1]
@@ -3657,8 +3657,8 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         manifest.write_text(json.dumps([str(p) for p in play_files]))
         extra.append(str(manifest))
     flags = ['--json-paths'] + (['--sibling-roms', json.dumps(list(map(str, sib_roms)))] if sib_roms else [])
-    if mod_shaders: flags += ['--mod-shaders', mod_shaders]
-    run([py, repo / 'dm/gfx/tools/shader_split.py', *flags, json.dumps(list(map(str, roms))), json.dumps(list(map(str, mains))), tmp / 'pkg'] + [tmp / 'tables' / n for n in names + ('pso_pairs.tsv',)] + extra,
+    splitter = ['mod_shaders.py', '--mod-shaders', mod_shaders] if mod_shaders else ['shader_split.py']
+    run([py, repo / 'dm/gfx/tools' / splitter[0], *splitter[1:], *flags, json.dumps(list(map(str, roms))), json.dumps(list(map(str, mains))), tmp / 'pkg'] + [tmp / 'tables' / n for n in names + ('pso_pairs.tsv',)] + extra,
         logs / 'shader_split.log', env=dict(env, DM_SPLIT_REGISTERED_MAP=registered_map), on_line=counted)
     text = (logs / 'shader_split.log').read_text(errors='replace')
     m = re.search(r'shaders: (\d+) \(', text)

@@ -27,7 +27,6 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_mii_sysdata $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_users $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
 	$(B)/t_audio
@@ -61,11 +60,6 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_net_loopback
 	$(B)/t_net
 	$(B)/t_net --online
-	$(B)/t_core_sv
-	$(B)/t_audio_sv
-	$(B)/t_device_sv
-	$(B)/t_net_sv
-	$(B)/t_net_sv --lan
 	$(B)/t_net_resolve
 	$(B)/t_ldn
 	$(B)/t_lan_discovery
@@ -91,8 +85,6 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
 	$(B)/t_account
-	$(B)/t_account_online
-	$(B)/t_bcat
 	TMPDIR="$(abspath $(B))" $(B)/t_album $(QUIET)
 	$(B)/t_home_quit
 	$(B)/t_home_quit_mac
@@ -180,12 +172,12 @@ $(B)/t_audren_layout: t_audren_layout.c ../hle_audren.c ../hle.h ../dm.h $(GAME_
 .PHONY: audren-layout
 audren-layout: $(B)/t_audren_layout
 	$(B)/t_audren_layout
-$(B)/t_system_event: t_system_event.c sf_stubs.h ../sf_table.h ../hle_thread.c ../hle_sdk16.c ../hle_misc.c ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_system_event: t_system_event.c ../hle_thread.c ../hle_sdk16.c ../hle_misc.c ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_system_event.c ../hle_misc.c ../hle_bigstack.c
 .PHONY: system-event
 system-event: $(B)/t_system_event
 	$(B)/t_system_event
-$(B)/t_nro: t_nro.c sf_stubs.h ../sf_table.h ../loader.c ../hle_ro.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_nro: t_nro.c ../loader.c ../hle_ro.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_nro.c
 $(B)/t_jit_capture: t_jit_capture.c ../hle_jit.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_jit_capture.c
@@ -200,14 +192,6 @@ $(B)/t_cheats: t_cheats.c $(B)/t_cheats_os.o ../hle_cheats.c ../code_write.h ../
 .PHONY: cheats
 cheats: $(B)/t_cheats
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats
-# the value search and the front end's command line (hle_memscan.c, hle_control.c)
-run: $(B)/t_memscan
-$(B)/t_memscan: t_memscan.c ../hle_memscan.c ../hle_control.c ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_memscan.c
-	$(B)/t_memscan $(QUIET)
-.PHONY: memscan
-memscan: $(B)/t_memscan
-	$(B)/t_memscan
 # archive members of mod folders (hle_fs.c vf_open, arh1.h): synthetic ARH1 archives, overlays, cache bounds and lifetimes
 run: $(B)/t_fs_archive
 $(B)/t_fs_archive: t_fs_archive.c t_fs_stub.c ../hle_fs.c ../arh1.h ../hle_account_users.c ../account_users.h ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -263,29 +247,26 @@ $(B)/t_mii_sysdata: t_mii_sysdata.c ../hle_fs.c ../hle_account_users.c ../accoun
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_mii_sysdata.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c -lz
 $(B)/t_fs_case: t_fs_case.c ../hle_fs.c ../hle_account_users.c ../account_users.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_fs_case.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
-run: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_sync_users $(B)/t_save_store_locks $(B)/t_save_sync_apple
+run: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple
 $(B)/t_save_sync: t_save_sync.c t_fs_stub.c ../hle_fs.c ../hle_account_users.c ../account_users.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_save_sync.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
 $(B)/t_save_sync_metadata: t_save_sync_metadata.c ../save_sync.c ../save_sync.h | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. -o $@ t_save_sync_metadata.c
-$(B)/t_save_sync_users: t_save_sync_users.c ../save_sync.c ../save_sync.h | $(B)
-	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_sync_users.c
 $(B)/t_save_store_locks: t_save_store_locks.c ../save_sync.c ../save_sync.h | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_store_locks.c ../save_sync.c
 $(B)/t_save_sync_apple: t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m ../save_sync.h | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m -framework Foundation
 .PHONY: save-sync
-save-sync: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_sync_users $(B)/t_save_store_locks $(B)/t_save_sync_apple
+save-sync: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_users $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
 AUDIO_INPUT_STUB = ../audio_input.c audio_input_platform_stub.c
 AUDIO_INPUT_DEPS = $(AUDIO_INPUT_STUB) ../audio_input.h
 $(B)/t_audio: t_audio.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_audio.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
-$(B)/t_mii: t_mii.c ../hle_mii.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_mii: t_mii.c ../hle_mii.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_mii.c
 $(B)/t_output_stream: t_output_stream.c ../hle_audio.c $(AUDIO_INPUT_DEPS) ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_output_stream.c ../hle_bigstack.c $(AUDIO_INPUT_STUB) -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
@@ -312,8 +293,6 @@ $(B)/t_audio_input: t_audio_input.c ../audio_input.c ../audio_input.h | $(B)
 audio-input: $(B)/t_audio_input
 	$(B)/t_audio_input
 run: audio-input
-$(B)/t_audio_sv: t_audio_sv.c sf_request.h sf_table_check.h ../hle_audio.c ../hle_audio_sv.c ../hle_sf.c ../sf_table.h ../audio_input.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_audio_sv.c ../hle_bigstack.c ../audio_input.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 $(B)/t_audio_in: t_audio_in.c ../hle_audio.c ../audio_input.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_in.c ../hle_bigstack.c ../audio_input.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 .PHONY: audio-in
@@ -372,16 +351,11 @@ $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) | $
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
 $(B)/t_crash_diag: t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m t_dyld_cache.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m -framework Foundation -framework Metal
-run: session-events launch-screen
-.PHONY: launch-screen
+run: session-events
 .PHONY: session-events
-launch-screen: $(B)/t_launch_screen
-	$(B)/t_launch_screen
-$(B)/t_launch_screen: t_launch_screen.c ../hle_lifecycle.c ../front.h ../front_mac.m ../../ios/Sources/front_ios.m $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_launch_screen.c ../hle_lifecycle.c -Wl,-undefined,dynamic_lookup
 session-events: $(B)/t_session_events
 	TMPDIR="$(abspath $(B))" $(B)/t_session_events
-$(B)/t_session_events: t_session_events.c t_altstack_stub.c ../crash.c ../session_events.c ../session_events.h ../session_end.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_session_events: t_session_events.c t_altstack_stub.c ../crash.c ../session_events.c ../session_events.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_session_events.c t_altstack_stub.c ../crash.c ../session_events.c -framework CoreFoundation
 $(B)/t_memstat: t_memstat.m ../memstat.m t_dyld_cache.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_memstat.m ../memstat.m -framework Foundation -framework Metal
@@ -391,19 +365,12 @@ $(B)/t_net_eventfd: t_net_eventfd.c t_net_host_stub.c $(NET_SRC) | $(B)
 run: $(B)/t_net_loopback
 $(B)/t_net_loopback: t_net_loopback.c t_net_host_stub.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_loopback.c ../hle_net_backend.c ../hle_net_resolve.c t_net_host_stub.c
-# The network services by name: HIPC requests on the real socket code and a recorded TLS backend, offline and on the transport
-run: $(B)/t_core_sv $(B)/t_audio_sv
-$(B)/t_core_sv: t_core_sv.c sf_request.h sf_table_check.h ../hle_account.c ../hle_account_users.c ../account_users.h ../hle_time.c ../hle_bigstack.c ../hle_sf.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_core_sv.c ../hle_account_users.c ../hle_bigstack.c -framework CoreFoundation
-run: $(B)/t_net_sv
-$(B)/t_net_sv: t_net_sv.c sf_request.h sf_table_check.h ../hle_net_sv.c ../hle_sf.c ../sf_table.h ../ssl_backend.h ../online.h $(NET_SRC) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_sv.c ../hle_net_backend.c ../hle_net_resolve.c
 # Network mode (DM_NETWORK=lan / DM_NETWORK=online): the guest's sockets on real loopback host sockets
 run: $(B)/t_net
 $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net.c ../hle_net_backend.c ../hle_net_resolve.c
 run: $(B)/t_net_resolve
-$(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../online.h ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
 # Local TLS context setup in offline and LAN modes, plus TLS transport against a loopback server.
 run: ssl
@@ -416,21 +383,17 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
 run: $(B)/t_lan_discovery
 $(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
-# Local wireless, an accessory's group, the display and the graphics driver by name
-run: $(B)/t_device_sv
-$(B)/t_device_sv: t_device_sv.c sf_request.h sf_table_check.h ../hle_ldn.c ../hle_lp2p_sv.c ../hle_vi_sv.c ../hle_nvdrv.c ../hle_sf.c ../sf_table.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_device_sv.c
 run: $(B)/t_ldn
-$(B)/t_ldn: t_ldn.c sf_stubs.h ../sf_table.h ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
 
-$(B)/t_pctl: t_pctl.c sf_request.h sf_table_check.h ../hle_sf.c ../sf_table.h ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
-$(B)/t_sf: t_sf.c sf_table_check.h ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
-$(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../sf_table.h ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c
-$(B)/t_shared_font: t_shared_font.c sf_request.h sf_table_check.h ../hle_sf.c ../sf_table.h ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
 # nn::vi::ListFrameHistory: the SDK's FrameInfo, newest first, from the present queue's progress
 run: $(B)/t_vi_history
@@ -448,12 +411,12 @@ $(B)/t_stack_alloc: t_stack_alloc.c ../hle_stack_alloc.c ../hle_bigstack.c ../hl
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_stack_alloc.c ../hle_bigstack.c
 # nn::nfc answered without nfc:user (NFC disabled), beside the nfp no-tag answers
 run: $(B)/t_nfc
-$(B)/t_nfc: t_nfc.c sf_stubs.h ../sf_table.h ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_nfc: t_nfc.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_nfc.c
 .PHONY: nfc
 nfc: $(B)/t_nfc
 	TMPDIR="$(abspath $(B))" $(B)/t_nfc
-$(B)/t_language: t_language.c sf_stubs.h ../sf_table.h ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_language: t_language.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -fsanitize=address,undefined -I.. $(GINC) -o $@ t_language.c
 $(B)/t_motion: t_motion.c ../motion_fusion.h | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -o $@ t_motion.c -lm
@@ -464,19 +427,13 @@ run: $(B)/t_pad_apple
 $(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_pad_apple.m -framework Foundation -framework GameController
 run: $(B)/t_account
-$(B)/t_account: t_account.c sf_stubs.h ../sf_table.h ../hle_account.c ../hle_account_users.c ../account_users.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_account: t_account.c ../hle_account.c ../hle_account_users.c ../account_users.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_account.c ../hle_account_users.c ../hle_bigstack.c
-run: $(B)/t_account_online
-$(B)/t_account_online: t_account_online.c sf_stubs.h ../sf_table.h ../hle_account.c ../hle_account_users.c ../account_users.h ../online.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_account_online.c ../hle_account_users.c ../hle_bigstack.c
-run: $(B)/t_bcat
-$(B)/t_bcat: t_bcat.c ../hle_bcat.c ../online.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_bcat.c
 run: account-saves
 .PHONY: account-saves
 account-saves: $(B)/t_account_save
 	$(B)/t_account_save
-$(B)/t_account_save: t_account_save.c sf_stubs.h ../sf_table.h t_fs_stub.c ../hle_account.c ../hle_account_users.c ../account_users.h ../hle_fs.c ../hle_bigstack.c ../save_sync.c ../hle.h ../front.h $(GAME_H) | $(B)
+$(B)/t_account_save: t_account_save.c t_fs_stub.c ../hle_account.c ../hle_account_users.c ../account_users.h ../hle_fs.c ../hle_bigstack.c ../save_sync.c ../hle.h ../front.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_account_save.c t_fs_stub.c ../hle_account_users.c ../hle_bigstack.c ../save_sync.c
 run: $(B)/t_home_quit $(B)/t_home_quit_mac
 $(B)/t_home_quit: t_home_quit.c ../home_quit.h | $(B)
@@ -531,7 +488,7 @@ $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_haptics.c ../hle_haptics.c
 $(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_haptics_apple.m ../hle_haptics.c -framework Cocoa -framework GameController -framework CoreHaptics -framework IOKit
-$(B)/t_time: t_time.c sf_stubs.h ../sf_table.h ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_time: t_time.c ../hle_time.c ../hle_table.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_time.c ../hle_table.c -framework CoreFoundation
 $(B)/t_oe: t_oe.c ../hle_oe.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_oe.c
@@ -593,7 +550,7 @@ $(B)/t_movie_avc: t_movie_avc.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_a
 		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 $(B)/t_movie_vpx: t_movie_vpx.c ../hle_movie.c $(GAME_H) ../gen/vpx/libvpx.a | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function -Wno-tautological-compare $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ t_movie_vpx.c ../gen/vpx/libvpx.a -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
-$(B)/t_codec_opus: t_codec_opus.c sf_request.h sf_table_check.h ../hle_codec.c ../hle_sf.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) ../gen/opus/libopus.a | $(B)
+$(B)/t_codec_opus: t_codec_opus.c ../hle_codec.c ../hle.h ../dm.h $(GAME_H) ../gen/opus/libopus.a | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -I../../third_party/opus/include -o $@ t_codec_opus.c ../gen/opus/libopus.a
 $(B)/t_codec_video: t_codec_video.c movie_vt_data.h ../hle_codec_video.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_av1.c ../hle_movie_av1.h ../hle_movie_vt.h ../hle_movie_yuv.h $(GAME_H) ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -fsanitize=address,undefined $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/dav1d/include -I../../third_party/stb_vorbis -o $@ t_codec_video.c ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a \
@@ -792,45 +749,4 @@ coverage:
 	@$(call cov_export,$(B)/cov)
 # loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 $(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h
-
-run: run-vlan
-.PHONY: run-vlan
-run-vlan: $(B)/t_vlan
-	$(B)/t_vlan
-run: run-localplay
-.PHONY: run-localplay
-run-localplay: $(B)/t_localplay
-	$(B)/t_localplay
-$(B)/t_localplay: t_localplay.c ../hle_localplay.c ../localplay.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_localplay.c ../hle_localplay.c
-run: run-nettrace
-.PHONY: run-nettrace
-run-nettrace: $(B)/t_nettrace
-	$(B)/t_nettrace
-$(B)/t_nettrace: t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../localplay.h ../hle_bigstack.c ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../hle_bigstack.c
-$(B)/t_vlan: t_vlan.c ../hle_net_vlan.c ../net_vlan.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_vlan.c ../hle_net_vlan.c
-run: run-vlan-net
-.PHONY: run-vlan-net
-run-vlan-net: $(B)/t_vlan_net
-	$(B)/t_vlan_net
-$(B)/t_vlan_net: t_vlan_net.c ../hle_net_vlan.c ../net_vlan.h $(NET_SRC) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_vlan_net.c ../hle_net_backend.c ../hle_net_vlan.c ../hle_net_resolve.c
-run: run-device-uid
-.PHONY: run-device-uid
-run-device-uid: $(B)/t_device_uid
-	$(B)/t_device_uid
-$(B)/t_device_uid: t_device_uid.c ../hle_account_users.c ../account_users.h | $(B)
-	$(CLANG) -O1 -g -Wall -Werror $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. -o $@ t_device_uid.c ../hle_account_users.c
-
-run: run-online
-.PHONY: run-online
-run-online: $(B)/t_online
-	$(B)/t_online
-$(B)/t_online: t_online.c ../hle_online.c ../online.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_online.c
-run: $(B)/t_save_store_end
-	TMPDIR="$(abspath $(B))" $(B)/t_save_store_end $(QUIET)
-$(B)/t_save_store_end: t_save_store_end.c ../save_sync.c ../save_sync.h ../session_end.h | $(B)
-	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_store_end.c ../save_sync.c
+include fork.mk

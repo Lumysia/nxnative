@@ -27,7 +27,7 @@ class ModShaders(unittest.TestCase):
         path = self.root / folder / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
 
     def tool(self, *args):
-        done = subprocess.run([sys.executable, REPO / 'dm/gfx/tools/shader_split.py', *args], env=self.env, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, REPO / 'dm/gfx/tools' / ('mod_shaders.py' if 'mod-shaders' in str(args[0]) else 'shader_split.py'), *args], env=self.env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done.stdout
 
