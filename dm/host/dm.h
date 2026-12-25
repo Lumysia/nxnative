@@ -277,6 +277,8 @@ void hle_signal_system_event(void *g);   // hle_thread.c: signal a service-layer
 void hle_bind_system_event(void *g, int autoclear);   // On a guest thread, bind a guest SystemEvent to a kernel event
 void hle_destroy_system_event(void *g);   // On a guest thread, destroy a bound guest SystemEvent through nn::os::DestroySystemEvent
 void hle_clear_system_event(void *g);    // hle_thread.c: clear a bound service-layer SystemEvent (any thread)
+uint32_t hle_new_bound_event(void *key);   // hle_thread.c: a new kernel event's read end; its write end is bound to key, which the calls here then take as a SystemEvent
+void hle_drop_bound_event(void *key);       // Close that write end (the read end stays its owner's)
 int hle_signal_bound_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent only if it is bound (any thread); 0 when it is not
 uint64_t hle_system_event_binding(void *g);   // Opaque lifetime ID of a binding, 0 if unbound; a rebind gets a new ID even if its address and handle are reused
 int hle_signal_system_event_binding(uint64_t binding);   // Signal only this binding lifetime (any thread); 0 after its write handle closes

@@ -5,6 +5,7 @@
 #include "dm.h"
 #include "registration.h"
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <unistd.h>
 
@@ -183,6 +184,28 @@ int dm_audio_route(void);             // cached route, initialized on the callin
 // In-process DeviceSink PCM: L R C LFE Ls Rs, followed by the stereo fold made before clamping/resampling.
 // Both representations stay queued together; a device route change selects one without losing the original mix.
 enum { DM_AUDIO_SINK_CHANNELS = 8 };
+// AudioOut and AudioIn for the audout:u and audin:u services (hle_audio.c, hle_audio_sv.c): g is four words the device is found by, filled at open with its sample rate, channels,
+// sample format and state; name and param as OpenAudioOut takes them; event a bound key (hle_new_bound_event). played and set_volume are an output's only
+typedef struct {
+    int (*list)(char *names, int n);
+    Result (*open)(void *g, void *event, const char *name, const uint8_t *param);
+    void (*close)(void *g);
+    Result (*start)(void *g);
+    void (*stop)(void *g);
+    bool (*flush)(void *g);
+    int (*state)(const void *g);
+    unsigned (*append)(void *g, aout_buf *b);
+    aout_buf *(*released)(void *g, int *more);
+    unsigned (*count)(const void *g);
+    uint64_t (*played)(const void *g);
+    void (*set_volume)(void *g, float volume);
+} hle_audio_ops;
+extern const hle_audio_ops hle_audio_out, hle_audio_in;
+uint32_t dm_audren_session(void);                  // hle_audren_sv.c: a session to audren:u, for aud:u to hand out
+void dm_audio_out_device_name(char name[0x100]);   // hle_audren.c: the output device, for audren:u's device service
+float dm_audio_device_volume(const float *set);    // its volume, after setting it when set is not NULL
+int dm_audio_device_autotune(int set);             // its volume auto-tune, after setting it when set is not negative
+uint32_t dm_audio_device_event(int input);         // a read end of the event signaled when the output (or input) devices change
 void *dm_pcmout_open_sink(void);
 void dm_audio_device_changed(void);   // signal the game's bound output-device notifications (hle_audren.c)
 void dm_audio_input_device_changed(void);   // signal the game's bound input-device notifications (hle_audren.c)

@@ -62,6 +62,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_net
 	$(B)/t_net --online
 	$(B)/t_core_sv
+	$(B)/t_audio_sv
 	$(B)/t_net_sv
 	$(B)/t_net_sv --lan
 	$(B)/t_net_resolve
@@ -305,6 +306,8 @@ $(B)/t_audio_input: t_audio_input.c ../audio_input.c ../audio_input.h | $(B)
 audio-input: $(B)/t_audio_input
 	$(B)/t_audio_input
 run: audio-input
+$(B)/t_audio_sv: t_audio_sv.c sf_request.h sf_table_check.h ../hle_audio.c ../hle_audio_sv.c ../hle_sf.c ../sf_table.h ../audio_input.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_audio_sv.c ../hle_bigstack.c ../audio_input.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 $(B)/t_audio_in: t_audio_in.c ../hle_audio.c ../audio_input.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_in.c ../hle_bigstack.c ../audio_input.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
 .PHONY: audio-in
@@ -383,7 +386,7 @@ run: $(B)/t_net_loopback
 $(B)/t_net_loopback: t_net_loopback.c t_net_host_stub.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_loopback.c ../hle_net_backend.c ../hle_net_resolve.c t_net_host_stub.c
 # The network services by name: HIPC requests on the real socket code and a recorded TLS backend, offline and on the transport
-run: $(B)/t_core_sv
+run: $(B)/t_core_sv $(B)/t_audio_sv
 $(B)/t_core_sv: t_core_sv.c sf_request.h sf_table_check.h ../hle_account.c ../hle_account_users.c ../account_users.h ../hle_time.c ../hle_bigstack.c ../hle_sf.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_core_sv.c ../hle_account_users.c ../hle_bigstack.c -framework CoreFoundation
 run: $(B)/t_net_sv
@@ -415,7 +418,7 @@ $(B)/t_pctl: t_pctl.c sf_request.h sf_table_check.h ../hle_sf.c ../sf_table.h ..
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 $(B)/t_sf: t_sf.c sf_table_check.h ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
-$(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../sf_table.h ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c
 $(B)/t_shared_font: t_shared_font.c sf_request.h sf_table_check.h ../hle_sf.c ../sf_table.h ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
@@ -580,7 +583,7 @@ $(B)/t_movie_avc: t_movie_avc.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_a
 		-framework AudioToolbox -framework CoreAudio -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 $(B)/t_movie_vpx: t_movie_vpx.c ../hle_movie.c $(GAME_H) ../gen/vpx/libvpx.a | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function -Wno-tautological-compare $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/stb_vorbis -Wl,-dead_strip -o $@ t_movie_vpx.c ../gen/vpx/libvpx.a -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
-$(B)/t_codec_opus: t_codec_opus.c ../hle_codec.c ../hle.h ../dm.h $(GAME_H) ../gen/opus/libopus.a | $(B)
+$(B)/t_codec_opus: t_codec_opus.c sf_request.h sf_table_check.h ../hle_codec.c ../hle_sf.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) ../gen/opus/libopus.a | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -I../../third_party/opus/include -o $@ t_codec_opus.c ../gen/opus/libopus.a
 $(B)/t_codec_video: t_codec_video.c movie_vt_data.h ../hle_codec_video.c ../hle_movie.c ../hle_movie_avc.c ../hle_movie_avc.h ../hle_movie_av1.c ../hle_movie_av1.h ../hle_movie_vt.h ../hle_movie_yuv.h $(GAME_H) ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-tautological-compare -fsanitize=address,undefined $(GINC) -I../../third_party/libvpx -I../../third_party/libvpx/config -I../../third_party/dav1d/include -I../../third_party/stb_vorbis -o $@ t_codec_video.c ../gen/vpx/libvpx.a ../gen/dav1d/libdav1d.a \

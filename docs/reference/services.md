@@ -80,6 +80,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_core_sv`, `t_account`, `t_pctl` (add-on content), `t_shared_font`, `t_nro`, and `t_svc_memory` for the 4 KB mapping. Not run in a game yet.
 - **Found on:** no game; from the services' command lists on Switchbrew.
 
+### Audio services opened by name
+
+- **Symptom:** `[RED] sf: the game connects to service audout:u itself, which the host does not serve` (or `audin:u`, `hwopus`, `aud:u`), then an abort with `Result=0xe15` or a game without sound. Or a client that asks `audren:u` for its device service and gets no session, no device or silence.
+- **Cause:** as for the [network services](#network-services-opened-by-name). `audren:u` was served for its renderer only: its device service answered every query with zeros, and `GetAudioDeviceServiceWithRevisionInfo` (command 4) succeeded without a session.
+- **Fix:** `hle_audio_sv.c` answers `audout:u` and `audin:u` on the outputs and inputs behind `nn::audio::AudioOut` and `AudioIn`: a buffer comes as its 40-byte descriptor and a tag, and the tag goes back once it is played or filled. `aud:u` hands out the same managers. `hwopus` (`hle_codec.c`) decodes on the host's libopus. The device service of `audren:u` gives the output's name, volume, channels and change events. An input's gain is remembered, not applied. A renderer the client runs itself (`OpenAudioRendererForManualExecution`) is refused.
+- **Check:** `t_audio_sv`, `t_codec_opus`, `t_audren_sv`. Not run in a game yet. `auddmg:u` and `audsmx:u` (Switch 2) stay refused: what their commands take is not public, and the SDK's functions over them are taken over instead.
+- **Found on:** no game; from the services' command lists on Switchbrew.
+
 ### Applet manager interfaces opened on first use
 
 - **Symptom:** a read at address 0 or an `nn::diag` abort in a function of `nn::oe`, `nn::applet` or `nn::pl` the host does not take over, such as `oe::ExitApplication` in an SDK that ends the game that way.

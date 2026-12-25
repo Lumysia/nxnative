@@ -23,6 +23,13 @@ void dm_pcmout_start(void *k) { (void)k; }
 int dm_pcmout_append(void *k, void *b) { (void)k; (void)b; return 1; }
 void *dm_pcmout_released(void *k) { (void)k; return NULL; }
 void dm_pcmout_wait(void *k, int ms) { (void)k; (void)ms; }
+void dm_audio_out_device_name(char name[0x100]) { memset(name, 0, 0x100); strcpy(name, "Speaker"); }
+static float g_volume = 1.0f;
+float dm_audio_device_volume(const float *set) { if (set) g_volume = *set; return g_volume; }
+static int g_autotune;
+int dm_audio_device_autotune(int set) { if (set >= 0) g_autotune = set; return g_autotune; }
+uint32_t dm_audio_device_event(int input) { return input ? 0x3001 : 0x3002; }
+int dm_audio_route(void) { return 6; }
 size_t dm_audren_work_size(const uint8_t *p, uint32_t revision) { return revision == 0x32564552 && rd32(p) == 48000 ? 0x12000 : 0; }
 
 // A non-domain CMIF request: optional process ID and copied handles in a special header, A then B descriptors, the raw input after "SFCI"
@@ -77,9 +84,26 @@ static void voice(uint8_t *v, int isnew, int state, int fmt, const void *buf, ui
 static uint8_t ans[0x400], perf[0x100];
 static Result update(uint32_t r) { return call(r, 4, NULL, 0, 0, NULL, 0, upd, sizeof upd, ans, HDR + NMP * MP_OUT + NV * V_OUT + NFX * FX_OUT + NSINK * SINK_OUT + PERF_IO + BEH_OUT, perf, sizeof perf); }
 
+static void device(uint32_t mgr) {
+    uint64_t applet = 0; char name[0x200]; float v = 0.5f;
+    CHECK(call(mgr, 4, &applet, 8, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && (msg[2] >> 5 & 15) == 1, "GetAudioDeviceServiceWithRevisionInfo gives a session");
+    uint32_t d = msg[3];
+    memset(name, 0xff, sizeof name);
+    CHECK(call(d, 0, NULL, 0, 0, NULL, 0, NULL, 0, name, sizeof name, NULL, 0) == RES_OK && rd32(out_raw()) == 1 && !strcmp(name, "Speaker") && !name[0x100], "one output device");
+    CHECK(call(d, 1, &v, 4, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && call(d, 2, NULL, 0, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && !memcmp(out_raw(), &v, 4), "its volume");
+    CHECK(call(d, 5, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 6, "its channels");
+    CHECK(call(d, 13, NULL, 0, 0, NULL, 0, NULL, 0, name, sizeof name, NULL, 0) == RES_OK && !strcmp(name, "Speaker"), "command 13 with a buffer is the active device");
+    CHECK(call(d, 13, NULL, 0, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 0x3f800000, "and without one the system's volume");
+    CHECK(call(d, 11, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && msg[3] == 0x3001 && call(d, 12, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && msg[3] == 0x3002, "its events");
+    uint32_t on = 1;
+    CHECK(call(d, 19, &on, 4, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && call(d, 20, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 1, "auto-tune");
+    h_sf_Close(d);
+    CHECK(call(mgr, 3, &applet, 8, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == 0x40299 && call(mgr, 9, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == 0x1ba0a, "a renderer run by the client, and unknown commands, are refused");
+}
 int main(void) {
     uint32_t mgr = 0;
     CHECK(h_sf_Connect(&mgr, "audren:u") == RES_OK && mgr, "audren:u is served");
+    device(mgr);
     uint8_t param[0x48] = {0};
     wr32(param, 48000); wr32(param + 4, 240); wr32(param + 8, 2); wr32(param + 0x10, NV); wr32(param + 0x14, 1); wr32(param + 0x18, NFX); wr32(param + 0x30, 0x32564552);
     CHECK(call(mgr, 1, param, PARAM, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd64(out_raw()) == 0x12000, "GetWorkBufferSize: the service budget for the REV2 parameter");

@@ -1889,3 +1889,19 @@ static void audio_end(void) {
     route_unlisten();
 #endif
 }
+
+// ---------- for audout:u and audin:u by name (hle_audio_sv.c) ----------
+static Result out_open(void *g, void *ev, const char *name, const uint8_t *param) { return au_open_at(g, ev, name, param, dm_bigstack_caller(__builtin_return_address(0)), AU_GUEST_AUDIO_OUT); }
+static aout_buf *out_released(void *g, int *more) { return au_pop_released(ao(g), more); }
+const hle_audio_ops hle_audio_out = {h_au_List, out_open, h_au_Close, h_au_Start, h_au_Stop, h_au_Flush, h_au_State, h_au_Append, out_released, h_au_BufCount, h_au_Played, h_au_SetVol};
+static int in_list(char *names, int n) { return h_ai_List(names, n); }
+static Result in_open(void *g, void *ev, const char *name, const uint8_t *param) { return ai_open_at(g, ev, name, param, dm_bigstack_caller(__builtin_return_address(0))); }
+static aout_buf *in_released(void *g, int *more) {
+    ain *a = objmap_get(g);
+    aout_buf *b = h_ai_Released(g);
+    pthread_mutex_lock(&a->m);
+    *more = a->r_head != a->r_tail;
+    pthread_mutex_unlock(&a->m);
+    return b;
+}
+const hle_audio_ops hle_audio_in = {in_list, in_open, h_ai_Close, h_ai_Start, h_ai_Stop, h_ai_Flush, h_ai_State, h_ai_Append, in_released, h_ai_BufCount, NULL, NULL};

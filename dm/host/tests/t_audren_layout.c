@@ -15,6 +15,7 @@ static kern_return_t render_policy_set(thread_t, thread_policy_flavor_t, thread_
 #define pthread_cond_timedwait_relative_np wait_for_render
 #define thread_policy_set render_policy_set
 #include "../hle_audren.c"
+#include "sf_stubs.h"
 #undef thread_policy_set
 #undef pthread_cond_timedwait_relative_np
 

@@ -1784,6 +1784,20 @@ int hle_signal_event_handle(uint32_t write_end) {   // Signal a host-made kernel
     g_unlock();
     return e != NULL;
 }
+uint32_t hle_new_bound_event(void *key) {   // For a service whose device code signals a guest SystemEvent: no guest object, only its kernel event under an address of the host's
+    uint32_t w, r = hle_new_event(&w);
+    pthread_mutex_lock(&g_se_lock);
+    if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
+    g_se[g_nse].ev = key; g_se[g_nse].wh = w; g_se[g_nse++].id = g_next_se_id++;
+    pthread_mutex_unlock(&g_se_lock);
+    return r;
+}
+void hle_drop_bound_event(void *key) {
+    pthread_mutex_lock(&g_se_lock); uint32_t w = se_find(key); pthread_mutex_unlock(&g_se_lock);
+    if (!w) return;
+    g_lock(); se_unbind(w); g_unlock();
+    hle_close_event_handle(w);
+}
 uint64_t hle_system_event_binding(void *ev) {
     uint64_t id = 0;
     pthread_mutex_lock(&g_se_lock);

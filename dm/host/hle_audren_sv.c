@@ -3,8 +3,8 @@
 // this file answers it the way the service does, so the SDK's own client keeps its own state: it builds each update, reads the answer back and checks it (RequestUpdateAudioRenderer,
 // sdk+0x1617d0). Every layout below was read off that client.
 //   IAudioRendererManager: 0 OpenAudioRenderer (the 0x34-byte parameter, the work buffer's transfer memory and the process as copied handles, the work size and the applet resource user
-//     ID at +0x38 / +0x40 of the input; the renderer comes back as a moved session), 1 GetWorkBufferSize (the parameter → u64), 2 GetAudioDeviceService (→ a session, answered with zeroes:
-//     the device name and volume calls are taken over above the service, hle_audren.c).
+//     ID at +0x38 / +0x40 of the input; the renderer comes back as a moved session), 1 GetWorkBufferSize (the parameter → u64), 2 GetAudioDeviceService and 4
+//     GetAudioDeviceServiceWithRevisionInfo (→ a session for the audio devices, answered from hle_audren.c's own device state).
 //   IAudioRenderer: 0 GetSampleRate, 1 GetSampleCount, 2 GetMixBufferCount, 3 GetState (0 started, 1 stopped), 4 RequestUpdate (A: the update, B: the answer, B: the performance
 //     frames), 5 Start, 6 Stop, 7 QuerySystemEvent (a copied read end), 8 / 9 Set / GetRenderingTimeLimit.
 //   The update (revision REV2): a 0x40-byte header {revision, sizes of behaviour +4, memory pools +8, voices +0xc, voice channel resources +0x10, effects +0x14, mixes +0x18, sinks +0x1c,
@@ -15,7 +15,7 @@
 // mix; sub mixes into their destination by their 24×24 volumes, deepest first; Aux effects (the game's send / return rings) and buffer mixers on their mix; the final mix through the
 // first device sink to stereo. Delay, reverb and biquad effects pass the dry signal (a red line names them); splitters are not followed (a red line). A guest thread renders one frame per
 // 5 ms output block, as hle_audren.c's render thread does, and signals the renderer's event after each frame while it is started.
-#include "hle.h"
+#include "sf_table.h"
 #include <math.h>
 #include <stdatomic.h>
 
@@ -438,6 +438,30 @@ static Result sv_renderer(sf_req *q) {
     default: LOG("[RED] audren:u: renderer command %u answered with success and no output", q->cmd); return RES_OK;
     }
 }
+// IAudioDevice, the output device's name, volume and events, from hle_audren.c as for nn::audio's functions
+static Result dev_list(sf_req *r) {
+    char name[0x100]; dm_audio_out_device_name(name);
+    sf_span to = sf_out(r, 0);
+    if (to.size < sizeof name) return put_u32(r, 0);
+    Result result = sf_fill(to, name, sizeof name);
+    return result ? result : one(r);
+}
+static Result dev_name(sf_req *r) { char name[0x100]; dm_audio_out_device_name(name); return sf_fill(sf_out(r, 0), name, sizeof name); }
+static Result dev_set_volume(sf_req *r) { float v; args(r, &v, sizeof v); dm_audio_device_volume(&v); return RES_OK; }
+static Result dev_volume(sf_req *r) { float v = dm_audio_device_volume(NULL); return put(r, &v, sizeof v); }
+static Result dev_master_volume(sf_req *r) {   // command 13: the active output's name since 13.0.0 (an output buffer), the system's volume setting before it
+    if (r->nb || r->nc) return dev_name(r);
+    float v = 1.0f; return put(r, &v, sizeof v);
+}
+static Result dev_channels(sf_req *r) { return put_u32(r, (uint32_t)dm_audio_route()); }
+static Result dev_event(sf_req *r, int input) { return (r->out_copy = dm_audio_device_event(input)) ? RES_OK : SF_R(1, 105); }
+static Result dev_output_event(sf_req *r) { return dev_event(r, 0); }
+static Result dev_input_event(sf_req *r) { return dev_event(r, 1); }
+static Result dev_set_autotune(sf_req *r) { uint8_t on; args(r, &on, sizeof on); dm_audio_device_autotune(on & 1); return RES_OK; }
+static Result dev_autotune(sf_req *r) { return put_u32(r, (uint32_t)dm_audio_device_autotune(-1)); }
+SF_IFACE(audio_device, "audren:device", CALL(0, dev_list), CALL(1, dev_set_volume), CALL(2, dev_volume), CALL(3, dev_name), CALL(4, dev_output_event), CALL(5, dev_channels),
+         CALL(6, dev_list), CALL(7, dev_set_volume), CALL(8, dev_volume), CALL(10, dev_name), CALL(11, dev_input_event), CALL(12, dev_output_event), CALL(13, dev_master_volume), CALL(14, dev_list),
+         CALL(15, dev_input_event), OK(16), CALL(17, dev_output_event), OK(18), CALL(19, dev_set_autotune), CALL(20, dev_autotune), OK(21));
 // The parameter: +0 sample rate, +4 samples per frame, +8 mix buffers, +0xc sub mixes, +0x10 voices, +0x14 sinks, +0x18 effects, +0x1c performance frames, +0x20 voice drop,
 // +0x24 splitters, +0x28 splitter destinations, +0x30 revision
 static Result sf_audren(sf_req *q) {
@@ -449,8 +473,9 @@ static Result sf_audren(sf_req *q) {
         LOG("audren:u: work buffer %#zx for %d Hz, %d voices, revision %.4s", n, (int)rd32(q->in), (int)rd32(q->in + 0x10), (const char *)q->in + 0x30);
         return RES_OK;
     }
-    if (q->cmd == 2) { q->out_move = sf_session("audren:d", NULL, NULL, NULL); LOG("audren:u: audio device service (zeroed answers)"); return RES_OK; }
-    if (q->cmd != 0) { LOG("[RED] audren:u: manager command %u answered with success and no output", q->cmd); return RES_OK; }
+    if (q->cmd == 2 || q->cmd == 4) { q->out_move = sf_session(audio_device.name, sf_table_answer, (void *)(uintptr_t)&audio_device, NULL); return RES_OK; }   // 4: with the client's revision
+    // 3 is a renderer the client runs itself, which only the SDK's own code can (hle_audren.c)
+    if (q->cmd != 0) { LOG("[RED] audren:u: manager command %u refused", q->cmd); return q->cmd == 3 ? SF_R(153, 513) : 0x1ba0au; }
     if (q->in_len < 0x48) return RES_FAIL;
     int rate = (int)rd32(q->in), samples = (int)rd32(q->in + 4);
     if ((rate != 48000 && rate != 32000) || samples < 1 || samples > FRAME_MAX || samples * OUT_RATE % rate) {
@@ -471,3 +496,4 @@ static Result sf_audren(sf_req *q) {
     return RES_OK;
 }
 SF_SERVICE("audren:u", sf_audren);
+uint32_t dm_audren_session(void) { return sf_session("audren:u", sf_audren, NULL, NULL); }
