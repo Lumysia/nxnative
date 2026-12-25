@@ -64,8 +64,6 @@
 #include <mach/vm_prot.h>
 #endif
 #include <dispatch/dispatch.h>   // the state files are written off the presenting thread (files_queue)
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_cheats links this file without it
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>

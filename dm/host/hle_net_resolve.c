@@ -28,8 +28,14 @@ enum { NX_EIO = 5, NX_EAGAIN = 11, NX_ENOMEM = 12, NX_EACCES = 13, NX_EFAULT = 1
 enum { NX_AI_PASSIVE = 1, NX_AI_CANONNAME = 2, NX_AI_NUMERICHOST = 4, NX_AI_NUMERICSERV = 8, NX_AI_ADDRCONFIG = 0x400 };
 enum { RES_ADDRESSES = 64, RES_JOBS = 64, RES_NO_ADDRESS = -1 };
 
+typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
+typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_addrinfo;          // nn::socket::AddrInfo
 typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; char *canonname; void *addr; void *next; } nx_addrinfo_sdk4;     // SDK 4's addrinfo
+typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_hostent;
+_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
+_Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
 _Static_assert(sizeof(nx_addrinfo_sdk4) == 48 && offsetof(nx_addrinfo_sdk4, addr) == 32, "SDK 4 addrinfo");
+_Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
 
 // ---------- the query: one job per lookup ----------
 // The job lives until the waiting caller and the queue have both let go of it. Only the queue touches the service reference and the answers before `done`; the caller reads
@@ -49,7 +55,6 @@ static res_job *g_res_jobs[RES_JOBS];
 static _Atomic uint64_t g_res_next_id = 1;
 static pthread_once_t g_res_once = PTHREAD_ONCE_INIT;
 static dispatch_queue_t g_res_queue;
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the net tests link this file alone
 static void res_wake(void);
 static void res_end(void);
 static void res_queue_init(void) {
@@ -127,7 +132,7 @@ static int res_lookup(const char *name, uint32_t id, uint32_t *addresses, size_t
     name = dm_online_route(name, routed, sizeof routed);
     struct in_addr literal;
     if (inet_pton(AF_INET, name, &literal) == 1) { addresses[0] = literal.s_addr; *count = 1; return 0; }
-    if (!dm_net_online_enabled()) { res_unanswered(name); return NX_ENETDOWN; }
+    if (dm_net_mode() != DM_NET_ONLINE) { res_unanswered(name); return NX_ENETDOWN; }
     dispatch_queue_t queue = res_queue();
     res_job *job = queue ? calloc(1, sizeof *job) : NULL;
     if (!job) return NX_ENOMEM;
@@ -157,13 +162,13 @@ static void res_end(void) {
     dispatch_suspend(g_res_queue);
 }
 uint32_t dm_net_request_cancel_handle(void) {
-    if (!dm_net_servers()) { dm_sk_set_errno(NX_ENETDOWN); return 0; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return 0; }
     uint64_t id = atomic_load(&g_res_next_id);
     while (id <= UINT32_MAX) if (atomic_compare_exchange_weak(&g_res_next_id, &id, id + 1)) return (uint32_t)id;
     dm_sk_set_errno(NX_EAGAIN); return 0;   // 2^32 - 1 handles in one process
 }
 int dm_net_cancel(uint32_t id) {
-    if (!dm_net_servers()) { dm_sk_set_errno(NX_ENETDOWN); return -1; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(NX_ENETDOWN); return -1; }
     if (!id) { dm_sk_set_errno(NX_EINVAL); return 0; }   // the SDK's Cancel(0): EINVAL, returns 0
     dispatch_queue_t queue = res_queue();
     if (!queue) { dm_sk_set_errno(NX_ENOMEM); return -1; }
@@ -181,7 +186,7 @@ int dm_net_cancel(uint32_t id) {
 static __thread int t_herrno;
 int *dm_net_herrno(void) { return &t_herrno; }
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) {
-    t_herrno = dm_net_servers() ? 1 : 2;
+    t_herrno = dm_net_online_enabled() ? 1 : 2;
     static __thread struct { nx_hostent entry; char name[NI_MAXHOST]; char *aliases[1], *addresses[RES_ADDRESSES + 1]; uint32_t data[RES_ADDRESSES]; } h;
     if (!name || strnlen(name, NI_MAXHOST) == NI_MAXHOST) { dm_sk_set_errno(NX_EINVAL); return NULL; }
     uint32_t addresses[RES_ADDRESSES]; size_t count = 0;
@@ -194,26 +199,7 @@ void *dm_net_gethostbyname(const char *name, uint32_t cancel_id) {
     return &h.entry;
 }
 
-// ---------- GetNameInfo ----------
-// An address as text. The host asks for no reverse records, so the host's name is its number, and a caller that takes only a name (NI_NAMEREQD) is told there is none
-int dm_net_nameinfo(const void *address, size_t length, char *host, size_t host_size, char *service, size_t service_size, int flags) {
-    enum { NEED_NAME = 4, TOO_SMALL = 14 };
-    nx_addr from; char text[32];
-    if (!address || length < sizeof from || (!host_size && !service_size)) return NX_EAI_NONAME;
-    memcpy(&from, address, sizeof from);
-    if (host && host_size) {
-        if (flags & NEED_NAME) return NX_EAI_NONAME;
-        struct in_addr ip = {from.address};
-        if (!inet_ntop(AF_INET, &ip, text, sizeof text) || strlen(text) >= host_size) return TOO_SMALL;
-        strcpy(host, text);
-    }
-    if (service && service_size) {
-        snprintf(text, sizeof text, "%u", ntohs(from.port));
-        if (strlen(text) >= service_size) return TOO_SMALL;
-        strcpy(service, text);
-    }
-    return 0;
-}
+#include "fork_net_nameinfo.h"
 
 // ---------- GetAddrInfo ----------
 // One allocation per answer: its nodes, their addresses, then the canonical name. The host keeps the list of the answers it gave, so FreeAddrInfo of any other pointer is ignored
@@ -262,7 +248,7 @@ int dm_net_getaddrinfo(const char *host, const char *service, const void *hints,
         struct in_addr literal;
         if (inet_pton(AF_INET, host, &literal) == 1) addresses[0] = literal.s_addr;
         else if (in.flags & NX_AI_NUMERICHOST) return NX_EAI_NONAME;
-        else if (!dm_net_servers()) { res_unanswered(host); return NX_EAI_FAIL; }
+        else if (!dm_net_online_enabled()) { res_unanswered(host); return NX_EAI_FAIL; }
         else {
             int error = res_lookup(host, 0, addresses, &count);
             if (error == RES_NO_ADDRESS) return NX_EAI_NONAME;

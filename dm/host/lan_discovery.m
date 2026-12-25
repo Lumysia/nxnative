@@ -9,8 +9,6 @@
 #if __has_include("game_profile.h")
 #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
 #include "hle.h"            // dm_control_read: the game's control data
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_lan_discovery links this file alone
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 #define LAN_END_ON(fn) dm_end_on(DM_END_STOP, "local network discovery", fn)
 #else
 static int dm_dormant(void) { return 0; }   // the Mac launcher has no session to end

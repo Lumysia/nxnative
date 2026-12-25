@@ -1264,7 +1264,6 @@ done:
 static int send_save(const char *save, const char *title, const char *cloud) { return send_save_user(save, title, cloud, 0); }
 
 // The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, only session_end.h, and a weak fallback for dm_end_on
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 // ---------- process-level save store ownership (nonblocking OS-released flock) ----------
 // On macOS, each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
 // concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
@@ -1517,17 +1516,7 @@ static void sync_end(void) {
 // The first save mount of `user`: an interrupted pull put right first, whatever the sync setting (a player may have turned sync off since), before the staging folder is cleared
 // and before a sender can pack what is in place; then, with sync on, the cloud's save and this one compared. 0: this device's save may be mounted; -1: it may not
 // (an interrupted or failed pull could not be put back: what this device's save is made of stays where the journal says, and the next start tries again)
-// The save as the game starts from it: its start copy, and <save>.pending while the session has not shown its first frame
-static void session_start(sync_slot_t *sl, const char *save, int nfolders, const ss_meta *known) {
-    char started[SS_HASH + 1];
-    keep_start_copy_n(save, nfolders, known, started);
-    pthread_mutex_lock(&g_mu);
-    if (!confirmed_locked() && strcmp(started, "?")) {
-        if (write_pending(save, started)) SRED("cannot write %s.pending (errno=%d): a failure before the first frame will not put this save back", save, errno);
-        else pending_path(save, sl->pending, sizeof sl->pending);
-    }
-    pthread_mutex_unlock(&g_mu);
-}
+#include "fork_save_start_copy.h"
 
 static int mount_once_user(const char *save, const char *title, int user, int allow_choice) {
     char cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], kept[PATH_MAX], t[32], t2[32], chosen[SS_HASH + 1];
@@ -1940,56 +1929,5 @@ __attribute__((weak)) int dm_fs_snapshot_committed(const char *save, const char 
         return -1;
     }
     return 0;
-}
-
-// ---------- a copy of every commit (DM_SAVE_SNAPSHOTS) ----------
-// DM_SAVE_SNAPSHOTS=<folder>: each commit's save is cloned into <folder>/<user>-<n>/ (save, save_device and their .size records, as a start copy is laid out) while the
-// commit still holds the fs locks, so the copy is that commit's; a thread hashes it later and writes the DM_EVENTS snapshot line. The folder is the front end's: nothing
-// in it is ever removed here
-__attribute__((weak)) void dm_session_events_snapshot(int user, int n, const char *hash, const char *name) { (void)user; (void)n; (void)hash; (void)name; }
-typedef struct snapshot_job { struct snapshot_job *next; int user, n; char name[32]; } snapshot_job;
-static pthread_mutex_t g_snap_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_snap_cv = PTHREAD_COND_INITIALIZER;
-static snapshot_job *g_snap_head, **g_snap_tail = &g_snap_head;
-static int g_snap_thread;
-
-static void *snapshot_hasher(void *arg) {
-    (void)arg;
-    const char *dir = getenv("DM_SAVE_SNAPSHOTS");
-    for (;;) {
-        pthread_mutex_lock(&g_snap_mu);
-        while (!g_snap_head) pthread_cond_wait(&g_snap_cv, &g_snap_mu);
-        snapshot_job *j = g_snap_head;
-        if (!(g_snap_head = j->next)) g_snap_tail = &g_snap_head;
-        pthread_mutex_unlock(&g_snap_mu);
-        char save[PATH_MAX]; ss_meta m;
-        if (snprintf(save, sizeof save, "%s/%s/save", dir, j->name) >= (int)sizeof save || ss_scan_n(save, part_folders(j->user), &m))
-            SRED("the copy of commit %d in %s/%s cannot be read (errno=%d): no snapshot line for it", j->n, dir, j->name, errno);
-        else dm_session_events_snapshot(j->user, j->n, m.files ? m.hash : "", j->name);
-        free(j);
-    }
-    return NULL;
-}
-
-void save_sync_snapshot_unlocked(const char *save, int user, int n) {
-    const char *dir = getenv("DM_SAVE_SNAPSHOTS");
-    if (!dir || !*dir) return;
-    snapshot_job *j = calloc(1, sizeof *j);
-    char at[PATH_MAX], snap[PATH_MAX];
-    if (!j) { SRED("no memory for the copy of commit %d", n); return; }
-    j->user = user; j->n = n; snprintf(j->name, sizeof j->name, "%d-%d", user + 1, n);
-    if (snprintf(at, sizeof at, "%s/%s", dir, j->name) >= (int)sizeof at || snprintf(snap, sizeof snap, "%s/save", at) >= (int)sizeof snap) { free(j); errno = ENAMETOOLONG; }
-    else if (rm_tree(at) || mkdirs(at) || ss_snapshot_committed_unlocked(save, snap)) { int e = errno; ss_discard_snapshot(snap); free(j); errno = e; }
-    else {
-        pthread_mutex_lock(&g_snap_mu);
-        *g_snap_tail = j; g_snap_tail = &j->next;
-        if (!g_snap_thread) {
-            pthread_t t;
-            if (!pthread_create(&t, NULL, snapshot_hasher, NULL)) { pthread_detach(t); g_snap_thread = 1; }
-        }
-        pthread_cond_signal(&g_snap_cv);
-        pthread_mutex_unlock(&g_snap_mu);
-        return;
-    }
-    SRED("cannot copy commit %d of %s into %s (errno=%d)", n, save, dir, errno);
+#include "fork_save_snapshots.h"
 }

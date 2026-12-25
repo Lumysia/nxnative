@@ -34,8 +34,6 @@ static int vlan_drain(void);
 __attribute__((weak)) void dm_ldn_leave(const char *why) { (void)why; }
 // The session's end (hle_dormant.c; t_vlan links this file alone, without dm.h, which session_end.h stands in for)
 #include "session_end.h"
-__attribute__((weak)) int dm_dormant(void) { return 0; }
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 // DM_END_RELEASE: the threads of the image are suspended, one of them maybe inside the inbox's lock, so no lock is taken: the inbox goes back
 static void vlan_end(void) { int fd = g_vlan_inbox; g_vlan_inbox = -1; if (fd >= 0) close(fd); }
 

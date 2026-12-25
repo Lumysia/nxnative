@@ -112,7 +112,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static uint64_t nextIdentifier;
 static void initialize_registry(void) { contexts = [NSMutableDictionary new]; connections = [NSMutableDictionary new]; }
 static NSValue *key(void *object) { return [NSValue valueWithPointer:object]; }
-static BOOL enabled(void) { return dm_net_servers(); }
+static BOOL enabled(void) { return dm_net_online_enabled(); }
 static uint64_t clock_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
 static DmTlsContext *get_context(void *object) {
@@ -216,7 +216,6 @@ uint32_t dm_ssl_finalize(void) { @autoreleasepool {
     return 0;
 } }
 
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; t_ssl links this file alone
 // The session's end (DM_END_STOP): the connections and contexts the game left are finalized as nn::ssl's Finalize does, which sends close_notify and gives back their descriptors
 static void ssl_end(void) { (void)dm_ssl_finalize(); }
 

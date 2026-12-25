@@ -37,5 +37,3 @@ static inline int dm_net_fresh_name(const char *name) {
     pthread_mutex_unlock(&lock);
     return fresh;
 }
-// Servers the game may reach (TLS, name resolution): every one in online mode, Nintendo's names in a room with a room server
-static inline int dm_net_servers(void) { return dm_net_online_enabled() || dm_online_enabled(); }

@@ -12,6 +12,7 @@
 // libc; libdispatch where this image's code waits in it (a semaphore, a group, dispatch_sync, dispatch_once), or where it calls this image's block on a root queue or a
 // queue not the system's, holding only that queue meanwhile). Malloc, stdio, dyld, Objective-C and every other framework take locks the app and the next
 // image share, and a thread frozen inside one would hang them. Suspension, not a wait, is what makes it safe to unmap guest memory under the guest threads' stacks.
+#define DM_END_IMPL
 #include "dm.h"
 #include "hle.h"
 #include <dispatch/dispatch.h>

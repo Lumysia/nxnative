@@ -9,6 +9,7 @@
 // path, spaces kept, and each answer of the reader comes back as its own line. A front end that hung up before its
 // answer leaves the game running and the socket answering. Expectations are written by hand.
 #define MEMSCAN_KEEP_TEST 1
+#define DM_END_IMPL
 #include "../hle_memscan.c"
 #include "../hle_control.c"
 #include <signal.h>

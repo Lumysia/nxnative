@@ -159,52 +159,7 @@ static size_t font_skip(void) {
 HLE_FORCE("_ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE", "shared font load state: loaded (1)", int, h_pl_LoadState, int type) { return font_get(type).p ? 1 : 0; }
 HLE_FORCE("_ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE", "shared font address → BFTTF header (archive shared_font ttf: the TTF itself)", const void *, h_pl_Addr, int type) { const uint8_t *p = font_get(type).p; return p ? p + font_skip() : NULL; }
 // SDK 22's request to load the Switch 1 fonts into a buffer of the game's goes through the pl service, which the host does not serve, and any failure aborts (PR 1434): the stand-in fonts come from host memory, so the buffer is left as it is
-// pl:u, for clients that open the service themselves: the fonts in its shared memory, as plain TTF data (https://switchbrew.org/wiki/Shared_Database_services#pl:u). Its size is fixed in the
-// clients. The console's fonts fit it; a font that does not, as macOS's own may not, is the standard font instead, or missing
-enum { PL_SHMEM_SIZE = 0x1100000 };
-static uint32_t pl_offset[FONT_TYPES], pl_size[FONT_TYPES];
-static hle_readonly_shmem pl_shmem = {NULL, PL_SHMEM_SIZE};
-static void pl_layout(void) {
-    uint8_t *memory = mmap(NULL, PL_SHMEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (memory == MAP_FAILED) die("pl:u: no memory for the shared fonts");
-    size_t at = 0;
-    for (int type = 0; type < FONT_TYPES; type++) {
-        font_t f = font_get(type);
-        for (int k = 0; k < type && f.p; k++) if (font_get(k).p == f.p) { pl_offset[type] = pl_offset[k]; pl_size[type] = pl_size[k]; f.p = NULL; }
-        if (!f.p) continue;
-        size_t size = f.n - 8;
-        if (size > PL_SHMEM_SIZE - at) {
-            LOG("[RED] pl:u: shared font %d (%zu bytes) does not fit the service's memory", type, size);
-            pl_offset[type] = pl_offset[0]; pl_size[type] = pl_size[0];
-            continue;
-        }
-        memcpy(memory + at, f.p + 8, size);
-        pl_offset[type] = (uint32_t)at; pl_size[type] = (uint32_t)size;
-        at = (at + size + 0xf) & ~(size_t)0xf;
-    }
-    pl_shmem.bytes = memory;
-}
-static void pl_ready(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, pl_layout); }
-static unsigned pl_type(const sf_req *r) { uint32_t type; args(r, &type, sizeof type); pl_ready(); return type < FONT_TYPES ? type : 0; }
-static Result pl_font_size(sf_req *r) { return put_u32(r, pl_size[pl_type(r)]); }
-static Result pl_font_offset(sf_req *r) { return put_u32(r, pl_offset[pl_type(r)]); }
-static Result pl_memory(sf_req *r) { pl_ready(); return (r->out_copy = hle_new_readonly_shmem(&pl_shmem)) ? RES_OK : SF_R(1, 105); }
-static Result pl_priority(sf_req *r) {   // {loaded, count} and three lists: types, offsets, sizes. The order is the console's for a western language
-    uint32_t types[FONT_TYPES], out[2] = {1, 0};
-    pl_ready();
-    for (uint32_t k = 0; k < FONT_TYPES; k++) types[k] = k;
-    const uint32_t *lists[3] = {types, pl_offset, pl_size};
-    for (unsigned k = 0; k < 3; k++) {
-        sf_span to = sf_out(r, k);
-        size_t n = to.size / 4 < FONT_TYPES ? to.size / 4 : FONT_TYPES;
-        if (to.size) sf_fill(to, lists[k], n * 4);
-        if (!k || n < out[1]) out[1] = (uint32_t)n;
-    }
-    return put(r, out, sizeof out);
-}
-SF_IFACE(pl_service, "pl:u",
-    OK(0), CALL(1, one), CALL(2, pl_font_size), CALL(3, pl_font_offset), CALL(4, pl_memory), CALL(5, pl_priority), CALL(6, pl_priority), OKS(100, 108), OKS(1000, 1001));
-SF_TABLE_SERVICE("pl:u", pl_service);
+#include "fork_shared_font_service.h"
 HLE_FORCE("_ZN2nn2pl17RequestLoadNxFontEPvm", "load the shared fonts into the game's buffer; the stand-in fonts need none of it", void, h_pl_ReqNxFont, void *buf, size_t size) { (void)buf; (void)size; }
 HLE_FORCE("_ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE", "shared font size → 8-byte header + stand-in font file size (archive shared_font ttf: without the header)", size_t, h_pl_Size, int type) { font_t f = font_get(type); return f.p ? f.n - font_skip() : 0; }
 // Every shared font at once (Rhythm Heaven Groove, SDK 21): the SDK asks the pl service for GetSharedFontInOrderOfPriority and, when the fonts are loaded, fills min(count, max) SharedFontData {u32 type; const void *address; size_t size}
@@ -380,7 +335,6 @@ static uint64_t nfp_lift_locked(const char *why) {
     }
     return ev;
 }
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_system_event links this file without it
 static void nfp_tap_timer(void *ctx) {
     if (dm_dormant()) return;   // queued before the session's end: no guest event is signaled
     uint64_t gen = (uint64_t)(uintptr_t)ctx, ev = 0;
@@ -585,35 +539,7 @@ HLE_FORCE("_ZN2nn3nfp8FinalizeEv", "amiibo library finalize: resets device state
     g_nfp_ev_on = 0; g_nfp_ev_off = 0;
     pthread_mutex_unlock(&g_nfp_mu);
 }
-// nn::nfc's device calls act on the same device and the same scanned amiibo as nn::nfp's: device handle, TagInfo, the states up to tag removed and the result module (115) are shared.
-// The SDK's own go through the session nfc::Initialize would have opened. Only an amiibo dump can be on the reader, so MIFARE Classic blocks and raw commands find no tag
-HLE_FORCE("_ZN2nn3nfc11ListDevicesEPNS0_12DeviceHandleEPii", "NFC device list: nfp's device", Result, h_nfc_List, NfpDeviceHandle *out, int *n, int max) { return h_nfp_List(out, n, max); }
-HLE_FORCE("_ZN2nn3nfc14GetDeviceStateERKNS0_12DeviceHandleE", "NFC device state: nfp's", int, h_nfc_DevState, const NfpDeviceHandle *h) { return h_nfp_State(h); }
-HLE_FORCE("_ZN2nn3nfc9GetNpadIdEPjRKNS0_12DeviceHandleE", "controller the NFC device is on", Result, h_nfc_NpadId, uint32_t *out, const NfpDeviceHandle *h) { return h_nfp_NpadId(out, h); }
-HLE_FORCE("_ZN2nn3nfc14StartDetectionERKNS0_12DeviceHandleE", "start tag detection: finds the scanned amiibo", Result, h_nfc_Start, const NfpDeviceHandle *h) { return h_nfp_Start(h); }
-HLE_FORCE("_ZN2nn3nfc14StartDetectionERKNS0_12DeviceHandleENS0_11NfcProtocolE", "start tag detection for a protocol: finds the scanned amiibo when it is NFC-A", Result, h_nfc_StartProto, const NfpDeviceHandle *h, uint32_t protocol) {
-    if (protocol & 1) return h_nfp_Start(h);
-    pthread_mutex_lock(&g_nfp_mu); g_nfp_state = NFP_STATE_SEARCH; pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
-}
-HLE_FORCE("_ZN2nn3nfc13StopDetectionERKNS0_12DeviceHandleE", "stop tag detection", Result, h_nfc_Stop, const NfpDeviceHandle *h) { return h_nfp_Stop(h); }
-HLE_FORCE("_ZN2nn3nfc10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", "tag info: the scanned amiibo's", Result, h_nfc_TagInfo, uint8_t *out, const NfpDeviceHandle *h) { return h_nfp_TagInfo(out, h); }
-HLE_FORCE("_ZN2nn3nfc19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", "tag placed event", Result, h_nfc_AttachAct, void *ev, const NfpDeviceHandle *h) { return h_nfp_AttachAct(ev, h); }
-HLE_FORCE("_ZN2nn3nfc21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", "tag removed event", Result, h_nfc_AttachDeact, void *ev, const NfpDeviceHandle *h) { return h_nfp_AttachDeact(ev, h); }
-HLE_FORCE("_ZN2nn3nfc29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", "NFC availability change event; never signalled", void, h_nfc_AttachAvail, void *ev) { hle_bind_system_event(ev, 0); }
-HLE_FORCE("_ZN2nn3nfc14IsErrorVisibleEv", "whether the system shows NFC errors", unsigned, h_nfc_ErrVisible, void) { return h_nfp_ErrVisible(); }
-HLE_FORCE("_ZN2nn3nfc15SetErrorVisibleEb", "whether the system shows NFC errors; the host shows none", void, h_nfc_SetErrVisible, unsigned on) { h_nfp_SetErrVisible(on); }
-HLE_FORCE("_ZN2nn3nfc10ReadMifareEPNS0_19MifareReadBlockDataERKNS0_12DeviceHandleEPKNS0_24MifareReadBlockParameterEm", "read MIFARE Classic blocks: no such tag", Result, h_nfc_ReadMifare, void *out, const NfpDeviceHandle *h, const void *blocks, size_t n) {
-    (void)out; (void)h; (void)blocks; (void)n; return NFP_RES_TAG_NOT_FOUND;
-}
-HLE_FORCE("_ZN2nn3nfc11WriteMifareERKNS0_12DeviceHandleEPKNS0_25MifareWriteBlockParameterEm", "write MIFARE Classic blocks: no such tag", Result, h_nfc_WriteMifare, const NfpDeviceHandle *h, const void *blocks, size_t n) {
-    (void)h; (void)blocks; (void)n; return NFP_RES_TAG_NOT_FOUND;
-}
-HLE_FORCE("_ZN2nn3nfc24SendCommandByPassThroughEPvPmRKNS0_12DeviceHandleEPKvmmNS_8TimeSpanE", "raw command to the tag: no tag that takes one", Result, h_nfc_PassThrough,
-          void *out, size_t *got, const NfpDeviceHandle *h, const void *command, size_t n, size_t max, int64_t timeout) {
-    (void)out; (void)h; (void)command; (void)n; (void)max; (void)timeout; if (got) *got = 0; return NFP_RES_TAG_NOT_FOUND;
-}
-HLE_FORCE("_ZN2nn3nfc22KeepPassThroughSessionERKNS0_12DeviceHandleE", "keep a raw command session: no tag that takes one", Result, h_nfc_KeepPass, const NfpDeviceHandle *h) { (void)h; return NFP_RES_TAG_NOT_FOUND; }
-HLE_FORCE("_ZN2nn3nfc25ReleasePassThroughSessionERKNS0_12DeviceHandleE", "end a raw command session: none is open", Result, h_nfc_ReleasePass, const NfpDeviceHandle *h) { (void)h; return NFP_RES_TAG_NOT_FOUND; }
+#include "fork_nfc_device.h"
 HLE_FORCE("_ZN2nn3nfp5FlushERKNS0_12DeviceHandleE", "flush: the application area goes to its file", Result, h_nfp_Flush, const NfpDeviceHandle *h) { (void)h;
     Result r = nfp_need("Flush", 1); if (r) return r;
     int was_dirty = g_tag.area_dirty;

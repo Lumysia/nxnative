@@ -44,7 +44,6 @@ void dm_vi_vsync_event(void *ev) { g_vsync = ev; }
 
 static Result call(uint32_t h, unsigned cmd) { return ask_(h, cmd, NONE, NONE, NONE).result; }
 static int closed(uint32_t h) { h_sf_Close(h); return 1; }
-int dm_dormant(void) { return 0; }
 static int32_t word(uint32_t h, unsigned cmd) { answer r = ask_(h, cmd, NONE, NONE, NONE); CHECK(!r.result, "a query succeeds"); return r.w[0]; }
 
 static void wireless_off(void) {

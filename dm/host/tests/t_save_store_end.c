@@ -5,6 +5,7 @@
 //   (2) another open file description cannot take the lock while the session runs
 //   (3) the registered end gives the lock back: another description takes it, then lets go, and this process takes it again
 //   (4) a temporary token released after the end is harmless
+#define DM_END_IMPL
 #include "save_sync.h"
 #include "session_end.h"
 #include <errno.h>

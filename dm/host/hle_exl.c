@@ -125,7 +125,6 @@ static pthread_mutex_t g_view_mu = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { const module_t *m; dm_changed_t changed; uint8_t *alias; } code_t;
 static code_t g_code[16];
 static int g_ncode;
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; t_exl does not link it
 // The session's end (DM_END_RELEASE: the threads are suspended, so no lock is taken): the writable aliases go, so guest memory's pages can be freed (Mac only; iOS makes no alias)
 static void exl_end(void) { for (int i = 0; i < g_ncode; i++) { dm_code_alias_unmap(g_code[i].m, g_code[i].alias); g_code[i].alias = NULL; } }
 

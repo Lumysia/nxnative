@@ -45,7 +45,7 @@ void dm_nifm_set_local_mode(int on) {
 static int nifm_ready(void) {
     if (!dm_net_enabled()) return 0;
     if (!atomic_load(&g_nifm_submitted) || atomic_load(&g_nifm_hold)) return 0;
-    return dm_net_servers() || atomic_load(&g_nifm_local_mode);
+    return dm_net_online_enabled() || atomic_load(&g_nifm_local_mode);
 }
 static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
 void dm_nifm_submit_wait(void) {
@@ -625,41 +625,16 @@ HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolu
 }
 HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo", void, h_sk_FreeAddrInfo, void *ai) { if (dm_net_enabled()) dm_net_freeaddrinfo(ai); }
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution: IPv4 literals locally, DNS in online mode", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_net_gethostbyname(n, 0); }
-HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKcPKNS0_14ResolverOptionEm", "name resolution with resolver options (ignored), as the call without them", void *, h_sk_GetHostByNameOpt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_net_gethostbyname(n, 0); }
-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_PKNS0_14ResolverOptionEm", "name resolution with resolver options (ignored), as the call without them", int, h_sk_GetAddrInfoOpt,
-          const char *h, const char *s, const void *hint, void **res, const void *o, unsigned long c) {
-    (void)o; (void)c; return h_sk_GetAddrInfo(h, s, hint, res);
-}
-// An address's name: the host asks for no reverse records, so there is none (h_errno 1, or 2 without servers), and GetNameInfo writes numbers. The resolver's own error is the thread's h_errno,
-// which both getters return the address of
-static void *sk_host_by_address(void) { *dm_net_herrno() = dm_net_servers() ? 1 : 2; return NULL; }
-#define SK_BY_ADDRESS(mangled, cname) \
-    HLE_FORCE(mangled, "the name of an address: not found, the host asks for no reverse records", void *, cname, const void *a, unsigned n, int f) { (void)a; (void)n; (void)f; return sk_host_by_address(); }
-SK_BY_ADDRESS("_ZN2nn6socket13GetHostByAddrEPKvji", h_sk_ByAddr)
-SK_BY_ADDRESS("_ZN2nn6socket13GetHostByAddrEPKvjiPKNS0_14ResolverOptionEm", h_sk_ByAddrOpt)
-SK_BY_ADDRESS("_ZN2nn6socket16GetHostEntByAddrEPKvjNS0_6FamilyE", h_sk_EntByAddr)
-SK_BY_ADDRESS("_ZN2nn6socket16GetHostEntByAddrEPKvjNS0_6FamilyEPKNS0_14ResolverOptionEm", h_sk_EntByAddrOpt)
-#define SK_NAME_INFO(mangled, cname, size) \
-    HLE_FORCE(mangled, "an address and port as numbers", int, cname, const void *a, unsigned al, char *h, size hl, char *s, size sl, int f) { \
-        if (h && hl) dm_guest_write_prepare(h, hl); \
-        if (s && sl) dm_guest_write_prepare(s, sl); \
-        return dm_net_nameinfo(a, al, h, hl, s, sl, f); \
-    }
-SK_NAME_INFO("_ZN2nn6socket11GetNameInfoEPKNS0_8SockAddrEjPcmS4_mNS0_12NameInfoFlagE", h_sk_NameInfo, unsigned long)
-SK_NAME_INFO("_ZN2nn6socket11GetNameInfoEPKNS0_8SockAddrEjPcmS4_mNS0_12NameInfoFlagEPKNS0_14ResolverOptionEm", h_sk_NameInfoOpt, unsigned long)
-SK_NAME_INFO("_ZN2nn6socket11GetNameInfoEPK8sockaddrjPcjS4_ji", h_sk_NameInfo4, unsigned)
-SK_NAME_INFO("_ZN2nn6socket11GetNameInfoEPK8sockaddrjPcjS4_jiPKNS0_14ResolverOptionEm", h_sk_NameInfo4Opt, unsigned)
-HLE_FORCE("_ZN2nn6socket9GetHErrnoEv", "the address of the resolver's error on this thread", int *, h_sk_HErrno, void) { return dm_net_herrno(); }
-HLE_FORCE("_ZN2nn6socket9GetHErrorEv", "the address of the resolver's error on this thread", int *, h_sk_HError, void) { return dm_net_herrno(); }
+#include "fork_net_names.h"
 // The SDK's cancellable host lookup (Splatoon 2 5.5.2, SDK 3.4.1): active only under DM_NETWORK=online; offline and LAN keep ENETDOWN without creating a resolver queue
 HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKc", "name resolution: IPv4 literals locally, DNS in online mode", void *, h_sk_GetHostByName, const char *n) { return dm_net_gethostbyname(n, 0); }
-HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKci", "cancellable name resolution: offline NULL; online system DNS", void *, h_sk_GetHostCancel, const char *n, uint32_t id) { return dm_net_servers() ? dm_net_gethostbyname(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
+HLE_FORCE("_ZN2nn6socket13GetHostByNameEPKci", "cancellable name resolution: offline NULL; online system DNS", void *, h_sk_GetHostCancel, const char *n, uint32_t id) { return dm_net_online_enabled() ? dm_net_gethostbyname(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
 HLE_FORCE("_ZN2nn6socket19RequestCancelHandleEv", "offline/LAN: 0 with ENETDOWN; online: a nonzero resolver cancel ID", uint32_t, h_sk_RequestCancel, void) {
-    if (!dm_net_servers()) { dm_sk_set_errno(sk_net_down()); return 0; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(sk_net_down()); return 0; }
     return dm_net_request_cancel_handle();
 }
 HLE_FORCE("_ZN2nn6socket6CancelEi", "offline/LAN: -1 with ENETDOWN; online: cancels lookups using the ID", int, h_sk_Cancel, uint32_t id) {
-    return dm_net_servers() ? dm_net_cancel(id) : sk_fail();
+    return dm_net_online_enabled() ? dm_net_cancel(id) : sk_fail();
 }
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "the game's errno in network mode; the host's copy offline", int, h_sk_GetLastError, void) { return dm_sk_errno(); }
 // C interface
@@ -737,13 +712,13 @@ HLE_FORCE("nnsocketSendMsg", "network mode: gather send through one host buffer,
 HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
 HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
 HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution: IPv4 literals locally, DNS in online mode", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return dm_net_gethostbyname(n, 0); }
-HLE_FORCE("nnsocketGetHostByNameCancel", "cancellable name resolution: offline NULL; online system DNS", void *, h_nsk_GetHostCancel, const char *n, uint32_t id) { return dm_net_servers() ? dm_net_gethostbyname(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
+HLE_FORCE("nnsocketGetHostByNameCancel", "cancellable name resolution: offline NULL; online system DNS", void *, h_nsk_GetHostCancel, const char *n, uint32_t id) { return dm_net_online_enabled() ? dm_net_gethostbyname(n, id) : (dm_sk_set_errno(sk_net_down()), (void *)0); }
 HLE_FORCE("nnsocketRequestCancelHandle", "offline/LAN: 0 with ENETDOWN; online: a nonzero resolver cancel ID", uint32_t, h_nsk_RequestCancel, void) {
-    if (!dm_net_servers()) { dm_sk_set_errno(sk_net_down()); return 0; }
+    if (!dm_net_online_enabled()) { dm_sk_set_errno(sk_net_down()); return 0; }
     return dm_net_request_cancel_handle();
 }
 HLE_FORCE("nnsocketCancel", "offline/LAN: -1 with ENETDOWN; online: cancels lookups using the ID", int, h_nsk_Cancel, uint32_t id) {
-    return dm_net_servers() ? dm_net_cancel(id) : sk_fail();
+    return dm_net_online_enabled() ? dm_net_cancel(id) : sk_fail();
 }
 HLE_FORCE("nnsocketGetLastErrno", "the game's errno in network mode, as GetLastErrno reads it; the host's copy offline", int, h_nsk_GetErrno, void) { return dm_sk_errno(); }
 HLE_FORCE("nnsocketSetLastErrno", "the host's copy, and the game's errno in network mode", void, h_nsk_SetErrno, int e) { dm_sk_set_errno(e); }
