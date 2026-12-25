@@ -279,8 +279,6 @@ void hle_signal_system_event(void *g);   // hle_thread.c: signal a service-layer
 void hle_bind_system_event(void *g, int autoclear);   // On a guest thread, bind a guest SystemEvent to a kernel event
 void hle_destroy_system_event(void *g);   // On a guest thread, destroy a bound guest SystemEvent through nn::os::DestroySystemEvent
 void hle_clear_system_event(void *g);    // hle_thread.c: clear a bound service-layer SystemEvent (any thread)
-uint32_t hle_new_bound_event(void *key);   // hle_thread.c: a new kernel event's read end; its write end is bound to key, which the calls here then take as a SystemEvent
-void hle_drop_bound_event(void *key);       // Close that write end (the read end stays its owner's)
 int hle_signal_bound_system_event(void *g);   // hle_thread.c: signal a service-layer SystemEvent only if it is bound (any thread); 0 when it is not
 uint64_t hle_system_event_binding(void *g);   // Opaque lifetime ID of a binding, 0 if unbound; a rebind gets a new ID even if its address and handle are reused
 int hle_signal_system_event_binding(uint64_t binding);   // Signal only this binding lifetime (any thread); 0 after its write handle closes
@@ -299,7 +297,6 @@ typedef struct hle_transfer_mapping {
 // A service owns the in-place mapping independently of the guest's handle. Start with a zeroed record, kept at a stable address until unmapped.
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm);
 void hle_unmap_transfer_memory(hle_transfer_mapping *mapping);
-void hle_close_event_handle(uint32_t h);   // hle_thread.c: close an end of an event a host service holds, as svcCloseHandle does
 uint32_t hle_dup_readable_handle(uint32_t h);   // hle_thread.c: a second read end of a kernel event (the copy a service hands its client), 0 if h is no read end
 int hle_signal_event_handle(uint32_t write_end);   // hle_thread.c: signal a host-made kernel event by its write end (any thread); 0 once that end is closed
 // Page fault hook / hook before the host writes guest memory (crash.c; used for write-protect dirty page tracking)
@@ -332,7 +329,6 @@ int dm_guest_heap_write(uint64_t addr, const void *src, size_t len);   // hle_sv
 int dm_amiibo_scan(const char *path);            // 1 when loaded onto the reader, 0 when the file is not a raw amiibo dump, -1 when another amiibo is currently active
 void dm_amiibo_remove(void);                     // Take the amiibo off the reader (signals deactivate if found/mounted)
 int dm_amiibo_name(char *out, size_t cap);       // Copy the scanned amiibo's display name into out; 1 when one is on the reader, 0 when none
-#include "fork_dm.h"
 // Cheats (hle_cheats.c): Atmosphère-format cheat code files applied to the running game (docs/development.md "Cheats")
 void dm_cheats_init(void);            // Called once in host_preload after loading the modules (main.c): reads DM_CHEATS and friends, loads the build's file
 void dm_cheats_present(void);         // Per presented frame (called from hle_os.c dm_guest_frame_tick): applies the enabled cheats once
@@ -388,10 +384,4 @@ void dm_gfx_capture_cancel(uint64_t id);         // cancel a pending dm_gfx_capt
 void dm_shot_written(const char *path, int ok);   // The graphics side finished writing a screenshot to disk (diag.c: DM_TICK_HOLD=E:SHOT unfreezes on this)
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg);   // The same, then(arg) in place of the last _exit(0) (oe::ExecuteProgram: execve of the next program)
 void dm_host_shutdown(const char *why);   // Graceful exit (hle_lifecycle.c): stop background threads and audio, stop the pipeline prewarm, drain graphics, write the pipeline archive, then _exit(0); used by SIGTERM and oe::ExecuteProgram
-// The session's end without the process's (hle_lifecycle.c, hle_dormant.c; a game framework's dm_game_end): the graceful exit's order and its end line, then this image goes dormant
-// (its threads suspended for good, its timers, observers, devices and sockets stopped, its signal actions put back, guest memory given back) and done(arg) runs on the calling thread,
-// which then stays parked. On a failure or past its deadline the process exits with 0 as a quit does. dm_dormant: from the quiesce on, every callback into this image returns at once
-void dm_host_end(const char *why, void (*done)(void *), void *arg);
-#include "session_end.h"   // dm_dormant, DM_END_* and dm_end_on
-int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK (hle_dormant.c): a SIGTERM ends the session as dm_game_end does, watches the dormant process, then exits
-void dm_memstat_log(const char *when);   // memstat.m: one line of the process's memory (footprint, Metal, charged memory by class)
+#include "fork_dm.h"
