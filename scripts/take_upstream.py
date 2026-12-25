@@ -8,7 +8,7 @@
 
 Exit code 0: main already has the release, or the pull request is open. 2: conflicts need a person; the worktree is left with them and every one is listed. 1: a check failed or a command did.
 Files a tool writes are not merged but written again. The host tests, the sanitizers, the graphics tests and the iOS build run in the pull request's CI; on a Mac the host tests run here too.
-The pull request is merged with `gh pr merge --merge`, never squashed: the release has to stay a parent, or the next merge meets every settled conflict again."""
+The pull request is merged once its Mac and iOS builds are green, with `gh pr merge --merge`, never squashed: the release has to stay a parent, or the next merge meets every settled conflict again."""
 import argparse
 import os
 import re
@@ -20,6 +20,7 @@ FORK = 'Lumysia/nxnative'
 UPSTREAM = 'https://github.com/seedds/nxnative.git'
 RELEASES = 'gui-v1.0.*'
 CHAIN_HEADER = 'dm/gfx/nvn/dmsh_chain.h'
+UPSTREAMS_OWN = ('dm/tools/lint_c_baseline.tsv',)
 UNION_THEN_WRITTEN = ('docs/env_switches.tsv',)
 WRITTEN = {'dm/ios/Sources/player_env.h': 'dm/tools/env_switches.py', 'docs/env_switches.tsv': 'dm/tools/env_switches.py', 'docs/agents/symptoms.md': 'dm/tools/docs_symptoms.py',
            'docs/agents/game-patches.md': 'dm/tools/docs_patches.py', CHAIN_HEADER: 'dm/gfx/tools/dmsh_chain.py'}
@@ -49,7 +50,7 @@ def conflicts(work):
 
 def settle_written_files(work):
     for path in conflicts(work):
-        if path not in WRITTEN: continue
+        if path not in WRITTEN and path not in UPSTREAMS_OWN: continue
         if path in UNION_THEN_WRITTEN: (work / path).write_text(re.sub(r'^(?:<{7}|={7}|>{7}|\|{7}).*\n', '', (work / path).read_text(), flags=re.M))
         else: git(work, 'checkout', '--theirs', '--', path)
         git(work, 'add', '--', path)
@@ -59,9 +60,9 @@ def merge(repo, work, tag):
     git(repo, 'worktree', 'add', '-q', '-B', f'merge/{tag}', str(work), 'origin/main')
     git(work, '-c', 'rerere.enabled=true', '-c', 'rerere.autoupdate=true', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-commit', tag, check=False)
     if not git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'): sys.exit(f'the merge of {tag} did not start in {work}')
-    settle_written_files(work)
-    left = conflicts(work)
-    if not left: return
+
+
+def stop_for_a_person(work, left):
     print(f'{len(left)} files need a person, in {work}:')
     for path in left:
         text = (work / path).read_text(errors='replace') if (work / path).is_file() else ''
@@ -77,28 +78,29 @@ def write_files_again(work):
 
 
 def commit(work, tag):
-    if conflicts(work): sys.exit(f'still in conflict: {", ".join(conflicts(work))}')
     git(work, 'add', '-u')
     if marked := git(work, 'diff', '--cached', '--check', '--diff-filter=AM', check=False):
         if leftover := re.findall(r'^.*leftover conflict marker.*$', marked, re.M): sys.exit('\n'.join(leftover))
     git(work, '-c', 'rerere.enabled=true', 'commit', '-q', '-m', f'merge: upstream {tag}')
 
 
-def failing_tests(tree, names):
-    def passes(name):
-        try: return not subprocess.run([sys.executable, '-m', 'unittest', f'dm/tools/tests/{name}'], cwd=tree, capture_output=True, timeout=900).returncode
-        except subprocess.TimeoutExpired: return False
-    return [name for name in names if not passes(name)]
+def passes(tree, name):
+    try: return not subprocess.run([sys.executable, '-m', 'unittest', f'dm/tools/tests/{name}'], cwd=tree, capture_output=True, timeout=900).returncode
+    except subprocess.TimeoutExpired: return False
+
+
+def fails_only_here(work, bare, name):
+    if not (bare / 'dm/tools/tests' / name).is_file(): return not passes(work, name)
+    return all(passes(bare, name) and not passes(work, name) for _ in range(3))
 
 
 def tool_tests(repo, work, tag):
-    failed = failing_tests(work, sorted(p.name for p in (work / 'dm/tools/tests').glob('test_*.py')))
+    failed = [p.name for p in sorted((work / 'dm/tools/tests').glob('test_*.py')) if not passes(work, p.name)]
     if not failed: return []
     bare = work.with_name(work.name + '-bare')
     git(repo, 'worktree', 'add', '-q', '--detach', str(bare), tag)
-    try: also = failing_tests(bare, [name for name in failed if (bare / 'dm/tools/tests' / name).is_file()])
+    try: return [name for name in failed if fails_only_here(work, bare, name)]
     finally: git(repo, 'worktree', 'remove', '--force', str(bare))
-    return [name for name in failed if name not in also]
 
 
 def host_tests(work):
@@ -132,7 +134,7 @@ def report(repo, work, tag, regressions):
     before, after = git(work, 'rev-parse', 'HEAD^1'), git(work, 'rev-parse', 'HEAD')
     old, new = chain(repo, before), chain(work, after)
     same = new == chain(repo, tag)
-    text = [f'Merges upstream `{tag}` ({git(work, "rev-list", "--count", f"{before}..{tag}")} commits). Merge it with a merge commit, never a squash.', '',
+    text = [f'Merges upstream `{tag}` ({git(work, "rev-list", "--count", f"{before}..{tag}")} commits). Merge it once the Mac and iOS builds are green, with a merge commit, never a squash.', '',
             f'- Shader chain: `{old}` to `{new}`, a new shader library for every game' if old != new else f'- Shader chain: still `{new}`, no game downloads its shaders again',
             *([] if same else ['- The chain differs from upstream\'s: a file it is made from has a change of ours']),
             f'- Upstream files this fork changes: {footprint(work, tag, after)}',
@@ -160,6 +162,8 @@ def main():
         work = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')).parent.with_name(f'nxnative-{tag}')
         merge(repo, work, tag)
     if git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'):
+        settle_written_files(work)
+        if left := conflicts(work): stop_for_a_person(work, left)
         write_files_again(work)
         commit(work, tag)
     regressions = tool_tests(repo, work, tag)

@@ -26,24 +26,24 @@ static int unfair_free(os_unfair_lock *l) { if (!os_unfair_lock_trylock(l)) retu
 static int g_end_locks_free;   // gfx_release found none of the graphics locks held: the release steps after it may take them
 static void gfx_release(void) { @autoreleasepool {
     // A thread suspended in a syscall may hold one of these for good: leave everything as it is then (the pages stay mapped) rather than wait for a lock that is never given back.
-    if (!mu_free(&g_mu) || !mu_free(&g_smu) || !mu_free(&g_res_mu) || !mu_free(&g_deferred_mu) || !unfair_free(&g_rmu) || !unfair_free(&g_big_retire_lk)) { MLOG("the end: a graphics lock is held by a suspended thread; the Metal buffers over guest memory stay"); return; }
+    if (!unfair_free(&g_mu) || !unfair_free(&g_smu) || !unfair_free(&g_res_mu) || !mu_free(&g_deferred_mu) || !unfair_free(&g_rmu) || !unfair_free(&g_big_retire_lk)) { MLOG("the end: a graphics lock is held by a suspended thread; the Metal buffers over guest memory stay"); return; }
     g_end_locks_free = 1;
     NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     for (int i = 0; i < g_npool; i++) if (g_pools[i].buf) [bufs addObject:g_pools[i].buf];
     for (id<MTLBuffer> b in g_keep) [bufs addObject:b];
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     os_unfair_lock_lock(&g_big_retire_lk); for (id<MTLBuffer> b in g_big_retire) [bufs addObject:b]; os_unfair_lock_unlock(&g_big_retire_lk);
     big_drop_chunk_textures(bufs, 0);   // the textures, views and sharing-table entries standing on them (the routine that a promoted pool uses for its old chunks)
     pthread_mutex_lock(&g_deferred_mu); [g_deferred removeAllObjects]; pthread_mutex_unlock(&g_deferred_mu);   // retired objects waiting for a fence that no submission makes
-    pthread_mutex_lock(&g_mu);
+    os_unfair_lock_lock(&g_mu);
     NSUInteger nb = bufs.count; int np = g_npool;
     for (int i = 0; i < g_npool; i++) g_pools[i].buf = nil;
     g_npool = 0; free(g_pools); g_pools = NULL; g_cap = 0; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); g_pool_res_n = 0;
     for (int k = 0; k < g_nbig; k++) free(g_big[k].chunk);
     g_nbig = 0; atomic_store(&g_big_n, 0); atomic_store(&g_big_chunked_n, 0);
     [g_keep removeAllObjects];
-    pthread_mutex_unlock(&g_mu);
+    os_unfair_lock_unlock(&g_mu);
     os_unfair_lock_lock(&g_big_retire_lk); [g_big_retire removeAllObjects]; atomic_store_explicit(&g_big_retire_n, 0, memory_order_release); os_unfair_lock_unlock(&g_big_retire_lk);
     bufs = nil;
     MLOG("the end: %lu Metal buffers over %d memory pools given back, with the textures standing on them", (unsigned long)nb, np);
@@ -56,13 +56,13 @@ static void gfx_purge(void) { @autoreleasepool {
     if (!g_end_locks_free) return;
     // Only once the GPU has finished every submission (the graceful exit's drain): an allocation emptied under work still running would fault the GPU
     if (g_done < g_fence && !(g_ev && g_ev.signaledValue >= g_fence)) { MLOG("the end: the GPU has not finished submission %llu; its allocations stay", (unsigned long long)g_fence); return; }
-    pthread_mutex_lock(&g_res_mu);
+    os_unfair_lock_lock(&g_res_mu);
     NSMutableArray *all = [NSMutableArray arrayWithArray:g_res_objects.allObjects ?: @[]];
     if (g_res) [all addObjectsFromArray:g_res.allAllocations];
     if (g_snap_res) [all addObjectsFromArray:g_snap_res.allAllocations];
     [g_res_objects removeAllObjects];
     g_res = nil; g_snap_res = nil; atomic_store(&g_res_alloc_bytes, 0);
-    pthread_mutex_unlock(&g_res_mu);
+    os_unfair_lock_unlock(&g_res_mu);
     uint64_t bytes = 0; unsigned n = 0; NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     for (id o in all) {
         if ([seen containsObject:o]) continue;

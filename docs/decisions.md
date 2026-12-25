@@ -28,6 +28,8 @@ A line of ours inside an upstream file is a conflict waiting for the next releas
 
 `git diff --shortstat --diff-filter=M <tag> main` is the measure.
 
-## Upstream's clang-tidy baseline is not edited (2026-12-25)
+## An upstream merge waits for the Mac and iOS builds, and the lint baseline is upstream's (2026-12-25)
 
-Some findings upstream lists do not show up on this repository's runners, and `lint-c` fails on those too. `lint-c` is switched off in the repository settings, and `fork-lint-c` fails only on findings above the baseline.
+The merge of `gui-v1.0.202612250739` had no conflict in `nvn_mtl.m` and did not compile: upstream had made three `pthread_mutex_t` an `os_unfair_lock`, which our session end still took as mutexes. So an upstream merge goes into `main` only after its Mac and iOS builds are green.
+
+`dm/tools/lint_c_baseline.tsv` stays the file upstream has. When `lint-c` says after a merge that many findings are gone, look for a source that does not compile before running `--update`: the static analyzer skips such a source, and its findings only seem fixed.
