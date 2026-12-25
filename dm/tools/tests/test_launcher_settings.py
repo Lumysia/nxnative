@@ -239,6 +239,11 @@ class LauncherSettingsTests(unittest.TestCase):
             self.assertEqual((row['kind'], row['min'], row['max'], row['default'], row['step']), ('range', lo, 1, default, step))
             self.assertEqual(row['needs'], 'DM_VIEWPORT_CUSTOM=1')
 
+    def test_right_stick_starts_on_only_where_the_profile_has_the_full_pad(self):   # its undrawn area takes the right third's touches, which a game played by touch reads
+        for gid, shown in ((BOTW, '1'), (WONDER, '0'), ('010047700D540000', '0')):
+            with self.subTest(game=gid):
+                self.assertEqual(build(gid, 'nvn', 'ios')['DM_TOUCH_RIGHT_STICK']['default'], shown)
+
     def test_defaults_follow_each_platform_host(self):
         # nvn_mtl.m pso4_on and nvn_rec.h rec_on: on by default on both iOS and Mac for every NVN game.
         for gid in (BOTW, WONDER):

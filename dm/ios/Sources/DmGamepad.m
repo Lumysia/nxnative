@@ -6,7 +6,7 @@
 //   Virtual gamepad: top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; L3 / R3 (small round keys in the top row, inward of ZL / ZR);
 //     the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone), the D-pad inward of and below the left stick (8-way; when the left stick is hidden in Touch controls, the D-pad moves into the bottom-left thumb spot and expands to match the left stick's size),
 //     the A (right) B (bottom) X (top) Y (left) diamond in the bottom-right corner (sliding a finger between keys switches keys), and a right stick that is not drawn (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius).
-//     Left stick, D-pad, Right stick and L3 / R3 are all on by default and individually toggleable in the in-game Touch controls menu.
+//     Left stick, D-pad and L3 / R3 are on by default, the right stick only for a game whose profile says pad_layout full (DM_GAME_PAD_RIGHT_STICK: elsewhere its undrawn area would take touches a game played by touch reads); each is toggleable in the in-game Touch controls menu.
 //   Touch-down ownership: the menu button where it is nearer than a locked key (a view of its own, DmMenuButton), locked keys next (shoulders, − / +, L3 / R3), then whichever of the diamond, the D-pad and the left stick has the smallest distance / grab radius (the left stick's grab circle borders the D-pad),
 //     then the right stick for a touch in the right third.
 //   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
@@ -275,7 +275,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
     BOOL _ignoreSaved;                             // DM_SAVED_CHOICES=0: start from defaults and leave saved touch preferences alone
     BOOL _swapFace;                                // A/B and X/Y swapped on the touch diamond
-    BOOL _hidden[P_N];                             // hidden touch controls (all shown by default)
+    BOOL _hidden[P_N];                             // hidden touch controls (shownByDefault until the player picks)
     int _padScale, _padOpacity;                    // controls size (80/100/120 %) and opacity (25/50/75/100 %)
     UIColor *_cIdle, *_cOn, *_cLine, *_cRingFill, *_cText, *_cTextOn;   // opacity-scaled leaf layer colors (keeps _controls.opacity == 1)
 }
@@ -307,6 +307,7 @@ static BOOL envInt(const char *name, int *out) {
     *out = (int)n;
     return YES;
 }
+static BOOL shownByDefault(int c) { return c != P_RSTICK || DM_GAME_PAD_RIGHT_STICK; }   // the right stick only where the profile asks for it (pad_layout full)
 static const char *const k_shown_env[P_N] = {"DM_TOUCH_LEFT_STICK", "DM_TOUCH_DPAD", "DM_TOUCH_RIGHT_STICK", "DM_TOUCH_STICK_BUTTONS"};   // settings.tsv, in P_* order
 static BOOL validScale(int pct) { return pct == 80 || pct == 100 || pct == 120; }
 static BOOL validOpacity(int pct) { return pct == 25 || pct == 50 || pct == 75 || pct == 100; }
@@ -356,6 +357,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
         _ignoreSaved = ignoreSaved && !strcmp(ignoreSaved, "0");
         _padScale = 100; _padOpacity = 100;
+        for (int c = 0; c < P_N; c++) _hidden[c] = !shownByDefault(c);
         CGPoint savedPos = CGPointZero;
         if (!_ignoreSaved && parseMenuPosition([NSUserDefaults.standardUserDefaults stringForKey:k_menu_position_key], &savedPos)) {
             _menuPosition = savedPos;
@@ -421,7 +423,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (int)padOpacity { return _padOpacity; }
 - (BOOL)customChanged {
     if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;
-    for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
+    for (int c = 0; c < P_N; c++) if (_hidden[c] == shownByDefault(c)) return YES;
     return NO;
 }
 - (void)loadCustomPrefs {
@@ -460,7 +462,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSMutableArray *a = [NSMutableArray arrayWithCapacity:P_N];
     BOOL any = NO;
-    for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c]) any = YES; }
+    for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c] == shownByDefault(c)) any = YES; }
     if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];
 }
 - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls.opacity stays 1 (no full-screen off-screen compositing pass)
@@ -521,7 +523,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (void)resetCustomPrefs {
     [self reset];
     _swapFace = NO;
-    memset(_hidden, 0, sizeof _hidden);
+    for (int c = 0; c < P_N; c++) _hidden[c] = !shownByDefault(c);
     _padScale = 100; _padOpacity = 100;
     if (!_ignoreSaved) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;

@@ -47,7 +47,7 @@ DM_TOUCH_OPACITY	choice	25=25%,50=50%,75=75%,100=100%	100	platform:ios	Controls	
 DM_TOUCH_SWAP_FACE	toggle	-	0	platform:ios	Controls	Swap A/B and X/Y
 DM_TOUCH_LEFT_STICK	toggle	-	1	platform:ios	Controls	Left stick
 DM_TOUCH_DPAD	toggle	-	1	platform:ios	Controls	D-pad
-DM_TOUCH_RIGHT_STICK	toggle	-	1	platform:ios	Controls	Right stick
+DM_TOUCH_RIGHT_STICK	toggle	-	DM_GAME_PAD_RIGHT_STICK	platform:ios	Controls	Right stick
 DM_TOUCH_STICK_BUTTONS	toggle	-	1	platform:ios	Controls	L3 / R3
 DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic
 DM_RUMBLE_GAIN	range	0:16:0.5	1.0	always	Controls	Rumble strength		needs=DM_RUMBLE=1

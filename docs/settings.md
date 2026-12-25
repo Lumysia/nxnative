@@ -154,7 +154,7 @@ iPhone and iPad. Controls the gear that opens the [in-game menu](#in-game-menu).
 
 ### Touch controls
 
-iPhone and iPad. **Tap** removes the touch controls so every touch goes to the game's touch screen (handheld mode only; on for games played by touch, such as Balatro). **Touch control size** (80%, 100%, 120%), **Touch control opacity** (25% to 100%), **Swap A/B and X/Y**, and **Left stick**, **D-pad**, **Right stick** and **L3 / R3** each shown or hidden shape the touch gamepad. They change at once from the [in-game menu](#in-game-menu) while the touch gamepad shows (not in Tap, with a controller connected, or after keyboard play hid it).
+iPhone and iPad. **Tap** removes the touch controls so every touch goes to the game's touch screen (handheld mode only; on for games played by touch, such as Balatro). **Touch control size** (80%, 100%, 120%), **Touch control opacity** (25% to 100%), **Swap A/B and X/Y**, and **Left stick**, **D-pad**, **Right stick** and **L3 / R3** each shown or hidden shape the touch gamepad. **Right stick** starts on only in games that use it for the camera (`pad_layout full`): it is not drawn and takes touches on the right third of the screen, which a game played by touch needs. They change at once from the [in-game menu](#in-game-menu) while the touch gamepad shows (not in Tap, with a controller connected, or after keyboard play hid it).
 
 ### Game rumble
 
@@ -393,7 +393,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Tap (iPhone and iPad) | `DM_TOUCH_TAP` | `1`, `0` (default from the game profile's `pad_layout`) |
 | Touch control size, opacity | `DM_TOUCH_SIZE`, `DM_TOUCH_OPACITY` | `80`, `100`, `120`; `25`, `50`, `75`, `100` (percent) |
 | Swap A/B and X/Y | `DM_TOUCH_SWAP_FACE` | `1`, `0` |
-| Left stick, D-pad, Right stick, L3 / R3 | `DM_TOUCH_LEFT_STICK`, `DM_TOUCH_DPAD`, `DM_TOUCH_RIGHT_STICK`, `DM_TOUCH_STICK_BUTTONS` | `1` shown (default), `0` hidden |
+| Left stick, D-pad, Right stick, L3 / R3 | `DM_TOUCH_LEFT_STICK`, `DM_TOUCH_DPAD`, `DM_TOUCH_RIGHT_STICK`, `DM_TOUCH_STICK_BUTTONS` | `1` shown, `0` hidden; shown by default, the right stick only for a game whose profile has `pad_layout full` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
