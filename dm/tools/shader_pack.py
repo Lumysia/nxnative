@@ -12,7 +12,8 @@
 # Usage: shader_pack.py pack <image> <out folder> [--base PACK [ITS_BASE]]...   the pack as <out folder>/<image's name>, and what it needs beside it as <name without .img>.base. The bases are
 #                                                                              tried in the order given; one that holds this very image is taken as it is
 #        shader_pack.py unpack <pack> <image>                                   the image back
-import argparse, array, concurrent.futures, hashlib, itertools, mmap, os, shutil, struct, sys, tempfile
+# SHADER_PACK_PROGRESS=json: the bytes done go to stdout as the progress lines of build_ipa_from_nsp.py --progress json, for a program that shows them
+import argparse, array, concurrent.futures, hashlib, itertools, json, mmap, os, shutil, struct, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,6 +27,7 @@ SHARED = 0.75    # of the image's bytes, in files the base has by name: under it
 OVERLAY = 0.25   # of the base's size: a pack that grows past it is replaced by a whole one, the next base
 COLUMNS = 'QIII'
 WORKERS = os.cpu_count() or 4
+PROGRESS = os.environ.get('SHADER_PACK_PROGRESS') == 'json'
 
 
 def columns(raw, count):
@@ -59,6 +61,20 @@ def decompress(frame, size, prefix=None):
     return out
 
 
+def counted(step, sizes, results):
+    """The results as they come, telling how many bytes of the step are done, at most twice a second"""
+    total, done, begun = sum(sizes), 0, time.monotonic(); told = begun - 1
+    for size, result in zip(sizes, results):
+        done += size; now = time.monotonic()
+        if PROGRESS and (done == total or now - told >= 0.5):
+            told = now; eta = (now - begun) * (total - done) / done if now - begun > 2 else None
+            print(json.dumps({'ev': 'progress', 'step': step, 'done': done, 'total': total, 'unit': 'B', 'eta': eta}), flush=True)
+        yield result
+
+
+class NotAPack(ValueError): pass
+
+
 def raw_prefix(data): return zstd_mod().ZstdDict(data, is_raw=True)
 
 
@@ -67,7 +83,7 @@ class Pack:
         self.path = Path(path)
         with open(path, 'rb') as f:
             head = f.read(HEAD.size)
-            if len(head) != HEAD.size or head[:8] != MAGIC: raise ValueError(f'not a shader pack: {path}')
+            if len(head) != HEAD.size or head[:8] != MAGIC: raise NotAPack(f'not a shader pack: {path}')
             _, self.image_size, self.image, self.base, self.count, self.index_size, table, dictionary, dictionary_frame, _ = HEAD.unpack(head)
             self.dictionary = decompress(f.read(dictionary_frame), dictionary) if dictionary else b''
             raw = decompress(f.read(table), self.index_size + self.count * struct.calcsize('<' + COLUMNS))
@@ -102,7 +118,7 @@ class Pack:
                     prefix = raw_prefix(prefix).as_prefix
                 return decompress(os.pread(f.fileno(), self.stored[k], self.frames[k]), size, prefix)
             image.seek(romfs.HEAD.size)
-            for at, data in zip(self.at, each(one, range(self.count))):
+            for at, data in zip(self.at, counted('checking', self.size, each(one, range(self.count)))):
                 image.write(bytes(at - image.tell())); image.write(data)
             image.write(bytes(index_at - image.tell())); image.flush()
             with mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as whole:
@@ -177,7 +193,7 @@ def write(image, out, base=None):
 
     with open(out, 'wb') as f, tempfile.TemporaryFile(dir=os.path.dirname(out)) as body:
         stored, reference = array.array('I'), array.array('I')
-        for frame, k in each(one, files): body.write(frame); stored.append(len(frame)); reference.append(k)
+        for frame, k in counted('compressing', [size for _, size in files], each(one, files)): body.write(frame); stored.append(len(frame)); reference.append(k)
         table = index + array.array('Q', (at for at, _ in files)).tobytes() + array.array('I', (size for _, size in files)).tobytes() + stored.tobytes() + reference.tobytes()
         table_frame = zstd.compress(table, LEVEL)
         dictionary_frame = zstd.compress(dictionary, options={zstd.CompressionParameter.compression_level: LEVEL, zstd.CompressionParameter.window_log: 25}) if dictionary else b''
@@ -224,9 +240,10 @@ def pack(image, folder, bases, say=print):
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder, prefix='.pack-') as work, Mapped(image) as data:
         digest = digest_of(memoryview(data)); work = Path(work); made = work / 'made'
-        tried = set()
+        tried, unpacked = set(), set()
         for path, under in bases:
             try: old = Pack(path)
+            except NotAPack: unpacked.add(path); continue
             except (OSError, ValueError) as e: say(f'base left out: {e}'); continue
             if old.image == digest:
                 say(f'{image.name}: the same image as an earlier build')
@@ -246,6 +263,7 @@ def pack(image, folder, bases, say=print):
             clone(root, beside); os.replace(made, target)
             say(f'{image.name}: {image.stat().st_size} bytes as {target.stat().st_size}, on a base of {beside.stat().st_size}')
             return [target, beside]
+        if unpacked: say(f'{len(unpacked)} earlier librar{"y" if len(unpacked) == 1 else "ies"} left out: not packed')
         write(data, made); check(Pack(made), data, work / 'check'); os.replace(made, target)
         say(f'{image.name}: {image.stat().st_size} bytes as {target.stat().st_size}')
         return [target]
