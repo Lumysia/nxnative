@@ -24,6 +24,23 @@ void dm_ldn_leave(const char *why) { ldn_leave(&g_ldn, why); }
 // connect or a scan returns before the guest threads are paused; again at DM_END_STOP, for a network the game began in between (leaving one that is left does nothing)
 static void ldn_wake(void) { ldn_leave(&g_ldn, "the session ended"); }
 static void ldn_end(void) { ldn_leave(&g_ldn, "the session ended"); }
+static void ldn_end_with_session(void) { dm_end_on(DM_END_WAKE, "local wireless", ldn_wake); dm_end_on(DM_END_STOP, "local wireless", ldn_end); }
+
+// The SDK's own client asks ldn:u for the same (ldn_sv_open below), and is what its functions the host does not take over use: the radio's settings, action frames, older overloads
+static atomic_int g_ldn_own;
+static Result ldn_own_open(void) {
+    Result (*own)(void) = (Result (*)(void))dm_sdk_own("_ZN2nn3ldn10InitializeEv");
+    Result r = own ? own() : ldn_init(&g_ldn);
+    atomic_store(&g_ldn_own, own && !r);
+    static atomic_int told;
+    if (dm_net_local_play() && !atomic_exchange(&told, 1)) LOG("ldn: Initialize for local play (%s): 0x%x", dm_net_vlan() ? "vlan" : "lan", (unsigned)r);
+    return r;
+}
+static void ldn_own_close(void) {
+    void (*own)(void) = (void (*)(void))dm_sdk_own("_ZN2nn3ldn8FinalizeEv");
+    if (atomic_exchange(&g_ldn_own, 0) && own) own();
+    ldn_fini(&g_ldn);
+}
 
 // ---------- ldn:u by name ----------
 // For a client of its own ([LDN services](https://switchbrew.org/wiki/LDN_services)): the same console in the same room as the nn::ldn functions above
@@ -126,3 +143,18 @@ SF_IFACE(ldn_creator, "ldn:u", CALL(0, ldn_sv_new), OBJECT(1, ldn_monitor));
 SF_TABLE_SERVICE("ldn:u", ldn_creator);
 uint64_t dm_ldn_communication_id(void);   // hle_lp2p_sv.c
 uint64_t dm_ldn_communication_id(void) { return ldn_resolve_lcid(&g_ldn, UINT64_MAX); }
+
+#pragma pop_macro("RES_FAIL")
+#undef setsockopt
+#undef bind
+#undef listen
+#undef close
+#undef accept
+#undef connect
+#undef recvfrom
+#undef sendto
+#undef sendmsg
+#undef dm_net_lan_isolated
+#undef dm_net_ipconfig
+#undef dm_net_lan_peer_interface
+#undef dm_net_lan_peer_addresses

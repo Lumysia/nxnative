@@ -1,15 +1,11 @@
-// nn::ldn (local wireless): outside DM_NETWORK=lan or vlan (or after the room is gone), the answers of a console whose wireless communication is off (airplane mode): every call returns
-// 0x2ECB (2203-0023), the state stays 0/None, nifm and settings report wireless off, and no sockets or threads are made. That Result is the one a game's local
-// play layer tells apart and shows its own "local communication is unavailable" message for (Clubhouse Games: 51 Worldwide Classics checks Initialize's
-// result for 0x2ECB and 0x30CB and sends any other failure to the error applet). yuzu and its successors answer it for no network interface.
+// nn::ldn (local wireless): offline by default (every call fails, state is 0/None, no sockets or threads).
 // Under DM_NETWORK=lan, runs both Access Point (host) and Station (joiner) roles over the standard ldn_mitm LAN protocol (UDP/TCP port 11452, 12-byte magic 0x11451400 header,
 // zero-run compression, Scan/ScanResp/Connect/SyncNetwork). Interoperates with other nxnative instances on Wi-Fi (discovered via lan_discovery.m or DM_LAN_PEERS) and with
 // Switches running spacemeowx2/ldn_mitm. On-link LAN isolation (IP_TTL=1, IP_BOUND_IF / IP_PKTINFO interface pinning, on-link peer admission via dm_net_lan_peer_interface) matches hle_net_backend.c.
 //
 // Station wire verification and ACNH 3.0.3 diagnosis (pctl, nifm local mode, friends PlayHistoryRegistrationKey): PR #871 (Skeletron72).
-#include "sf_table.h"
+#include "hle.h"
 #include "net_socket.h"
-#include "net_vlan.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,8 +20,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
-static void ldn_wake(void);
-static void ldn_end(void);
+#include "fork_ldn_transport.h"
 
 // Horizon nn::ldn ABI layouts (switchbrew / libnx / ldn_mitm)
 typedef struct { uint8_t raw[6]; } ldn_mac;
@@ -117,7 +112,6 @@ enum {
     LDN_RES_INVALID_STATE = (32u << 9) | 203u,   // 0x40CB
     LDN_RES_CONNECT_FAILED = (65u << 9) | 203u,  // 0x82CB
     LDN_RES_INVALID_ARG = (96u << 9) | 203u,     // 0xC0CB
-    LDN_RES_WIRELESS_OFF = (23u << 9) | 203u,    // 0x2ECB, 2203-0023: wireless communication is off (airplane mode)
 };
 
 typedef struct {
@@ -235,7 +229,6 @@ static int ldn_local_ip(const ldn_ctx *ctx, uint32_t *ip_n, uint32_t *mask_n) {
         if (mask_n) *mask_n = ctx->test_mask_n ? ctx->test_mask_n : htonl(0xff000000u);
         return 0;
     }
-    if (dm_net_vlan()) return dm_vlan_config(ip_n, mask_n);
     uint32_t ip = 0, mask = 0;
     if (dm_net_ipconfig(&ip, &mask) || !ip) return -1;
     if (ip_n) *ip_n = ip;
@@ -245,7 +238,6 @@ static int ldn_local_ip(const ldn_ctx *ctx, uint32_t *ip_n, uint32_t *mask_n) {
 
 static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
     if (ctx->test_loopback) return (ntohl(ip_n) >> 24) == 127;
-    if (dm_net_vlan()) return dm_vlan_member(ip_n) && !dm_vlan_broadcast(ip_n);
     return dm_net_lan_peer_interface(ip_n) != 0;
 }
 
@@ -395,19 +387,11 @@ typedef union {
     unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))];
 } ldn_pktinfo;
 
-static ssize_t ldn_recvfrom(const ldn_ctx *ctx, int fd, void *buf, size_t size, struct sockaddr_in *from, socklen_t *flen) {
-    if (ctx->test_loopback || !dm_net_vlan()) return recvfrom(fd, buf, size, MSG_DONTWAIT, (struct sockaddr *)from, flen);
-    *from = (struct sockaddr_in){.sin_len = sizeof *from, .sin_family = AF_INET};
-    *flen = sizeof *from;
-    return dm_vlan_recvfrom(fd, buf, size, MSG_DONTWAIT, &from->sin_addr.s_addr, &from->sin_port);
-}
-
 static int ldn_send_udp(const ldn_ctx *ctx, int fd, int type, const void *data, size_t size,
                         const struct sockaddr_in *to, unsigned ifindex, uint32_t src_ip_n) {
     uint8_t pkt[LDN_BUF];
     size_t plen = 0;
     if (ldn_encode(type, data, size, pkt, sizeof pkt, &plen)) { errno = EINVAL; return -1; }
-    if (!ctx->test_loopback && dm_net_vlan()) return dm_vlan_sendto(fd, pkt, plen, MSG_DONTWAIT, to->sin_addr.s_addr, to->sin_port) < 0 ? -1 : 0;
     if (!ctx->test_loopback && (ifindex || src_ip_n)) {
         struct iovec io = {pkt, plen};
         ldn_pktinfo control = {0};
@@ -572,10 +556,6 @@ static int ldn_ap_accept_node(ldn_ctx *ctx, ldn_client clients[LDN_MAX_CLIENTS],
     return 0;
 }
 
-// A network's own sockets on a room's network: the relay brings players only to what is open (net_vlan.h)
-static void ldn_reachable(int fd) { if (dm_net_vlan()) dm_vlan_open(fd); }
-static void ldn_close_reachable(int fd) { if (dm_net_vlan()) dm_vlan_close(fd); close(fd); }
-
 static void *ldn_ap_thread(void *raw) {
     ldn_ap_arg *arg = raw;
     ldn_ctx *ctx = arg->ctx;
@@ -639,7 +619,7 @@ static void *ldn_ap_thread(void *raw) {
                 uint8_t dgram[LDN_BUF];
                 struct sockaddr_in from = {0};
                 socklen_t flen = sizeof from;
-                ssize_t got = ldn_recvfrom(ctx, udp_fd, dgram, sizeof dgram, &from, &flen);
+                ssize_t got = recvfrom(udp_fd, dgram, sizeof dgram, MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
                 if (got < 0) break;
                 if (flen != sizeof from || from.sin_family != AF_INET || !ldn_peer_allowed(ctx, from.sin_addr.s_addr)) continue;
                 int ptype = -1;
@@ -650,7 +630,7 @@ static void *ldn_ap_thread(void *raw) {
                     snap = ctx->info;
                     pthread_mutex_unlock(&ctx->mu);
                     if (created) {
-                        unsigned ifindex = ctx->test_loopback || dm_net_vlan() ? 0 : dm_net_lan_peer_interface(from.sin_addr.s_addr);
+                        unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(from.sin_addr.s_addr);
                         int rc = ldn_send_udp(ctx, udp_fd, LDN_PKT_SCANRESP, &snap, sizeof snap, &from, ifindex, 0);
                         int err = rc < 0 ? errno : 0;
                         if (!ctx->test_loopback && atomic_fetch_add(&ctx->log_ap_scan, 1) < 8) {
@@ -672,12 +652,10 @@ static void *ldn_ap_thread(void *raw) {
                 socklen_t plen = sizeof peer;
                 int cfd = accept(tcp_fd, (struct sockaddr *)&peer, &plen);
                 if (cfd < 0) break;
-                int vlan = !ctx->test_loopback && dm_net_vlan();
-                if (vlan && dm_vlan_accepted(cfd, &peer.sin_addr.s_addr, &peer.sin_port) < 0) { close(cfd); continue; }
-                unsigned ifindex = ctx->test_loopback || vlan ? 0 : dm_net_lan_peer_interface(peer.sin_addr.s_addr);
+                unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(peer.sin_addr.s_addr);
                 if (plen != sizeof peer || peer.sin_family != AF_INET || !ldn_peer_allowed(ctx, peer.sin_addr.s_addr) ||
                     ldn_set_sock_defaults(cfd, 1) ||
-                    (!ctx->test_loopback && !vlan && (!ifindex || setsockopt(cfd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0))) {
+                    (!ctx->test_loopback && (!ifindex || setsockopt(cfd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0))) {
                     close(cfd);
                     continue;
                 }
@@ -730,8 +708,8 @@ static void *ldn_ap_thread(void *raw) {
     }
 
     for (int i = 0; i < LDN_MAX_CLIENTS; i++) if (clients[i].fd >= 0) close(clients[i].fd);
-    ldn_close_reachable(udp_fd);
-    ldn_close_reachable(tcp_fd);
+    close(udp_fd);
+    close(tcp_fd);
     return NULL;
 }
 
@@ -852,8 +830,8 @@ static void ldn_stop_sta_locked(ldn_ctx *ctx) {
 
 // ---------- Core operations (used by HLE_FORCE hooks and unit tests) ----------
 static Result ldn_init(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
-    if (ctx == &g_ldn) { dm_net_set_ldn_peers(ldn_global_room_peers); dm_end_on(DM_END_WAKE, "local wireless", ldn_wake); dm_end_on(DM_END_STOP, "local wireless", ldn_end); }
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    if (ctx == &g_ldn) { dm_net_set_ldn_peers(ldn_global_room_peers); ldn_end_with_session(); }
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_INIT;
@@ -890,7 +868,7 @@ static int ldn_get_state(ldn_ctx *ctx) {
 }
 
 static Result ldn_open_ap(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_AP;
@@ -905,7 +883,7 @@ static Result ldn_open_ap(ldn_ctx *ctx) {
 }
 
 static Result ldn_close_ap(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP && ctx->state != LDN_AP_CREATED) {
         pthread_mutex_unlock(&ctx->mu);
@@ -922,7 +900,7 @@ static Result ldn_close_ap(ldn_ctx *ctx) {
 }
 
 static Result ldn_open_sta(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_STA;
@@ -934,7 +912,7 @@ static Result ldn_open_sta(ldn_ctx *ctx) {
 }
 
 static Result ldn_close_sta(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA && ctx->state != LDN_STA_CONNECTED) {
         pthread_mutex_unlock(&ctx->mu);
@@ -952,7 +930,7 @@ static Result ldn_close_sta(ldn_ctx *ctx) {
 
 static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
                                  const ldn_secprm *secprm, const ldn_usercfg *user) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!cfg || !sec || !user) return LDN_RES_INVALID_ARG;
     uint32_t ip_n = 0, mask_n = 0;
     if (ldn_local_ip(ctx, &ip_n, &mask_n)) return RES_FAIL;
@@ -974,7 +952,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         .sin_len = sizeof bind_addr,
         .sin_family = AF_INET,
         .sin_port = htons(want_port),
-        .sin_addr.s_addr = ctx->test_loopback || dm_net_vlan() ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
+        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
     };
     if (ldn_set_sock_defaults(tcp_fd, 1) || ldn_set_sock_defaults(udp_fd, 0) ||
         setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
@@ -1003,8 +981,6 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         pthread_mutex_unlock(&ctx->mu);
         return RES_FAIL;
     }
-    ldn_reachable(tcp_fd);
-    ldn_reachable(udp_fd);
 
     uint32_t ip_h = ntohl(ip_n);
     ldn_mac mac;
@@ -1046,7 +1022,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     ldn_ap_arg *arg = malloc(sizeof *arg);
     if (!arg) {
         ldn_close_pipe(ctx->ap_wake);
-        ldn_close_reachable(tcp_fd); ldn_close_reachable(udp_fd);
+        close(tcp_fd); close(udp_fd);
         pthread_mutex_unlock(&ctx->mu);
         return RES_FAIL;
     }
@@ -1064,7 +1040,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     if (pthread_create(&ctx->ap_thread, NULL, ldn_ap_thread, arg) != 0) {
         free(arg);
         ldn_close_pipe(ctx->ap_wake);
-        ldn_close_reachable(tcp_fd); ldn_close_reachable(udp_fd);
+        close(tcp_fd); close(udp_fd);
         ctx->info = prev_info;
         ctx->state = LDN_AP;
         ctx->bound_port = 0;
@@ -1081,7 +1057,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
 }
 
 static Result ldn_destroy_network(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ldn_stop_ap_locked(ctx);
@@ -1096,15 +1072,6 @@ static Result ldn_destroy_network(ldn_ctx *ctx) {
 
 static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n, uint32_t mask_n, uint16_t port,
                                  int bcast_ok, size_t *out_peers, int *out_sent, int *out_err) {
-    if (!ctx->test_loopback && dm_net_vlan()) {
-        struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_BROADCAST};
-        if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &to, 0, 0) == 0) {
-            if (out_sent) (*out_sent)++;
-        } else if (out_err && !*out_err) {
-            *out_err = errno;
-        }
-        return;
-    }
     if (ctx->test_loopback) {
         struct sockaddr_in to = {
             .sin_len = sizeof to,
@@ -1147,7 +1114,7 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
 
 static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, const ldn_filter *f, int is_private) {
     if (out_count) *out_count = 0;
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!out || !out_count || max <= 0) return LDN_RES_INVALID_ARG;
     if (ldn_get_state(ctx) == LDN_NONE) return LDN_RES_INVALID_STATE;
 
@@ -1167,13 +1134,12 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
         .sin_len = sizeof local_bind,
         .sin_family = AF_INET,
         .sin_port = 0,
-        .sin_addr.s_addr = ctx->test_loopback || dm_net_vlan() ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
+        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
     };
     if (bind(fd, (const struct sockaddr *)&local_bind, sizeof local_bind) < 0) {
         close(fd);
         return RES_FAIL;
     }
-    ldn_reachable(fd);
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
     int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
@@ -1203,7 +1169,7 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
         for (int k = 0; k < 16; k++) {
             struct sockaddr_in from = {0};
             socklen_t flen = sizeof from;
-            ssize_t got = ldn_recvfrom(ctx, fd, dgram, sizeof dgram, &from, &flen);
+            ssize_t got = recvfrom(fd, dgram, sizeof dgram, MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
             if (got < 0) break;
             if (flen != sizeof from || from.sin_family != AF_INET || !ldn_peer_allowed(ctx, from.sin_addr.s_addr)) continue;
             int ptype = -1;
@@ -1226,7 +1192,7 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
             if (!dup && nfound < (int)(sizeof found / sizeof *found)) found[nfound++] = ni;
         }
     }
-    ldn_close_reachable(fd);
+    close(fd);
 
     int written = 0;
     for (int i = 0; i < nfound && written < max; i++) {
@@ -1249,16 +1215,15 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
 }
 
 static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg *user, int version) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!ni || !user) return LDN_RES_INVALID_ARG;
     if (!ni->ldn.node_count || !ni->ldn.nodes[0].ipv4) return LDN_RES_CONNECT_FAILED;
 
     uint32_t local_ip_n = 0, mask_n = 0;
     if (ldn_local_ip(ctx, &local_ip_n, &mask_n)) return LDN_RES_CONNECT_FAILED;
     uint32_t host_n = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(ni->ldn.nodes[0].ipv4);
-    int vlan = !ctx->test_loopback && dm_net_vlan();
-    unsigned ifindex = ctx->test_loopback || vlan ? 0 : dm_net_lan_peer_interface(host_n);
-    if (!ldn_peer_allowed(ctx, host_n) || (!ctx->test_loopback && !vlan && !ifindex)) return LDN_RES_CONNECT_FAILED;
+    unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(host_n);
+    if (!ldn_peer_allowed(ctx, host_n) || (!ctx->test_loopback && !ifindex)) return LDN_RES_CONNECT_FAILED;
 
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1268,14 +1233,14 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return LDN_RES_CONNECT_FAILED;
     if (ldn_set_sock_defaults(fd, 1) ||
-        (!ctx->test_loopback && !vlan && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0)) {
+        (!ctx->test_loopback && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0)) {
         close(fd);
         return LDN_RES_CONNECT_FAILED;
     }
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
     struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = host_n};
-    int rc = vlan ? dm_vlan_connect(fd, host_n, to.sin_port) : connect(fd, (const struct sockaddr *)&to, sizeof to);
+    int rc = connect(fd, (const struct sockaddr *)&to, sizeof to);
     int err = rc ? errno : 0;
     if (rc && err == EINPROGRESS) {
         uint64_t deadline = ldn_now_ms() + 3000;
@@ -1362,7 +1327,7 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
 
 static Result ldn_connect_private(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_seccfg *sec,
                                   const ldn_secprm *secprm, const ldn_usercfg *user, int version) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!cfg || !sec || !secprm || !user) return LDN_RES_INVALID_ARG;
     if (ldn_get_state(ctx) != LDN_STA) return LDN_RES_INVALID_STATE;
     ldn_filter f;
@@ -1390,7 +1355,7 @@ static Result ldn_connect_private(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn
 }
 
 static Result ldn_disconnect(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA_CONNECTED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ldn_stop_sta_locked(ctx);
@@ -1405,7 +1370,7 @@ static Result ldn_disconnect(ldn_ctx *ctx) {
 }
 
 static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *updates, int update_count) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!out || (updates && update_count < 0)) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED && ctx->state != LDN_STA_CONNECTED) {
@@ -1428,7 +1393,7 @@ static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *u
 static Result ldn_get_ipv4(ldn_ctx *ctx, uint32_t *ip_out, uint32_t *mask_out) {
     if (ip_out) *ip_out = 0;
     if (mask_out) *mask_out = 0;
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (ldn_get_state(ctx) == LDN_NONE) return LDN_RES_INVALID_STATE;
     uint32_t ip_n = 0, mask_n = 0;
     if (ldn_local_ip(ctx, &ip_n, &mask_n)) return RES_FAIL;
@@ -1438,7 +1403,7 @@ static Result ldn_get_ipv4(ldn_ctx *ctx, uint32_t *ip_out, uint32_t *mask_out) {
 }
 
 static Result ldn_get_secprm(ldn_ctx *ctx, ldn_secprm *out) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!out) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED && ctx->state != LDN_STA_CONNECTED) {
@@ -1452,7 +1417,7 @@ static Result ldn_get_secprm(ldn_ctx *ctx, ldn_secprm *out) {
 }
 
 static Result ldn_get_netcfg(ldn_ctx *ctx, ldn_netcfg *out) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!out) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED && ctx->state != LDN_STA_CONNECTED) {
@@ -1469,7 +1434,7 @@ static Result ldn_get_netcfg(ldn_ctx *ctx, ldn_netcfg *out) {
 }
 
 static Result ldn_set_adv(ldn_ctx *ctx, const void *data, uint64_t size) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if ((size && !data) || size > sizeof ctx->info.ldn.adv) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     int st = ctx->state;
@@ -1492,7 +1457,7 @@ static Result ldn_set_adv(ldn_ctx *ctx, const void *data, uint64_t size) {
 }
 
 static Result ldn_set_policy(ldn_ctx *ctx, int policy) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (policy < 0 || policy > 3) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state == LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1509,7 +1474,7 @@ static Result ldn_set_policy(ldn_ctx *ctx, int policy) {
 }
 
 static Result ldn_add_filter(ldn_ctx *ctx, uint64_t mac_raw) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     ldn_mac mac;
     for (int i = 0; i < 6; i++) mac.raw[i] = (uint8_t)((mac_raw >> (8 * i)) & 0xffu);
     dm_host_mutex_lock(&ctx->mu);
@@ -1523,7 +1488,7 @@ static Result ldn_add_filter(ldn_ctx *ctx, uint64_t mac_raw) {
 }
 
 static Result ldn_clear_filter(ldn_ctx *ctx) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state == LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->accept_filter_count = 0;
@@ -1532,7 +1497,7 @@ static Result ldn_clear_filter(ldn_ctx *ctx) {
 }
 
 static Result ldn_reject(ldn_ctx *ctx, uint32_t ipv4_h) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     int matched = 0;
@@ -1548,7 +1513,7 @@ static Result ldn_reject(ldn_ctx *ctx, uint32_t ipv4_h) {
 }
 
 static Result ldn_set_wireless_controller_restriction(ldn_ctx *ctx, int restriction) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (restriction != 0 && restriction != 1) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1560,7 +1525,7 @@ static Result ldn_set_wireless_controller_restriction(ldn_ctx *ctx, int restrict
 // The guest selects a console radio protocol after Initialize. The host does not use
 // that radio: both peers speak ldn_mitm over LAN, regardless of this selector.
 static Result ldn_set_protocol(ldn_ctx *ctx, uint32_t protocol) {
-    if (!ctx->test_loopback && !dm_net_local_play()) return LDN_RES_WIRELESS_OFF;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (protocol > 4) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     Result rc = ctx->state == LDN_INIT ? RES_OK : LDN_RES_INVALID_STATE;
@@ -1569,15 +1534,8 @@ static Result ldn_set_protocol(ldn_ctx *ctx, uint32_t protocol) {
 }
 
 // ---------- nn::ldn HLE_FORCE takeovers ----------
-static atomic_int g_ldn_own;   // the SDK's own client is open
-HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: ldn_mitm LAN protocol under DM_NETWORK=lan or vlan, else wireless off (0x2ECB)", Result, h_ldn_Init, void) {
-    // The SDK's own client asks ldn:u for the same (ldn_sv_open below), and is what its functions the host does not take over use: the radio's settings, action frames, older overloads
-    Result (*own)(void) = (Result (*)(void))dm_sdk_own("_ZN2nn3ldn10InitializeEv");
-    Result r = own ? own() : ldn_init(&g_ldn);
-    atomic_store(&g_ldn_own, own && !r);
-    static atomic_int told;
-    if (dm_net_local_play() && !atomic_exchange(&told, 1)) LOG("ldn: Initialize for local play (%s): 0x%x", dm_net_vlan() ? "vlan" : "lan", (unsigned)r);
-    return r;
+HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: offline cut; ldn_mitm LAN protocol under DM_NETWORK=lan", Result, h_ldn_Init, void) {
+    return ldn_own_open();
 }
 HLE_FORCE("_ZN2nn3ldn11SetProtocolENS0_8ProtocolE",
           "local wireless: accepts guest protocol selection without changing the LAN transport",
@@ -1585,29 +1543,27 @@ HLE_FORCE("_ZN2nn3ldn11SetProtocolENS0_8ProtocolE",
     return ldn_set_protocol(&g_ldn, protocol);
 }
 HLE_FORCE("_ZN2nn3ldn8FinalizeEv", "local wireless: closes active AP/station sessions", void, h_ldn_Fini, void) {
-    void (*own)(void) = (void (*)(void))dm_sdk_own("_ZN2nn3ldn8FinalizeEv");
-    if (atomic_exchange(&g_ldn_own, 0) && own) own();
-    ldn_fini(&g_ldn);
+    ldn_own_close();
 }
-HLE_FORCE("_ZN2nn3ldn8GetStateEv", "local wireless: current nn::ldn::State (0 with wireless off)", int, h_ldn_State, void) {
+HLE_FORCE("_ZN2nn3ldn8GetStateEv", "local wireless: current nn::ldn::State (0 offline)", int, h_ldn_State, void) {
     return ldn_get_state(&g_ldn);
 }
-HLE_FORCE("_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE", "local wireless state event: never fires with wireless off; autoclear signaled on state/node changes in DM_NETWORK=lan",
+HLE_FORCE("_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE", "local wireless state event: quiet offline; autoclear signaled on state/node changes in DM_NETWORK=lan",
           void, h_ldn_Attach, void *ev) {
-    int lan = dm_net_local_play();
+    int lan = dm_net_lan_isolated();
     hle_bind_system_event(ev, lan ? 1 : 0);
     if (!lan) return;
     dm_host_mutex_lock(&g_ldn.mu);
     g_ldn.state_ev = ev;
     pthread_mutex_unlock(&g_ldn.mu);
 }
-HLE_FORCE("_ZN2nn3ldn11OpenStationEv", "local wireless: station role under DM_NETWORK=lan, else wireless off (0x2ECB)", Result, h_ldn_OpenSta, void) {
+HLE_FORCE("_ZN2nn3ldn11OpenStationEv", "local wireless: station role under DM_NETWORK=lan, else offline cut", Result, h_ldn_OpenSta, void) {
     return ldn_open_sta(&g_ldn);
 }
 HLE_FORCE("_ZN2nn3ldn12CloseStationEv", "local wireless: closes station role", Result, h_ldn_CloseSta, void) {
     return ldn_close_sta(&g_ldn);
 }
-HLE_FORCE("_ZN2nn3ldn15OpenAccessPointEv", "local wireless: access point role under DM_NETWORK=lan, else wireless off (0x2ECB)", Result, h_ldn_OpenAp, void) {
+HLE_FORCE("_ZN2nn3ldn15OpenAccessPointEv", "local wireless: access point role under DM_NETWORK=lan, else offline cut", Result, h_ldn_OpenAp, void) {
     return ldn_open_ap(&g_ldn);
 }
 HLE_FORCE("_ZN2nn3ldn16CloseAccessPointEv", "local wireless: closes access point role", Result, h_ldn_CloseAp, void) {
@@ -1619,34 +1575,34 @@ HLE_FORCE("_ZN2nn3ldn10DisconnectEv", "local wireless: leaves joined network", R
 HLE_FORCE("_ZN2nn3ldn14DestroyNetworkEv", "local wireless: tears down hosted network", Result, h_ldn_Destroy, void) {
     return ldn_destroy_network(&g_ldn);
 }
-HLE_FORCE("_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless scan: ldn_mitm UDP Scan under DM_NETWORK=lan, else 0 found and wireless off (0x2ECB)",
+HLE_FORCE("_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless scan: ldn_mitm UDP Scan under DM_NETWORK=lan, else 0 found (cut)",
           Result, h_ldn_Scan, void *out, int *n, int max, const void *f, int ch) {
     (void)ch;
     return ldn_scan(&g_ldn, out, n, max, f, 0);
 }
-HLE_FORCE("_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless private scan: shares Scan under DM_NETWORK=lan, else 0 found and wireless off (0x2ECB)",
+HLE_FORCE("_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless private scan: shares Scan under DM_NETWORK=lan, else 0 found (cut)",
           Result, h_ldn_ScanP, void *out, int *n, int max, const void *f, int ch) {
     (void)ch;
     return ldn_scan(&g_ldn, out, n, max, f, 1);
 }
-HLE_FORCE("_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE", "local wireless: creates hosted LAN room under DM_NETWORK=lan, else wireless off (0x2ECB)",
+HLE_FORCE("_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE", "local wireless: creates hosted LAN room under DM_NETWORK=lan, else offline cut",
           Result, h_ldn_Create, const void *cfg, const void *sec, const void *user) {
     return ldn_create_network(&g_ldn, cfg, sec, NULL, user);
 }
 HLE_FORCE("_ZN2nn3ldn20CreateNetworkPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiPKNS0_12AddressEntryE",
-          "local wireless: creates hosted private LAN room under DM_NETWORK=lan, else wireless off (0x2ECB)",
+          "local wireless: creates hosted private LAN room under DM_NETWORK=lan, else offline cut",
           Result, h_ldn_CreateP, const void *cfg, const void *sec, const void *secprm, const void *user, int n, const void *addr_list) {
     (void)n; (void)addr_list;
     return ldn_create_network(&g_ldn, cfg, sec, secprm, user);
 }
 HLE_FORCE("_ZN2nn3ldn7ConnectERKNS0_11NetworkInfoERKNS0_14SecurityConfigERKNS0_10UserConfigEiNS0_13ConnectOptionE",
-          "local wireless: connects to scanned host over TCP 11452 under DM_NETWORK=lan, else wireless off (0x2ECB)",
+          "local wireless: connects to scanned host over TCP 11452 under DM_NETWORK=lan, else offline cut",
           Result, h_ldn_Connect, const void *ni, const void *sec, const void *user, int version, int opt) {
     (void)sec; (void)opt;
     return ldn_connect(&g_ldn, ni, user, version);
 }
 HLE_FORCE("_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE",
-          "local wireless: connects to room matching NetworkConfig and SecurityParameter over TCP 11452 under DM_NETWORK=lan, else wireless off (0x2ECB)",
+          "local wireless: connects to room matching NetworkConfig and SecurityParameter over TCP 11452 under DM_NETWORK=lan, else offline cut",
           Result, h_ldn_ConnectP, const void *cfg, const void *sec, const void *secprm, const void *user, int version, int opt) {
     (void)opt;
     return ldn_connect_private(&g_ldn, cfg, sec, secprm, user, version);
