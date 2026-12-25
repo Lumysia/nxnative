@@ -205,4 +205,6 @@ int save_sync_flush(int timeout_ms) {
     return 1;
 }
 int front_web_touch(void) { return 0; }
+const char *front_progress_title(const char *title) { return title; }
+void front_progress_count(long done, long total, int parts, char *text, size_t size) { (void)done; (void)total; (void)parts; if (size) text[0] = 0; }
 void dm_session_events_end_boot_failed(void) {}
