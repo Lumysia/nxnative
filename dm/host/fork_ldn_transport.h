@@ -39,11 +39,7 @@ static inline int ldn_socket_is(int fd, int option, int value) {
 }
 
 static inline int ldn_bind(int fd, const struct sockaddr *address, socklen_t size) {
-    if (!dm_net_vlan()) return bind(fd, address, size);
-    struct sockaddr_in own = dm_vlan_loopback(((const struct sockaddr_in *)address)->sin_port);
-    if (bind(fd, (const struct sockaddr *)&own, sizeof own) < 0) return -1;
-    if (ldn_socket_is(fd, SO_TYPE, SOCK_DGRAM)) dm_vlan_open(fd);
-    return 0;
+    return dm_net_vlan() ? dm_vlan_bind(fd, ((const struct sockaddr_in *)address)->sin_port) : bind(fd, address, size);
 }
 
 static inline int ldn_listen(int fd, int backlog) {
