@@ -525,8 +525,9 @@ SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, i
 SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select(n, r, w, e, t); }
 // A host counter in either mode: offline this service's table, in network mode a slot of the transport's socket table, so its Poll sees the counter beside the sockets
+int dm_sk_eventfd(uint64_t value, int flags) { return dm_net_enabled() ? dm_net_eventfd(value, flags) : efd_create(value, flags); }
 HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "a host counter descriptor: the offline service's, or the transport's in network mode", int, h_sk_EventFd, unsigned long v, int f) {
-    return dm_net_enabled() ? dm_net_eventfd(v, f) : efd_create(v, f);
+    return dm_sk_eventfd(v, f);
 }
 HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "reads the host counter", int, h_sk_EventFdRead, int s, unsigned long *v) {
     uint64_t c = 0; int r = dm_net_enabled() ? dm_net_eventfd_read(s, &c) : efd_read(s, &c); if (!r && v) *v = c; return r;

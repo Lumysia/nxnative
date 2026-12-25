@@ -1761,6 +1761,16 @@ uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the sam
     g_unlock();
     return r;
 }
+void hle_close_event_handle(uint32_t h) {
+    g_lock();
+    unsigned i = h - 0x1000;
+    if (i > 0 && i < MAX_H && (g_h[i].type == O_EVENT_R || g_h[i].type == O_EVENT_W)) {
+        event_t *e = g_h[i].obj;
+        if (--e->refs == 0) free(e);
+        g_h[i].type = O_FREE; g_h[i].obj = NULL;
+    }
+    g_unlock();
+}
 uint32_t hle_new_event(uint32_t *write_end) {   // A new kernel event, as svcCreateEvent makes it, for a host service to copy to its client: its read end; its write end in *write_end, or none when NULL
     event_t *e = calloc(1, sizeof *e); if (!e) die("event calloc");
     e->refs = write_end ? 2 : 1;

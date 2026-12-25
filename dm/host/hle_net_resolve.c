@@ -28,14 +28,8 @@ enum { NX_EIO = 5, NX_EAGAIN = 11, NX_ENOMEM = 12, NX_EACCES = 13, NX_EFAULT = 1
 enum { NX_AI_PASSIVE = 1, NX_AI_CANONNAME = 2, NX_AI_NUMERICHOST = 4, NX_AI_NUMERICSERV = 8, NX_AI_ADDRCONFIG = 0x400 };
 enum { RES_ADDRESSES = 64, RES_JOBS = 64, RES_NO_ADDRESS = -1 };
 
-typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
-typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_addrinfo;          // nn::socket::AddrInfo
 typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; char *canonname; void *addr; void *next; } nx_addrinfo_sdk4;     // SDK 4's addrinfo
-typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_hostent;
-_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
-_Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
 _Static_assert(sizeof(nx_addrinfo_sdk4) == 48 && offsetof(nx_addrinfo_sdk4, addr) == 32, "SDK 4 addrinfo");
-_Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
 
 // ---------- the query: one job per lookup ----------
 // The job lives until the waiting caller and the queue have both let go of it. Only the queue touches the service reference and the answers before `done`; the caller reads

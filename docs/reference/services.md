@@ -64,6 +64,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** Splatoon 3 and [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) (`friends::Friend::GetProfileImage` through `friend:u`).
 - **Check:** `make -C dm/host/tests run` (`t_sf`) sends requests in and out of domains and checks every table for commands an earlier line hides. Not run in a game yet.
 
+### Network services opened by name
+
+- **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (or `sfdnsres`, `nifm:u`, `ssl`, `bsdcfg`), then an abort with `Result=0xe15` or a network library that never starts.
+- **Cause:** middleware can speak to these services directly, or through a copy of the SDK's client the host does not know, so taking over `nn::socket`, `nn::nifm` and `nn::ssl` by function name misses them.
+- **Fix:** `hle_net_sv.c` answers the services from command tables, on the same sockets, resolver, TLS connections and connection state as the functions, so both ways share descriptors. Offline, `nifm:u` refuses a request with "no internet connection", names do not resolve and TLS connections are not made. The service's errors are always Linux numbers, though the offline function hooks give a few as BSD ones. What only system software may do (`bsd:s`, `ssl:s`, device sockets) is refused.
+- **Check:** `t_net_sv`, and `t_net_sv --lan` on real loopback sockets. Not run in a game yet.
+- **Found on:** no game; from the services' command lists on Switchbrew.
+
 ### Applet manager interfaces opened on first use
 
 - **Symptom:** a read at address 0 or an `nn::diag` abort in a function of `nn::oe`, `nn::applet` or `nn::pl` the host does not take over, such as `oe::ExitApplication` in an SDK that ends the game that way.

@@ -69,3 +69,10 @@ const char *dm_net_gai_strerror(int code);
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id);
 uint32_t dm_net_request_cancel_handle(void);
 int dm_net_cancel(uint32_t id);
+// What those answers are made of, as nn::socket lays it out; numbers in network order where BSD has them so
+typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
+typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_addrinfo;          // nn::socket::AddrInfo
+typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_hostent;
+_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
+_Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
+_Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
