@@ -63,6 +63,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_net --online
 	$(B)/t_core_sv
 	$(B)/t_audio_sv
+	$(B)/t_device_sv
 	$(B)/t_net_sv
 	$(B)/t_net_sv --lan
 	$(B)/t_net_resolve
@@ -410,8 +411,12 @@ $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_tr
 run: $(B)/t_lan_discovery
 $(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
+# Local wireless, an accessory's group, the display and the graphics driver by name
+run: $(B)/t_device_sv
+$(B)/t_device_sv: t_device_sv.c sf_request.h sf_table_check.h ../hle_ldn.c ../hle_lp2p_sv.c ../hle_vi_sv.c ../hle_nvdrv.c ../hle_sf.c ../sf_table.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_device_sv.c
 run: $(B)/t_ldn
-$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_ldn: t_ldn.c sf_stubs.h ../sf_table.h ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
 
 $(B)/t_pctl: t_pctl.c sf_request.h sf_table_check.h ../hle_sf.c ../sf_table.h ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)

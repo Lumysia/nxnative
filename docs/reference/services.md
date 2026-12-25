@@ -88,6 +88,19 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_audio_sv`, `t_codec_opus`, `t_audren_sv`. Not run in a game yet. `auddmg:u` and `audsmx:u` (Switch 2) stay refused: what their commands take is not public, and the SDK's functions over them are taken over instead.
 - **Found on:** no game; from the services' command lists on Switchbrew.
 
+### Local wireless, display and driver services opened by name
+
+- **Symptom:** `[RED] sf: the game connects to service ldn:u itself, which the host does not serve` (or `lp2p:app`, `vi:u`, `nvdrv`, `miiimg`), then an abort with `Result=0xe15`.
+- **Cause:** as for the [network services](#network-services-opened-by-name). `lp2p:app` (the console as an access point for a game's own accessory, such as a remote-controlled kart) has no SDK library to take over: its client is part of the game.
+- **Fix:**
+  - `ldn:u` (`hle_ldn.c`): the same room as the `nn::ldn` functions, or "wireless is off" (0x2ecb) without local play. The radio's own settings are taken without effect. Action frames (commands 500 to 503) fail with a red line: the LAN protocol has nothing for them.
+  - `lp2p:app` (`hle_lp2p_sv.c`): the group is created, named and described as on the console, and no accessory is ever near. The group's address is the loopback one. The results of its refusals are `ldn`'s, since the service's own are not documented.
+  - `vi:u` (`hle_vi_sv.c`): the display, its size, its vsync event and a layer. Pictures reach the screen through NVN, Vulkan or OpenGL only: the layer's buffer queue refuses with 0x272 and a red line (`vi:u: the game queues its own buffers to the display`).
+  - `nvdrv` (`hle_nvdrv.c`): the service answers and no device opens, [as for the SDK's own calls](movies.md#the-sdks-hardware-decoder-opens-nvdrv).
+  - `miiimg` (`hle_mii.c`): no stored Mii picture.
+- **Check:** `t_device_sv`, `t_ldn`. Not run in a game yet. `chat:u`, `cam:u` and `stpl:u` (Switch 2) stay refused by name: the public lists number their commands without saying what they do, and the SDK's functions over them are taken over instead. So does `jit:u`, whose plugin the host loads itself (`hle_jit.c`).
+- **Found on:** no game; from the services' command lists on Switchbrew.
+
 ### Applet manager interfaces opened on first use
 
 - **Symptom:** a read at address 0 or an `nn::diag` abort in a function of `nn::oe`, `nn::applet` or `nn::pl` the host does not take over, such as `oe::ExitApplication` in an SDK that ends the game that way.

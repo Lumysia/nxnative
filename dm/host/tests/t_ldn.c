@@ -2,6 +2,7 @@
 // and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
 // SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
 #include "../hle_ldn.c"
+#include "sf_stubs.h"
 #include <mach-o/getsect.h>
 #include <net/if.h>
 
@@ -16,6 +17,8 @@ void dm_thread_native_wait(int entering) {
     if (entering) atomic_fetch_add(&g_wait_depth, 1);
     else atomic_fetch_sub(&g_wait_depth, 1);
 }
+uint32_t hle_new_bound_event(void *key) { (void)key; return 0; }
+uint32_t hle_dup_readable_handle(uint32_t h) { (void)h; return 0; }
 static int g_room_gone;
 dm_net_mode_t dm_net_mode(void) { return g_test_mode; }
 int dm_net_room_gone(void) { return g_test_mode == DM_NET_VLAN && g_room_gone; }

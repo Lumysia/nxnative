@@ -744,6 +744,7 @@ HLE_FORCE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7Displa
     pthread_mutex_unlock(&g_vs_mu);
     LOG("vi::GetDisplayVsyncEvent: %p signalled by the host at 60 Hz%s", ev, running ? " (its thread already runs)" : ""); return RES_OK;
 }
+void dm_vi_vsync_event(void *ev) { h_vi_VsyncEvent(ev, NULL); }   // hle_vi_sv.c: the same event for a client of vi:u
 
 // ---------- diag ----------
 // The text after LogMetaData (NN_LOG) goes straight into the host log; an abort prints the call site and exits with a failure

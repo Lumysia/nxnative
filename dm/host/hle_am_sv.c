@@ -19,9 +19,10 @@ SF_IFACE(am_common, "am:common",
     NEVER(0), FAILS(1, 1, AM_NO_MESSAGES), CALL(2, one), OKS(3, 4), CALL(5, am_mode), CALL(6, am_performance_mode), OKS(7, 8), CALL(9, one), OKS(10, 12), CALL(13, finished), OK(14),
     OBJECT(30, am_lock), OBJECT(31, am_lock), OBJECT(32, am_lock), OK(40), OKS(50, 55), OK(59), NEVER(61), OK(62), NEVER(63), OK(64), OKS(66, 68), OK(80), OK(90), OK(100), OK(120), OK(130),
     OKS(400, 401), OKS(500, 501), CALL(502, one), OK(503), OK(600), OKS(650, 651), CALL(910, am_tick), OKS(1000, 1002), OK(2000));
+static Result am_layer(sf_req *r) { return put_u64(r, DM_VI_LAYER_ID); }   // the application's one layer (hle_vi_sv.c)
 // No ambient light sensor, no time suspended; the screen shot and layer settings have nothing to act on
 SF_IFACE(am_self, "am:self",
-    OKS(1, 4), CALL(9, finished), OKS(10, 16), OKS(18, 20), OK(46), OKS(50, 51), OKS(60, 73), OK(80), OK(90), NEVER(91), OK(100), OK(110), OK(130), OKS(2100, 2402));
+    OKS(1, 4), CALL(9, finished), OKS(10, 16), OKS(18, 20), CALL(40, am_layer), OK(46), OKS(50, 51), OKS(60, 73), OK(80), OK(90), NEVER(91), OK(100), OK(110), OK(130), OKS(2100, 2402));
 static Result am_user_id(sf_req *r) { return put_u64(r, DM_APPLET_RESOURCE_USER_ID); }
 SF_IFACE(am_window, "am:window", CALL(1, am_user_id), CALL(2, zero64), OKS(10, 12), OKS(20, 21));
 SF_IFACE(am_audio, "am:audio", OK(0), CALL(1, full_volume), CALL(2, full_volume), OKS(3, 4));
