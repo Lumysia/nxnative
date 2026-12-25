@@ -11,46 +11,7 @@
 #include <unistd.h>
 void hlecount_flush(void); void dm_rec_finish(void);
 __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_events.c provides the strong definition (t_pso_archive links hle_lifecycle.c alone)
-__attribute__((weak)) void dm_session_events_frame(void) {}
-__attribute__((weak)) void save_sync_confirm(void) {}
-__attribute__((weak)) void front_first_frame(void) {}
-__attribute__((weak)) void front_progress(const char *title, long done, long total, int parts) { (void)title; (void)done; (void)total; (void)parts; }
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c and memstat.m, which t_pso_archive does not link either
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
-__attribute__((weak)) int dm_sigaction_keep(int sig, const struct sigaction *sa) { return sigaction(sig, sa, NULL); }
-__attribute__((weak)) int dm_host_quiesce(uint64_t deadline_ns) { (void)deadline_ns; return -1; }
-__attribute__((weak)) void dm_memstat_log(const char *when) { (void)when; }
-__attribute__((weak)) int dm_end_check_seconds(void) { return 0; }
-__attribute__((weak)) void dm_end_check(void *arg) { (void)arg; _exit(0); }
-// The progress screen is up from the front end's surface until the game's first frame, so no stretch of a start is a bare black window: a step that ends before the
-// frame (front_progress(NULL)) goes back to "Starting game" (front_progress_title), and the first frame takes the screen down
-// The game's first frame on screen (the graphics layer's first present): the session is playable. DM_EVENTS gets its frame line, the saves held since the start may
-// go to the cloud (save_sync_confirm), and an app that hosts the engine hears it (front_first_frame, front.h). On the present thread: nothing here blocks
-static _Atomic int g_first_frame;
-const char *front_progress_title(const char *title) { return title || atomic_load(&g_first_frame) ? title : "Starting game"; }
-static void grouped(long n, char out[32]) {
-    char digits[24];
-    int len = snprintf(digits, sizeof digits, "%ld", n), at = 0;
-    for (int i = 0; i < len; i++) {
-        if (i && (len - i) % 3 == 0) out[at++] = ',';
-        out[at++] = digits[i];
-    }
-    out[at] = 0;
-}
-void front_progress_count(long done, long total, int parts, char *text, size_t size) {
-    char of[32], all[32];
-    grouped(done, of); grouped(total, all);
-    if (parts && !done) snprintf(text, size, "Writing %s to disk", all);
-    else snprintf(text, size, "%s of %s%s", of, all, parts ? " written to disk" : "");
-}
-void dm_session_first_frame(void) {
-    if (atomic_exchange(&g_first_frame, 1)) return;
-    LOG("first frame on screen");
-    front_progress(NULL, 0, 0, 0);
-    dm_session_events_frame();
-    save_sync_confirm();
-    front_first_frame();
-}
+#include "fork_first_frame.h"
 // The drain waits for the NVN calls under way. One that compiles its pipeline can take seconds (a draw waiting in pso_get → arch_capture → MTLCompiler: the stall a harness stops a
 // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
 // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way
@@ -106,28 +67,7 @@ void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
     exit_end(then, arg);
 }
 void dm_host_shutdown(const char *why) { dm_host_shutdown_then(why, NULL, NULL); }
-// The end of the session without the process's (a game framework's dm_game_end; DM_END_CHECK on the Mac): the graceful exit's order and its end line, then the image goes dormant
-// (hle_dormant.c) and done(arg) runs on this thread, which then stays parked. On a failure, or past the deadline, the process exits with 0 as a quit does and done never runs
-void dm_host_end(const char *why, void (*done)(void *), void *arg) {
-    uint64_t t0 = now_ns();
-    if (!begin(why, "the end of the session", DM_QUIT_ARCH_MS + EXIT_LATE_MS + END_QUIESCE_MS, NULL, NULL)) return;
-    dm_memstat_log("at the end's start");
-    graceful(t0);
-    int s = S_RUNNING;
-    if (!atomic_compare_exchange_strong(&g_state, &s, S_ENDING)) for (;;) pause();   // the deadline is exiting
-    dm_session_events_end_quit();
-    if (dm_host_quiesce(t0 + (uint64_t)(DM_QUIT_ARCH_MS + EXIT_LATE_MS + END_QUIESCE_MS) * 1000000)) {
-        LOG("[RED] the end could not make the image dormant: the process exits as a quit does");
-        _exit(0);
-    }
-    s = S_ENDING;
-    if (!atomic_compare_exchange_strong(&g_state, &s, S_DORMANT)) for (;;) pause();
-    done(arg);
-    sigset_t all; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, NULL);
-    for (;;) pause();
-}
-static dispatch_source_t g_term;
-static void term_stop(void) { dispatch_source_cancel(g_term); }
+#include "fork_session_end.h"
 void dm_term_install(void) {
     struct sigaction ign = {.sa_handler = SIG_IGN};   // do not take the default action: hand over to the GCD signal source to wrap up on an ordinary thread
     dm_sigaction_keep(SIGTERM, &ign);

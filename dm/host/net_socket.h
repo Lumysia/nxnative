@@ -9,14 +9,11 @@
 #include <stdint.h>
 
 enum { DM_LOCAL_FD_BASE = 64, DM_NET_FD_BASE = 128, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
-typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2, DM_NET_VLAN = 3 } dm_net_mode_t;
+typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
 dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
 int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
 static inline int dm_net_lan_isolated(void) { return dm_net_mode() == DM_NET_LAN; }
 static inline int dm_net_online_enabled(void) { return dm_net_mode() == DM_NET_ONLINE; }
-static inline int dm_net_vlan(void) { return dm_net_mode() == DM_NET_VLAN; }
-int dm_net_room_gone(void);                 // DM_NETWORK=vlan and the game's room was left while it runs (DM_VLAN_NETWORK with no address): it plays on with no network
-static inline int dm_net_local_play(void) { return dm_net_lan_isolated() || (dm_net_vlan() && !dm_net_room_gone()); }
 static inline int dm_net_owns(int fd) { return fd >= DM_NET_FD_BASE && fd < DM_NET_FD_END; }
 
 // Optional LAN discovery hooks registered by lan_discovery.m (or a test fixture). Points to static/process-lifetime storage, or NULL to clear.
@@ -69,14 +66,6 @@ int dm_net_getaddrinfo(const char *host, const char *service, const void *hints,
 void dm_net_freeaddrinfo(void *result);
 const char *dm_net_gai_strerror(int code);
 void *dm_net_gethostbyname(const char *name, uint32_t cancel_id);
-int *dm_net_herrno(void);   // the thread's h_errno: 0 after a lookup that answered, 1 host not found, 2 try again (no servers in this mode)
-int dm_net_nameinfo(const void *address, size_t length, char *host, size_t host_size, char *service, size_t service_size, int flags);   // GetNameInfo: numbers only; an EAI code
 uint32_t dm_net_request_cancel_handle(void);
 int dm_net_cancel(uint32_t id);
-// What those answers are made of, as nn::socket lays it out; numbers in network order where BSD has them so
-typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
-typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_addrinfo;          // nn::socket::AddrInfo
-typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_hostent;
-_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
-_Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
-_Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
+#include "fork_net.h"

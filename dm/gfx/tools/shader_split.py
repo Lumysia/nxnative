@@ -6549,12 +6549,10 @@ def scan_blob(d, label, out, depth=0, left=None, hits=None):
         if hits.offsets[SUMO_NX] or hits.offsets[NVNSH]: out.extend(sumo_shaders(d, label, sumo_offsets=hits.offsets[SUMO_NX], nvnsh_offsets=hits.offsets[NVNSH]))
         if hits.has_ctl and hits.nxsh: out.extend(nxsh_embedded(d, label, offsets=hits.nxsh))
 
-MODS_SOURCE = '/mods/'
-
 def merge_keys(results, registered: dict[tuple[str, str], str] | None = None):
     """Merge checked copies, keeping a verified registered source when available.
 
-    The game's copy takes precedence over DLC and mod folders, and play captures cannot take an existing key.
+    The game's copy takes precedence over DLC, and play captures cannot take an existing key.
     Otherwise keep the first copy unless the registered key, stage and source occur in the scan.
     """
     keys, preferred, pairs = {}, {}, set()
@@ -6566,7 +6564,7 @@ def merge_keys(results, registered: dict[tuple[str, str], str] | None = None):
                 continue
             old = keys[key]
             if not same_shader(old[2:4], v[2:4]): red(f'key {key} is the same but the control section or code area differs ({v[0]} / {old[0]})')
-            if old[0].startswith(('/aoc/', '/program/', MODS_SOURCE)) and not v[0].startswith(('/aoc/', '/program/', MODS_SOURCE, '/glslc_play/')):
+            if old[0].startswith(('/aoc/', '/program/')) and not v[0].startswith(('/aoc/', '/program/', '/glslc_play/')):
                 keys[key] = v
             elif registered and v[0] != old[0] and registered.get((key, STAGE_NAME[v[1]])) == v[0]:
                 preferred.setdefault(key, v)
@@ -8940,87 +8938,17 @@ def sdk_is_ounce(main_v):
     return sdk_target_nvn2(main_v) is True
 
 
-def unity_common_strings(img):
-    import unityfs
-    try: return unityfs.common_strings(img)
-    except ValueError: return None   # not a Unity game
-
-
-def scan_files(files, romfs_v, main_v, roots, zdicts, common):
-    """scan_file's results over every file. First pass: Unity bundles carry type trees, and the Shader trees are collected on the way.
-    Second pass: Unity serialized files without type trees are scanned again with the borrowed trees; one still without a tree keeps its DeferredUnity"""
-    J = int(os.environ.get('J', '8'))
-    yaz0_ok = _YAZ0_NATIVE and yaz0_native() is not None   # compile yaz0.c once before spawning workers so a cold cache does not run J parallel builds or repeat failure warnings
-    with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex:
-        paths = list(dict.fromkeys(p for p, _ in files))
-        batches = (paths[i:i + 2048] for i in range(0, len(paths), 2048))
-        heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
-        with reuse_descriptors(roots):
-            big, files = plan_jobs(files, heads, romfs_v, main_v)
-        n = len(big) + len(files)
-        results = pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
-    trees, defer = {}, []
-    for *_, extra in results:
-        if isinstance(extra, DeferredUnity):
-            defer.append(extra.args)
-            trees.update(extra.trees)
-        elif isinstance(extra, dict): trees.update(extra)
-    if defer:
-        results = [(*found, {}) if isinstance(extra, DeferredUnity) else (*found, extra) for *found, extra in results]
-        # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
-        import unityfs
-        for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex: results += ex.map(scan_file, defer)
-    return results
-
-
-def mod_files(mods_v):
-    """The files of RomFS mod folders, the first folder winning where two hold the same path, as the host layers them."""
-    chosen = {}
-    for folder in mods_v:
-        for path, rel in source_files(folder): chosen.setdefault(rel, path)
-    return [(path, MODS_SOURCE.strip('/') + '/' + rel) for rel, path in sorted(chosen.items())]
-
-
-def write_mod_shaders(out, romfs_v, main_v, mods_v):
-    """The shaders of RomFS mod folders into out, which a split takes with --mod-shaders. The same shaders give the same bytes, whatever else the folders hold."""
-    global TARGET_NVN2
-    TARGET_NVN2 = sdk_target_nvn2(main_v)
-    roots = romfs_v + mods_v
-    zdicts = {k: v for r in [*romfs_v, *reversed(mods_v)] for k, v in zs_dicts(r).items()}
-    results = scan_files(mod_files(mods_v), mods_v, main_v, roots, zdicts, unity_common_strings(nso_image(main_v[0])))
-    unread = [extra[1] for *_, extra in results if isinstance(extra, tuple)]
-    unread += [f'{rel}: Unity serialized file without type trees' for rel, _, _, extra in results if isinstance(extra, DeferredUnity)]
-    unread += [f'{folder}: Unreal shader code archives' for folder in mods_v if uepak.unreal_paks(folder, inline=False, mains=main_v) or uepak.io_shader_tocs(folder)]
-    keys, pairs, _ = merge_keys(results)
-    shaders = [(where, stage, ctl.hex(), code.hex()) for _, (where, stage, ctl, code) in sorted(keys.items())]
-    with open(out, 'w') as f: json.dump({'shaders': shaders, 'pairs': sorted(pairs)}, f)
-    print(f'mod shaders: {len(shaders)}; unread: {len(unread)}' + (f' (first: {unread[0]})' if unread else ''))
-
-
-def read_mod_shaders(path):
-    with open(path) as f: mods = json.load(f)
-    found = [(where, stage, bytes.fromhex(ctl), bytes.fromhex(code)) for where, stage, ctl, code in mods['shaders']]
-    return 'mods', uniq_keys(found), {tuple(pair) for pair in mods['pairs']}, {}
-
-
 def main():
     global TARGET_NVN2
     from profile_guess import glsl_sources
     args = sys.argv[1:]
-    if args[0] == '--write-mod-shaders':
-        write_mod_shaders(args[1], *map(json.loads, args[2:5]))
-        return
-    json_paths, sibling_v, mod_shaders = False, [], None
+    json_paths, sibling_v = False, []
     while args and args[0].startswith('--'):
         if args[0] == '--json-paths':
             json_paths = True
             args = args[1:]
         elif args[0] == '--sibling-roms' and len(args) >= 2:
             sibling_v = json.loads(args[1])
-            args = args[2:]
-        elif args[0] == '--mod-shaders' and len(args) >= 2:
-            mod_shaders = args[1]
             args = args[2:]
         else:
             break
@@ -9044,7 +8972,10 @@ def main():
         tag = os.path.basename(os.path.dirname(os.path.abspath(romfs))) if i else ''
         files += source_files(romfs, tag)
         img = nso_image(mainnso)
-        if not i: common = unity_common_strings(img)
+        if not i:
+            import unityfs
+            try: common = unityfs.common_strings(img)
+            except ValueError: common = None   # not a Unity game
         found = []; scan_blob(img, 'main' + ('@' + tag if tag else ''), found)
         if b'.rpkg\0' in img:
             found += glacier_embedded(img, 'main' + ('@' + tag if tag else ''))
@@ -9116,16 +9047,38 @@ def main():
         tag = 'program/' + (name.removesuffix('.img') if is_image(romfs) else name)
         files += source_files(romfs, tag)
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
-    results += scan_files(files, romfs_v, main_v, romfs_v + dlc_v + sib_roms, zdicts, common)
-    for rel, *_, extra in results:
-        if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
+    # First pass: every file; Unity bundles carry type trees, and the Shader trees are collected on the way. Second pass: Unity serialized files without type trees are scanned again with the borrowed trees
+    J = int(os.environ.get('J', '8'))
+    roots = romfs_v + dlc_v + sib_roms
+    yaz0_ok = _YAZ0_NATIVE and yaz0_native() is not None   # compile yaz0.c once before spawning workers so a cold cache does not run J parallel builds or repeat failure warnings
+    with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex:
+        paths = list(dict.fromkeys(p for p, _ in files))
+        batches = (paths[i:i + 2048] for i in range(0, len(paths), 2048))
+        heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
+        with reuse_descriptors(roots):
+            big, files = plan_jobs(files, heads, romfs_v, main_v)
+        n = len(big) + len(files)
+        results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
+    trees, defer = {}, []
+    for rel, uniq, pr, extra in results:
+        if isinstance(extra, DeferredUnity):
+            defer.append(extra.args)
+            trees.update(extra.trees)
+        elif isinstance(extra, dict): trees.update(extra)
+    if defer:
+        # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
+        import unityfs
+        for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
+        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok, TARGET_NVN2)) as ex: again = list(ex.map(scan_file, defer))
+        for rel, uniq, pr, extra in again:
+            if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
+        results += again
     bad = [extra for *_, extra in results if isinstance(extra, tuple)]
     if bad: print(f'[RED] {sum(e[2] for e in bad)} file(s) could not be read, their shaders are left out (first: {bad[0][1]})', flush=True)   # build_ipa_from_nsp.py reads this line
     play_pairs = set()
     if len(args) > 8:
         played, play_pairs = glslc_play(args[8])
         results.append(('glslc_play', played, set(), {}))   # game files, boot captures and DLC retain ownership of any keys they share with play captures
-    if mod_shaders: results.append(read_mod_shaders(mod_shaders))
     keys, pairs, per_src = merge_keys(results, registered)
     pairs.update(pair for pair in play_pairs if any(k in keys and keys[k][0].startswith('/glslc_play/') for k in pair[:3]))
     mesh = {(a, b, c) for a, b, *t in pairs if len(t) == 2 and t[1] == 'mesh' for c in (t[0],)}; pairs -= {(a, b, c, 'mesh') for a, b, c in mesh}

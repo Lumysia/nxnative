@@ -1,0 +1,18 @@
+// What the fork adds to dm.h, which includes this file last
+#pragma once
+uint32_t hle_new_bound_event(void *key);   // hle_thread.c: a new kernel event's read end; its write end is bound to key, which the calls here then take as a SystemEvent
+void hle_drop_bound_event(void *key);       // Close that write end (the read end stays its owner's)
+void hle_close_event_handle(uint32_t h);   // hle_thread.c: close an end of an event a host service holds, as svcCloseHandle does
+// Commands from the front end to the running game (hle_control.c; docs/frontends.md "Commands to a running game") and the value search they reach (hle_memscan.c)
+int dm_control(const char *request, char *reply, size_t cap);   // answer one request line into reply; its length, or -1 when cap is too small. Any thread
+void dm_control_init(void);           // Called once in host_preload after loading the modules (main.c): the value search gets its game, DM_CONTROL's socket opens (Mac)
+void dm_memscan_init(void);           // hle_memscan.c: finds main's data; called by dm_control_init
+int dm_memscan_command(int argc, char **argv, char *reply, size_t cap);   // one command's words: 1 answered, 0 not a command of the value search, -1 reply too small
+void dm_memscan_present(void);        // Per presented frame (hle_os.c dm_guest_frame_tick): held values are written back
+// The session's end without the process's (hle_lifecycle.c, hle_dormant.c; a game framework's dm_game_end): the graceful exit's order and its end line, then this image goes dormant
+// (its threads suspended for good, its timers, observers, devices and sockets stopped, its signal actions put back, guest memory given back) and done(arg) runs on the calling thread,
+// which then stays parked. On a failure or past its deadline the process exits with 0 as a quit does. dm_dormant: from the quiesce on, every callback into this image returns at once
+void dm_host_end(const char *why, void (*done)(void *), void *arg);
+#include "session_end.h"   // dm_dormant, DM_END_* and dm_end_on
+int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK (hle_dormant.c): a SIGTERM ends the session as dm_game_end does, watches the dormant process, then exits
+void dm_memstat_log(const char *when);   // memstat.m: one line of the process's memory (footprint, Metal, charged memory by class)

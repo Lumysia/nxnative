@@ -65,7 +65,7 @@ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_
 // 0 on success, -1 when the arguments do not fit or this device's save cannot be read
 #define SS_DEVICE (-1)   // the device save as a part
 int save_sync_report(const char *save, const char *title, const char *folder, int wait_ms, char *out, size_t n);
-int save_sync_report_user(const char *save, const char *title, const char *folder, int part, int wait_ms, char *out, size_t n);
+int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n);
 // The cloud file a part syncs with: 1 with its path in out, 0 when that part does not sync (sync off, '-', no such part) or the path does not fit
 int save_sync_cloud_file(const char *title, const char *folder, int part, char *out, size_t n);
 // A part's committed save folder from DM_SAVE (`base`): user 0 → base, user N → base_user<N+1>, SS_DEVICE → base_device. 0 on success, -1 when it does not fit
@@ -86,9 +86,8 @@ int save_store_acquire(const char *base);
 // (passed to save_store_release(); releasing while persistent ownership is held leaves the persistent lock intact).
 int save_store_acquire_temp(const char *base, uint64_t *token_out);
 void save_store_release(uint64_t token);
-// Give back every lock this process holds, persistent ones included. A session that ends in a process that goes on (a front end that starts the next game in it) registers this
-// as its end, so the next game, a new image with its own locks, mounts the save instead of finding it in use by another process. A hand-over by execve calls it first: XNU gives the new
-// image its own descriptor table and closes the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
+// Give back every lock this process holds, persistent ones included (macOS). A hand-over by execve calls it first: XNU gives the new image its own descriptor table and closes
+// the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
 void save_store_release_all(void);
 
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
@@ -103,11 +102,11 @@ int save_sync_mount(const char *save, const char *title);
 // frame (save_sync_confirm below), and a session that ends before it has its save put back at the next mount (save_sync.c, "a session before its first frame").
 int save_sync_mount_user(const char *save, const char *title, int part, int allow_choice);
 void save_sync_committed(void);           // a Commit went through (hle_fs.c, under its locks: it only wakes the sender)
-void save_sync_committed_user(int part);
+void save_sync_committed_user(int user);
 int save_sync_flush(int timeout_ms);      // sends now what was committed and not sent (the iPhone app going to the background): 1 = in step with the cloud, 0 = not (yet, or before the first frame)
 void save_sync_confirm(void);              // the game showed its first frame (dm_session_first_frame): what the session committed may go to the cloud from now on
 int save_sync_after_exit(const char *save, const char *title);   // the Mac launcher once the host has exited (a crash included): 1 = in step, 0 = not
-int save_sync_after_exit_user(const char *save, const char *title, int part);
+int save_sync_after_exit_user(const char *save, const char *title, int user);
 // The same send for a front end with no session to end (a save it put in place itself: a restore, a conversion), naming the cloud folder as save_sync_report_user does (NULL: DM_SAVE_SYNC).
 // It replaces a cloud save by the rules of the send after the exit: only no save, the one last synced or a damaged file; a cloud save changed since waits for the next start, and so does a
 // session's provisional save. 1 = in step (or the part does not sync), 0 = not: the store is in use, the cloud cannot be read or written now, or it waits for the next start

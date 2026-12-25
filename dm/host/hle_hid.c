@@ -18,8 +18,6 @@
 #include <time.h>
 #include <math.h>
 #include "motion_fusion.h"
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; the host tests link this file without it
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 
 // The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
 // (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
@@ -2233,24 +2231,7 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", "handheld con
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj", "dual Joy-Con current state (not connected on the host)", void, h_hid_StateJoyDual, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYDUAL); }
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con current state (not connected on the host)", void, h_hid_StateJoyLeft, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYLEFT); }
 HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYRIGHT); }
-// The styles no host controller is offered in: a GameCube controller, the NES (Lark), Super NES (Lucia) and Nintendo 64 (Lager) ones and Poke Ball Plus (Palma) read as not connected
-enum { STYLE_NONE = 0, NPAD_GC_STATE = 0x30 };   // a GameCube state ends in its two trigger values
-static int states_gc(void *out, int n, uint32_t id) {
-    for (int i = 0; i < n; i++) { uint8_t *s = (uint8_t *)out + i * NPAD_GC_STATE; memset(s, 0, NPAD_GC_STATE); fill((NpadState *)s, id, STYLE_NONE); }
-    return n > 0 ? n : 0;
-}
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_11NpadGcStateERKj", "GameCube controller current state (not connected on the host)", void, h_hid_StateGc, void *s, const uint32_t *id) { states_gc(s, 1, *id); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_11NpadGcStateEiRKj", "GameCube controller states (not connected on the host)", int, h_hid_StatesGc, void *s, int n, const uint32_t *id) { return states_gc(s, n, *id); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_13NpadLarkStateERKj", "NES controller current state (not connected on the host)", void, h_hid_StateLark, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_13NpadLarkStateEiRKj", "NES controller states (not connected on the host)", int, h_hid_StatesLark, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_21NpadHandheldLarkStateERKj", "attached NES controllers current state (not connected on the host)", void, h_hid_StateHandheldLark, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_21NpadHandheldLarkStateEiRKj", "attached NES controllers states (not connected on the host)", int, h_hid_StatesHandheldLark, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_14NpadLuciaStateERKj", "Super NES controller current state (not connected on the host)", void, h_hid_StateLucia, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_14NpadLuciaStateEiRKj", "Super NES controller states (not connected on the host)", int, h_hid_StatesLucia, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_14NpadLagerStateERKj", "Nintendo 64 controller current state (not connected on the host)", void, h_hid_StateLager, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_14NpadLagerStateEiRKj", "Nintendo 64 controller states (not connected on the host)", int, h_hid_StatesLager, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_14NpadPalmaStateERKj", "Poke Ball Plus current state (not connected on the host)", void, h_hid_StatePalma, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_NONE); }
-HLE_FORCE("_ZN2nn3hid13GetNpadStatesEPNS0_14NpadPalmaStateEiRKj", "Poke Ball Plus states (not connected on the host)", int, h_hid_StatesPalma, NpadState *s, int n, const uint32_t *id) { return states(s, n, *id, STYLE_NONE); }
+#include "fork_hid_styles.h"
 
 static uint32_t g_comm_mode, g_hh_mode;
 HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)atomic_load(&g_hold_type); }

@@ -106,7 +106,6 @@ typedef struct mdec {
     _Atomic uint64_t dec_last;                  // last packet's decode time, for dm_movie_picture when no picture waits in outq
     unsigned long ncall[24];
 } mdec_t;
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }   // hle_dormant.c; the movie tests link this file alone
 static mdec_t *g_md_live;
 static pthread_mutex_t g_md_live_mu = PTHREAD_MUTEX_INITIALIZER;
 static void md_end(void);

@@ -78,25 +78,7 @@ static void sb_json_field(sbuf *b, const char *key, const char *val) {
     sb_json_str(b, val);
 }
 
-// The bundle that holds the host: the app's own, or a game framework (DmGame.framework) an app loaded, whose Info.plist names the game and the build
-static CFBundleRef g_host_bundle;
-static void host_bundle_find(void) {
-    Dl_info i; char dir[PATH_MAX];
-    if (dladdr((const void *)dm_host_bundle, &i) && i.dli_fname && snprintf(dir, sizeof dir, "%s", i.dli_fname) < (int)sizeof dir) {
-        char *slash = strrchr(dir, '/'); size_t n = slash ? (size_t)(slash - dir) : 0;
-        if (slash && n >= 10 && !strncmp(slash - 10, ".framework", 10)) {
-            *slash = 0;
-            CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)dir, (CFIndex)strlen(dir), true);
-            if (u) { g_host_bundle = CFBundleCreate(NULL, u); CFRelease(u); }
-        }
-    }
-    if (!g_host_bundle) g_host_bundle = CFBundleGetMainBundle();
-}
-CFBundleRef dm_host_bundle(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, host_bundle_find);
-    return g_host_bundle;
-}
+#include "fork_session_bundle.h"
 
 static int info_str(CFBundleRef bundle, CFStringRef key, char *out, size_t cap) {
     if (!bundle || !cap) return 0;
@@ -142,8 +124,6 @@ static void emit_end(const char *outcome, int has_sig, int sig, int has_exit, in
     write_all(fd, buf, b.n);
 }
 
-__attribute__((weak)) int dm_dormant(void) { return 0; }   // hle_dormant.c; t_session_events links this file without it
-__attribute__((weak)) void dm_end_on(int stage, const char *what, void (*fn)(void)) { (void)stage; (void)what; (void)fn; }
 // atexit of an app that outlives the session: the end line is written already (dm_host_end), and the image does nothing more
 static void events_atexit(void) { if (!dm_dormant()) dm_session_events_end_quit(); }
 // The session's end (DM_END_STOP): the descriptor goes back; a later emit finds none

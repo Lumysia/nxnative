@@ -11,6 +11,13 @@
 #include <arpa/inet.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+// What those answers are made of, as nn::socket lays it out; numbers in network order where BSD has them so
+typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
+typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_addrinfo;          // nn::socket::AddrInfo
+typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_hostent;
+_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
+_Static_assert(sizeof(nx_addrinfo) == 48 && offsetof(nx_addrinfo, addr) == 24 && offsetof(nx_addrinfo, next) == 40, "Horizon AddrInfo");
+_Static_assert(sizeof(nx_hostent) == 32 && offsetof(nx_hostent, addresses) == 24, "Horizon hostent");
 
 enum { BSD_EPERM = 1, BSD_ENOENT = 2, BSD_ENOMEM = 12, BSD_EFAULT = 14, BSD_EINVAL = 22, BSD_ENOSYS = 38, BSD_EOPNOTSUPP = 95 };
 
@@ -223,7 +230,7 @@ static Result host_by_name(sf_req *r) {
     name_out o = name_answer(r);
     const char *name = name_text(sf_in(r, 0));
     const nx_hostent *host = name ? dm_net_gethostbyname(name, in[1]) : (dm_sk_set_errno(BSD_EINVAL), NULL);
-    if (!host) return name_done(r, dm_net_servers() ? HOST_NOT_FOUND_NX : HOST_TRY_AGAIN, bsd_errno(), 0);
+    if (!host) return name_done(r, dm_net_online_enabled() ? HOST_NOT_FOUND_NX : HOST_TRY_AGAIN, bsd_errno(), 0);
     uint32_t count = 0;
     while (host->addresses[count]) count++;
     name_put(&o, host->name, strlen(host->name) + 1);
