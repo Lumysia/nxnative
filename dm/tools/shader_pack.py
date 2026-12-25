@@ -53,7 +53,7 @@ def each(work, items):
 
 def decompress(frame, size, prefix=None):
     zstd = zstd_mod()
-    options = {zstd.DecompressionParameter.window_log_max: 27}
+    options = {int(zstd.DecompressionParameter.window_log_max): 27}
     out = zstd.decompress(frame, prefix, options) if prefix is not None else zstd.decompress(frame, options=options)
     if len(out) != size: raise ValueError(f'a shader pack frame holds {len(out)} bytes, not {size}')
     return out
@@ -82,7 +82,7 @@ class Pack:
     def unpack(self, out, base=None):
         """The image into the file out, checked against its SHA-256. base: the base's image, as bytes or a map"""
         if self.needs_base and base is None: raise ValueError(f'{self.path} needs its base')
-        based = Pack.table_of(base) if base is not None else None
+        based = Pack.table_of(base) if base is not None else []
         dictionary = self.dictionary or self.base_dictionary
         dictionary = raw_prefix(dictionary).as_digested_dict if dictionary else None
         with open(self.path, 'rb') as f, open(out, 'w+b') as image:
@@ -91,15 +91,20 @@ class Pack:
             image.write(romfs.HEAD.pack(romfs.MAGIC, index_at, self.index_size, Pack.entries(self.index)))
             image.seek(index_at); image.write(self.index); image.flush()
 
+            # One writer, and it writes the padding too: on a Mac short of memory, a few bytes no thread wrote, between files several threads were writing, can read back as something else than zero
             def one(k):
                 reference, size = self.reference[k], self.size[k]
                 prefix = dictionary
                 if reference:
+                    assert base is not None
                     at, length = based[reference - 1]; prefix = base[at:at + length]
-                    if not self.stored[k]: os.pwrite(image.fileno(), prefix, self.at[k]); return
+                    if not self.stored[k]: return prefix
                     prefix = raw_prefix(prefix).as_prefix
-                os.pwrite(image.fileno(), decompress(os.pread(f.fileno(), self.stored[k], self.frames[k]), size, prefix), self.at[k])
-            for _ in each(one, range(self.count)): pass
+                return decompress(os.pread(f.fileno(), self.stored[k], self.frames[k]), size, prefix)
+            image.seek(romfs.HEAD.size)
+            for at, data in zip(self.at, each(one, range(self.count))):
+                image.write(bytes(at - image.tell())); image.write(data)
+            image.write(bytes(index_at - image.tell())); image.flush()
             with mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as whole:
                 if digest_of(memoryview(whole)) != self.image: raise ValueError(f'{self.path} does not give back its image')
 
@@ -198,6 +203,21 @@ def shares(image, pack):
     return sum(size for name, (_, size) in names.items() if name in old) >= SHARED * sum(size for _, size in names.values())
 
 
+def check(made, image, out, base=None):
+    """Refuses a pack that does not give back the image it was made from, and says where they first differ"""
+    try: made.unpack(out, base)
+    except ValueError as e:
+        if not os.path.exists(out) or os.path.getsize(out) != len(image): raise
+        with Mapped(out) as back:
+            step = 1 << 20
+            for at in range(0, len(image), step):
+                was, now = image[at:at + step], back[at:at + step]
+                if was == now: continue
+                k = next(k for k in range(len(was)) if was[k] != now[k])
+                raise ValueError(f'{e}: at {at + k} it holds {now[k:k + 16].hex()}, not {was[k:k + 16].hex()}') from e
+        raise
+
+
 def pack(image, folder, bases, say=print):
     """image into folder, as the file of its name, with the base it needs beside it. bases: (pack, its base or None) paths, the preferred first. Returns the files written"""
     image, folder = Path(image), Path(folder); target = folder / image.name; beside = target.with_suffix('.base')
@@ -222,11 +242,11 @@ def pack(image, folder, bases, say=print):
             with Mapped(work / 'base') as based: write(data, made, (whole, based))
             if made.stat().st_size > OVERLAY * root.stat().st_size: say(f'{image.name}: too far from its base'); continue
             new = Pack(made); new.base_dictionary = whole.dictionary
-            with Mapped(work / 'base') as based: new.unpack(work / 'check', based)
+            with Mapped(work / 'base') as based: check(new, data, work / 'check', based)
             clone(root, beside); os.replace(made, target)
             say(f'{image.name}: {image.stat().st_size} bytes as {target.stat().st_size}, on a base of {beside.stat().st_size}')
             return [target, beside]
-        write(data, made); Pack(made).unpack(work / 'check'); os.replace(made, target)
+        write(data, made); check(Pack(made), data, work / 'check'); os.replace(made, target)
         say(f'{image.name}: {image.stat().st_size} bytes as {target.stat().st_size}')
         return [target]
 
