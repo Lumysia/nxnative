@@ -26,7 +26,7 @@ static void *g_key[4];
 static _Atomic int g_bound[4], g_plain[16];
 static int g_events, g_open;
 static int key_of(const void *key) { for (int i = 0; i < 4; i++) if (g_key[i] == key) return i; return -1; }
-uint32_t hle_new_bound_event(void *key) { int i = key_of(NULL); CHECK(i >= 0, "an event is free"); g_key[i] = key; g_open++; return 0x100u + (uint32_t)i; }
+uint32_t hle_new_bound_event(void *key) { int i = key_of(NULL); CHECK(i >= 0, "an event is free"); if (i < 0) return 0; g_key[i] = key; g_open++; return 0x100u + (uint32_t)i; }
 void hle_drop_bound_event(void *key) { int i = key_of(key); CHECK(i >= 0, "a bound event is dropped"); if (i >= 0) g_key[i] = NULL; }
 void hle_close_event_handle(uint32_t h) { CHECK(h >= 0x100 && h < 0x104, "a bound event's read end is closed"); g_open--; }
 uint32_t hle_new_event(uint32_t *write_end) { int i = ++g_events; if (write_end) *write_end = 0x300u + (uint32_t)i; return 0x200u + (uint32_t)i; }
