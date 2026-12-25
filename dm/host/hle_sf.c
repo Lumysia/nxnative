@@ -101,6 +101,12 @@ static unsigned sf_move_to_domain(sf_obj *domain, uint32_t h) {
     return id;
 }
 
+static Result sf_state_answer(sf_req *r) {
+    r->state = r->ctx;
+    r->ctx = (void *)(uintptr_t)*(const sf_iface *const *)r->state;
+    return sf_table_answer(r);
+}
+uint32_t sf_state_session(void *state, void (*close)(void *)) { return sf_session((*(const sf_iface *const *)state)->name, sf_state_answer, state, close); }
 Result sf_table_answer(sf_req *r) {
     const sf_iface *s = r->ctx;
     for (unsigned i = 0; i < s->ncmds; i++) {
@@ -285,11 +291,11 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     }
     // The response: no descriptors. The special header (its handle counts) and the handles come right after the HIPC header, when there are any; the CMIF part starts at the next
     // 16-byte boundary (+0x10 with none or one handle), the domain's out header first in a domain. Everything after it up to the buffer's end reads as zero
-    unsigned nc = q.out_copy ? 1 : 0, nm = q.out_move ? 1 : 0;
+    unsigned nc = q.out_copy ? q.out_copy2 ? 2 : 1 : 0, nm = q.out_move ? 1 : 0;
     size_t end = size < 0x1000 ? size : 0x1000, dw = 8 + (nc + nm ? 4 + 4 * (nc + nm) : 0);
     memset(base, 0, end);
     m[1] = (uint32_t)((end - dw) / 4 < 0x3ff ? (end - dw) / 4 : 0x3ff);
-    if (nc + nm) { m[1] |= 1u << 31; m[2] = nc << 1 | nm << 5; if (nc) m[3] = q.out_copy; if (nm) m[3 + nc] = q.out_move; }
+    if (nc + nm) { m[1] |= 1u << 31; m[2] = nc << 1 | nm << 5; if (nc) m[3] = q.out_copy; if (nc > 1) m[4] = q.out_copy2; if (nm) m[3 + nc] = q.out_move; }
     size_t out = ((dw + 15) & ~(size_t)15) + (dom ? 16 : 0);
     uint32_t *o_hdr = (uint32_t *)(base + out); o_hdr[0] = 0x4f434653; o_hdr[1] = ver; o_hdr[2] = res; o_hdr[3] = 0;   // "SFCO"
     if (!res && q.out_len) memcpy(base + out + 16, q.out, q.out_len <= sizeof q.out && out + 16 + q.out_len <= end ? q.out_len : 0);

@@ -61,6 +61,8 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_net_loopback
 	$(B)/t_net
 	$(B)/t_net --online
+	$(B)/t_net_sv
+	$(B)/t_net_sv --lan
 	$(B)/t_net_resolve
 	$(B)/t_ldn
 	$(B)/t_lan_discovery
@@ -379,6 +381,10 @@ $(B)/t_net_eventfd: t_net_eventfd.c t_net_host_stub.c $(NET_SRC) | $(B)
 run: $(B)/t_net_loopback
 $(B)/t_net_loopback: t_net_loopback.c t_net_host_stub.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_loopback.c ../hle_net_backend.c ../hle_net_resolve.c t_net_host_stub.c
+# The network services by name: HIPC requests on the real socket code and a recorded TLS backend, offline and on the transport
+run: $(B)/t_net_sv
+$(B)/t_net_sv: t_net_sv.c sf_table_check.h ../hle_net_sv.c ../hle_sf.c ../sf_table.h ../ssl_backend.h ../online.h $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_sv.c ../hle_net_backend.c ../hle_net_resolve.c
 # Network mode (DM_NETWORK=lan / DM_NETWORK=online): the guest's sockets on real loopback host sockets
 run: $(B)/t_net
 $(B)/t_net: t_net.c $(NET_SRC) | $(B)
@@ -403,7 +409,7 @@ $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
-$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_sf: t_sf.c sf_table_check.h ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c ../sf_table.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
 $(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c

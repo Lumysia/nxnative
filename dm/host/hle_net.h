@@ -19,6 +19,7 @@ int dm_sk_poll(void *fds, uint64_t count, int milliseconds);
 int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, const int64_t *timeout);
 int dm_sk_listen(int fd, int backlog);   // offline: -1, ENETDOWN
 int dm_sk_accept(int fd, void *addr, unsigned *size);   // offline: -1, ENETDOWN
+int dm_sk_eventfd(uint64_t value, int flags);
 int dm_sk_errno(void);
 void dm_sk_set_errno(int error);   // the transport in hle_net_backend.c reports through the same per-thread value
 // nifm: offline these fail at once and open nothing; network mode reports the host interface

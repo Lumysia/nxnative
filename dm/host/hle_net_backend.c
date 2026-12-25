@@ -37,10 +37,8 @@ static void net_end(void);
 enum { NET_SLOTS = DM_NET_FD_END - DM_NET_FD_BASE, NX_NONBLOCK = 0x800, NX_SOCK_NONBLOCK = 0x20000000, NX_SOCK_CLOEXEC = 0x10000000, NET_SLICE_MS = 100 };
 enum { NX_MSG_OOB = 1, NX_MSG_PEEK = 2, NX_MSG_DONTROUTE = 4, NX_MSG_WAITALL = 0x40, NX_MSG_DONTWAIT = 0x80, NX_MSG_NOSIGNAL = 0x20000 };
 enum { NET_EVENT = 0x10, NET_UDP_MAX = 65507, NET_DROP_BATCH = 16 };
-typedef struct { uint8_t len, family; uint16_t port; uint32_t address; uint8_t zero[8]; } nx_addr;
 typedef struct { int64_t sec, usec; } nx_timeval;
 typedef struct { int32_t fd; int16_t events, revents; } nx_pollfd;
-_Static_assert(sizeof(nx_addr) == 16, "Horizon sockaddr_in");
 _Static_assert(sizeof(nx_pollfd) == 8, "Horizon pollfd");
 
 typedef enum { NET_UNCONNECTED, NET_NATIVE_PEER, NET_BROADCAST_PEER } net_connection;

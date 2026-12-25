@@ -109,15 +109,16 @@ __attribute__((weak, visibility("hidden"))) void *dm_bigstack_caller(void *ra) {
 
 // Host service sessions (hle_sf.c): a request on a session the host serves, as its service sees it, and the answer it fills in. The input is the raw CMIF data after the "SFCI"
 // header; the buffers are the client's A (send), B (receive) and X (pointer) descriptors, read and written in place (one address space); the output is the raw data after "SFCO",
-// zeroed beforehand. A service may copy one kernel handle to the client (an event's read end) and move one (a new session: an out object outside a domain)
+// zeroed beforehand. A service may copy up to two kernel handles to the client (an event's read end) and move one (a new session: an out object outside a domain)
 typedef struct {
     unsigned cmd, object;                              // CMIF command; domain object (0 outside a domain)
     const uint8_t *in; size_t in_len;                  // raw input data
     uint32_t copy[4], move[4]; unsigned ncopy, nmove;  // handles the client sent
     struct { uint8_t *p; uint64_t size; } a[4], b[4], x[4], c[4]; unsigned na, nb, nx, nc;   // c: the receive list, what the service returns by pointer
     uint8_t out[0xc0]; size_t out_len;                 // raw output data (zeroed; out_len is how much of it the service wrote)
-    uint32_t out_copy, out_move;                       // handles for the client (0: none)
+    uint32_t out_copy, out_copy2, out_move;            // handles for the client (0: none)
     void *ctx;                                         // the session's own state (sf_session)
+    void *state;                                       // the object an interface with state answers for (sf_state_session)
 } sf_req;
 typedef Result (*sf_answer)(sf_req *r);
 uint32_t sf_session(const char *name, sf_answer answer, void *ctx, void (*close)(void *ctx));   // a new host session (its handle), for a service to move to its client
@@ -130,6 +131,7 @@ typedef struct { const char *name; sf_answer answer; const sf_iface *iface; } sf
 typedef struct { uint32_t id, last; Result result; int event; const sf_iface *object; sf_answer answer; } sf_cmd;
 struct sf_iface { const char *name; const sf_cmd *cmds; unsigned ncmds; };
 Result sf_table_answer(sf_req *r);
+uint32_t sf_state_session(void *state, void (*close)(void *state));   // a new session answered from a table whose commands find their object in r->state; its first member is the const sf_iface *
 #define SF_IFACE(var, label, ...) static const sf_cmd var##_cmds[] = {__VA_ARGS__}; static const sf_iface var = {label, var##_cmds, sizeof var##_cmds / sizeof *var##_cmds}
 #define SF_TABLE_SERVICE(svc, var) DM_REGISTER("swsf", sf_service_ent, sf_service_##var, {svc, sf_table_answer, &var})
 uint64_t dm_desired_language(void);   // hle_oe.c: the nn::settings::LanguageCode the game is given

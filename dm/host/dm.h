@@ -295,6 +295,7 @@ typedef struct hle_transfer_mapping {
 // A service owns the in-place mapping independently of the guest's handle. Start with a zeroed record, kept at a stable address until unmapped.
 int hle_map_transfer_memory(hle_transfer_mapping *mapping, uint32_t handle, uint64_t size, uint32_t owner_perm);
 void hle_unmap_transfer_memory(hle_transfer_mapping *mapping);
+void hle_close_event_handle(uint32_t h);   // hle_thread.c: close an end of an event a host service holds, as svcCloseHandle does
 uint32_t hle_dup_readable_handle(uint32_t h);   // hle_thread.c: a second read end of a kernel event (the copy a service hands its client), 0 if h is no read end
 int hle_signal_event_handle(uint32_t write_end);   // hle_thread.c: signal a host-made kernel event by its write end (any thread); 0 once that end is closed
 // Page fault hook / hook before the host writes guest memory (crash.c; used for write-protect dirty page tracking)
