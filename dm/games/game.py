@@ -252,7 +252,7 @@ def header_one(g):
     if g.get('alloc_big_align', ''): print(f'{g.id}: alloc_big_align is ignored: the host aligns StandardAllocator blocks of 64 KB or more to 64 KB for every game', file=sys.stderr)
     sf = g.get('shared_font', 'bfttf')   # what the shared-font address points at (hle_sdk16.c): bfttf = 8-byte header + TTF, ttf = the TTF alone
     if sf not in ('bfttf', 'ttf'): sys.exit(f'{g.id}: shared_font must be bfttf or ttf: {sf}')
-    pl = g.get('pad_layout', 'simple')   # touch: the Tap setting (DM_TOUCH_TAP, settings.tsv) starts on; simple and full both start with the unified touch gamepad,
+    pl = g.get('pad_layout', 'simple')   # touch: the Tap setting (DM_TOUCH_TAP, settings.tsv) starts on; simple and full both start with the unified touch gamepad, full with its right stick on,
     if pl not in ('simple', 'full', 'touch'): sys.exit(f'{g.id}: pad_layout must be simple, full or touch: {pl}')   # touch = Tap (no control: every touch goes to the game's touch screen)
     sks = g.get('shader_key_skip', '')   # control-section bytes the shader keys hash as zeros, <offset>+<length> (hle_nvn.c keys_hash, shader_split.py key_ctl; Batman: Arkham Knight: GLSLC's compile information, 0x770+0x78)
     m = re.fullmatch(r'(0x[0-9a-fA-F]+|\d+)\+(0x[0-9a-fA-F]+|\d+)', sks) if sks else None
@@ -332,6 +332,7 @@ def header_one(g):
          f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',
          *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
          f'#define DM_GAME_PAD_TAP {int(pl == "touch")}',
+         f'#define DM_GAME_PAD_RIGHT_STICK {int(pl == "full")}',   # the Right stick setting starts on (DM_TOUCH_RIGHT_STICK, settings.tsv)
          f'#define DM_GAME_OPMODE {int(om == "console")}',
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',

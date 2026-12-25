@@ -518,7 +518,7 @@ DM_TOUCH_HAPTICS	player	`0` turns off the light haptic tap when a touch control 
 DM_TOUCH_LEFT_STICK	player	`0` hides the touch left stick (shown by default); launcher setting, live from the in-game menu
 DM_TOUCH_LOG	diagnostic	`=1` logs each touch-screen sample with touch points (sample, finger, position, attributes) and each gesture entry, up to 500 lines
 DM_TOUCH_OPACITY	player	Touch controls' opacity in percent: `25`, `50`, `75` or `100` (default); launcher setting, live from the in-game menu
-DM_TOUCH_RIGHT_STICK	player	`0` hides the touch right stick (shown by default); launcher setting, live from the in-game menu
+DM_TOUCH_RIGHT_STICK	player	`0` hides the touch right stick, `1` shows it (by default shown for a game whose profile has `pad_layout full`); launcher setting, live from the in-game menu
 DM_TOUCH_SIZE	player	Touch controls' size in percent: `80`, `100` (default) or `120`; launcher setting, live from the in-game menu
 DM_TOUCH_STICK_BUTTONS	player	`0` hides the touch L3 / R3 buttons (shown by default); launcher setting, live from the in-game menu
 DM_TOUCH_SWAP_FACE	player	`1` swaps A/B and X/Y on the touch diamond; launcher setting, live from the in-game menu
