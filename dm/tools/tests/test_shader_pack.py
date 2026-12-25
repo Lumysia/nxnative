@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Shader library images compressed file by file (dm/tools/shader_pack.py), read back by the tool and by the host's C reader (dm/gfx/nvn/fork_shader_pack.h).
-import os, random, subprocess, sys, tempfile, unittest
+import json, os, random, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -126,6 +126,15 @@ class ShaderPack(unittest.TestCase):
         for bad in (good[:-1], wrong.read_bytes(), made.read_bytes(), b''):
             base.write_bytes(bad); self.assertEqual(self.read(made)[0], 'refused'); self.assertIn('[RED]', self.log)
         base.unlink(); self.assertEqual(self.read(made)[0], 'refused')
+
+    def test_it_tells_the_bytes_done_when_asked(self):
+        image = self.image('a' * 12, shaders('a' * 12)); raw = self.image('b' * 12, shaders('b' * 12)); size = sum(shader_pack.Pack(self.pack(image, 'one')[0]).size)
+        tool = [sys.executable, shader_pack.__file__, 'pack', image, self.root / 'two', '--base', raw, '--base', raw, '--base', image]
+        run = lambda **env: subprocess.run(tool, check=True, capture_output=True, text=True, env={**os.environ, **env}).stdout.splitlines()
+        lines = run(SHADER_PACK_PROGRESS='json'); told = [json.loads(x) for x in lines if x.startswith('{')]
+        self.assertEqual([(x['step'], x['done'], x['total'], x['unit']) for x in told if x['done'] == x['total']], [(s, size, size, 'B') for s in ('compressing', 'checking')])
+        said = [x for x in lines if not x.startswith('{')]
+        self.assertEqual(said[0], '2 earlier libraries left out: not packed'); self.assertEqual(len(said), 2); self.assertEqual(run(SHADER_PACK_PROGRESS=''), said)
 
     def test_a_failed_check_names_the_first_bytes_that_differ(self):
         image = self.image('a' * 12, shaders('a' * 12)); made, = self.pack(image, 'one'); one = shader_pack.Pack(made)
