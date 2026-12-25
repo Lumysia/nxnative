@@ -9,7 +9,7 @@ import shader_lib, shader_pack
 from decomp import zstd_mod
 
 try: zstd_mod()
-except ImportError: raise unittest.SkipTest('no zstd module')
+except ImportError as e: raise unittest.SkipTest('no zstd module') from e
 
 READER = r'''
 #define _GNU_SOURCE
@@ -126,6 +126,13 @@ class ShaderPack(unittest.TestCase):
         for bad in (good[:-1], wrong.read_bytes(), made.read_bytes(), b''):
             base.write_bytes(bad); self.assertEqual(self.read(made)[0], 'refused'); self.assertIn('[RED]', self.log)
         base.unlink(); self.assertEqual(self.read(made)[0], 'refused')
+
+    def test_a_failed_check_names_the_first_bytes_that_differ(self):
+        image = self.image('a' * 12, shaders('a' * 12)); made, = self.pack(image, 'one'); one = shader_pack.Pack(made)
+        gap = next(a + n for a, n, b in zip(one.at, one.size, one.at[1:]) if b > a + n)
+        data = bytearray(image.read_bytes()); self.assertEqual(data[gap], 0); data[gap] = 0x5A; image.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, f'at {gap} it holds 00.*, not 5a'): self.pack(image, 'two')
+        self.assertEqual(list((self.root / 'two').iterdir()), [])
 
     def test_a_damaged_pack_never_crashes_the_reader(self):
         made, = self.pack(self.image('a' * 12, shaders('a' * 12)), 'one'); good = made.read_bytes(); r = random.Random(2)

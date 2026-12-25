@@ -4,6 +4,7 @@
 // never memory the game is charged for. Any thread
 #pragma once
 #include <limits.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include "../../third_party/zstd/zstd.h"
 
@@ -49,9 +50,13 @@ static int shader_pack_scratch(uint64_t size, char path[PATH_MAX]) {
     if (ftruncate(fd, (off_t)size)) { int e = errno; unlink(path); close(fd); errno = e; return -1; }
     return fd;
 }
+// One thread at a time, as shader_pack.py unpacks: files share disk blocks, and macOS does not always keep the unwritten bytes of a block that several threads write to zero
 static int shader_pack_write(int fd, const void *data, size_t size, uint64_t at) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     for (size_t done = 0; done < size;) {
-        ssize_t n = pwrite(fd, (const char *)data + done, size - done, (off_t)(at + done));
+        pthread_mutex_lock(&one);
+        ssize_t n = pwrite(fd, (const char *)data + done, size - done, (off_t)(at + done)); int e = errno;
+        pthread_mutex_unlock(&one); errno = e;
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { if (!n) errno = ENOSPC; return 0; }
         done += (size_t)n;
@@ -88,23 +93,22 @@ static void shader_pack_part_free(shader_pack_part *p) {
     shader_pack_index_free(p); free(p->at); free(p->frame); free(p->size); free(p);
     errno = e;
 }
-// NULL with errno 0 when the file is no pack
-static shader_pack_part *shader_pack_part_open(const char *path) {
+// NULL with errno, or with *plain set when the file is no pack
+static shader_pack_part *shader_pack_part_open(const char *path, int *plain) {
     struct { char magic[8]; shader_pack_head head; } h; struct stat st;
     shader_pack_part *p = calloc(1, sizeof *p);
     if (!p) return NULL;
-    if ((p->fd = open(path, O_RDONLY | O_CLOEXEC)) < 0 || fstat(p->fd, &st)) goto bad;
-    if (st.st_size < (off_t)sizeof h || !romfs_image_read(p->fd, &h, sizeof h, 0) || memcmp(h.magic, "DMSHPAK1", 8)) { shader_pack_part_free(p); errno = 0; return NULL; }
-    p->head = h.head; errno = EINVAL;
+    if ((p->fd = open(path, O_RDONLY | O_CLOEXEC)) < 0 || fstat(p->fd, &st)) goto failed;
+    if (st.st_size < (off_t)sizeof h || !romfs_image_read(p->fd, &h, sizeof h, 0) || memcmp(h.magic, "DMSHPAK1", 8)) { shader_pack_part_free(p); *plain = 1; return NULL; }
+    p->head = h.head;
     uint64_t n = h.head.files, table = shader_pack_table(&h.head), at = sizeof h + (uint64_t)h.head.dictionary_frame, end = at + h.head.table_frame;
     if (h.head.image_size > INT64_MAX || h.head.index_size > h.head.image_size || h.head.image_size - h.head.index_size < 32 || end > (uint64_t)st.st_size) goto bad;
-    if (!(p->index = shader_pack_block(table)) || !(p->at = malloc(n * 8 + 8)) || !(p->frame = malloc(n * 8 + 8)) || !(p->size = malloc(n * 12 + 12))) goto bad;
-    if (!shader_pack_decode(p->fd, at, h.head.table_frame, NULL, 0, p->index, table)) goto bad;
+    if (!(p->index = shader_pack_block(table)) || !(p->at = malloc(n * 8 + 8)) || !(p->frame = malloc(n * 8 + 8)) || !(p->size = malloc(n * 12 + 12))) goto failed;
+    if (!shader_pack_decode(p->fd, at, h.head.table_frame, NULL, 0, p->index, table)) goto failed;
     p->stored = p->size + n; p->reference = p->stored + n;
     memcpy(p->at, p->index + h.head.index_size, n * 8);
     memcpy(p->size, p->index + h.head.index_size + n * 8, n * 12);
     uint64_t index_at = h.head.image_size - h.head.index_size, last = 32;
-    errno = EINVAL;
     for (uint64_t k = 0; k < n; k++) {
         if (p->at[k] < last || p->at[k] > index_at || !p->size[k] || p->size[k] > index_at - p->at[k] || p->stored[k] > (uint64_t)st.st_size - end) goto bad;
         last = p->at[k] + p->size[k];
@@ -113,18 +117,19 @@ static shader_pack_part *shader_pack_part_open(const char *path) {
     if (end != (uint64_t)st.st_size) goto bad;
     if (h.head.dictionary) {
         char scratch[PATH_MAX]; int fd = shader_pack_scratch(h.head.dictionary, scratch);
-        if (fd < 0) goto bad;
+        if (fd < 0) goto failed;
         unlink(scratch);
         void *d = mmap(NULL, h.head.dictionary, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (d == MAP_FAILED) { int e = errno; close(fd); errno = e; goto failed; }
         close(fd);
-        if (d == MAP_FAILED) goto bad;
         p->dictionary = d;
-        if (!shader_pack_decode(p->fd, sizeof h, h.head.dictionary_frame, NULL, 0, d, h.head.dictionary)) goto bad;
+        if (!shader_pack_decode(p->fd, sizeof h, h.head.dictionary_frame, NULL, 0, d, h.head.dictionary)) goto failed;
         mprotect(d, h.head.dictionary, PROT_READ);
     }
     return p;
 bad:
-    if (!errno) errno = EINVAL;
+    errno = EINVAL;
+failed:
     shader_pack_part_free(p); return NULL;
 }
 static int shader_pack_based(const shader_pack_part *p) {
@@ -135,15 +140,15 @@ static int shader_pack_based(const shader_pack_part *p) {
 static shader_pack_part *shader_pack_base_open(const char *path, const shader_pack_part *p) {
     char beside[PATH_MAX]; size_t n = strlen(path);
     if (n < 4 || strcmp(path + n - 4, ".img") || (size_t)snprintf(beside, sizeof beside, "%.*s.base", (int)(n - 4), path) >= sizeof beside) { errno = EINVAL; return NULL; }
-    shader_pack_part *b = shader_pack_part_open(beside);
-    int good = b && !memcmp(b->head.image, p->head.base, 32) && !shader_pack_based(b);
+    int plain = 0; shader_pack_part *b = shader_pack_part_open(beside, &plain);
+    if (!b) { if (plain) errno = EINVAL; return NULL; }
+    int good = !memcmp(b->head.image, p->head.base, 32) && !shader_pack_based(b);
     for (uint32_t k = 0; good && k < p->head.files; k++) {
         uint32_t r = p->reference[k];
         good = r ? r <= b->head.files && (p->stored[k] || p->size[k] == b->size[r - 1]) : p->stored[k] != 0;
     }
     if (good) { shader_pack_index_free(b); return b; }
-    if (b || !errno) errno = EINVAL;
-    shader_pack_part_free(b); return NULL;
+    shader_pack_part_free(b); errno = EINVAL; return NULL;
 }
 static int shader_pack_plain(const shader_pack_part *p) {   // every frame of a pack without a base stands on its own dictionary
     for (uint32_t k = 0; k < p->head.files; k++) if (p->reference[k] || !p->stored[k]) return 0;
@@ -158,22 +163,23 @@ static void shader_pack_close(romfs_img *m) {
     romfs_image_close(m);
 }
 static romfs_img *shader_pack_open(const char *path) {
-    shader_pack *p = calloc(1, sizeof *p); romfs_img *m = NULL; int fd; char scratch[PATH_MAX];
+    shader_pack *p = calloc(1, sizeof *p); romfs_img *m = NULL; int fd, plain = 0; char scratch[PATH_MAX];
     if (!p) return NULL;
-    p->pack = shader_pack_part_open(path);
+    p->pack = shader_pack_part_open(path, &plain);
     if (p->pack) {
         const shader_pack_head *h = &p->pack->head;
         struct { char magic[8]; uint64_t index_at, index_size, entries; } head = { "", h->image_size - h->index_size, h->index_size, 0 };
         memcpy(head.magic, "DMROMFS1", 8);
         if (h->index_size >= sizeof(img_ent)) head.entries = ((const img_ent *)(const void *)p->pack->index)->b + 1;
-        int good = shader_pack_based(p->pack) ? (p->base = shader_pack_base_open(path, p->pack)) != NULL : shader_pack_plain(p->pack);
-        if (!good) { if (!errno) errno = EINVAL; }
-        else if ((p->filled = calloc(h->files + 1, 1)) && (fd = shader_pack_scratch(h->image_size, scratch)) >= 0) {
+        int good = 1;
+        if (shader_pack_based(p->pack)) good = (p->base = shader_pack_base_open(path, p->pack)) != NULL;
+        else if (!shader_pack_plain(p->pack)) { good = 0; errno = EINVAL; }
+        if (good && (p->filled = calloc(h->files + 1, 1)) && (fd = shader_pack_scratch(h->image_size, scratch)) >= 0) {
             if (shader_pack_write(fd, &head, sizeof head, 0) && shader_pack_write(fd, p->pack->index, h->index_size, head.index_at)) m = romfs_image_open(scratch);
             int e = errno; unlink(scratch); if (m) p->fd = fd; else close(fd); errno = e;
         }
         if (!m) SHADER_PACK_LOG("[RED] shader library pack %s cannot be used (errno %d, %s)", path, errno, strerror(errno));
-    } else if (!errno) m = romfs_image_open(path);
+    } else if (plain) m = romfs_image_open(path);
     if (!m) { int e = errno; shader_pack_part_free(p->pack); shader_pack_part_free(p->base); free(p->filled); free(p); errno = e; return NULL; }
     if (p->pack) shader_pack_index_free(p->pack);
     p->img = *m; free(m);
@@ -187,13 +193,14 @@ static void *shader_pack_base_file(const shader_pack_part *b, uint32_t r) {
     return out;
 }
 static int shader_pack_fill(const shader_pack *p, uint32_t k) {
-    const shader_pack_part *a = p->pack; uint32_t r = a->reference[k], size = a->size[k]; int ok = 0;
-    void *old = r ? shader_pack_base_file(p->base, r - 1) : NULL, *out = NULL;
+    const shader_pack_part *a = p->pack, *b = p->base; uint32_t r = a->reference[k], size = a->size[k]; int ok = 0;
+    if (r && !b) { errno = EINVAL; return 0; }
+    void *old = r ? shader_pack_base_file(b, r - 1) : NULL, *out = NULL;
     if (r && !old) return 0;
     if (r && !a->stored[k]) return ok = shader_pack_write(p->fd, old, size, a->at[k]), free(old), ok;
-    const shader_pack_part *d = a->dictionary || !p->base ? a : p->base;
+    const shader_pack_part *d = a->dictionary || !b ? a : b;
     if ((out = malloc(size)))
-        ok = shader_pack_decode(a->fd, a->frame[k], a->stored[k], r ? old : d->dictionary, r ? p->base->size[r - 1] : d->head.dictionary, out, size)
+        ok = shader_pack_decode(a->fd, a->frame[k], a->stored[k], r ? old : d->dictionary, r ? b->size[r - 1] : d->head.dictionary, out, size)
              && shader_pack_write(p->fd, out, size, a->at[k]);
     free(old); free(out);
     return ok;
