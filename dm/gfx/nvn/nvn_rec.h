@@ -128,33 +128,37 @@ static void rec_note_wait(_Atomic uint64_t *p, uint64_t v) {
 }
 
 // ---------- The encode thread ----------
-static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and open encoder
+static id g_rx_cb, g_rx_enc, g_rx_cb_alloc;   // the encode thread's real command buffer, open encoder, and CB allocator
+static id g_rx_open_cb, g_rx_open_alloc;       // held CB still open for coalescing same-allocator submissions (cb_end deferred until close/commit)
 // ---------- Submissions committed together ----------
-// A submission's commit is held while the GPU still runs a main command buffer committed earlier: its command buffer is ended and kept, the next submissions' go into command buffers
-// of their own, and the held ones reach the queue in one commit call, in order. A game that splits its frame at every event signal makes many small submissions (Ocarina of Time 22
-// to 30 a frame, each cut again at its waits, signals and fences by the queue scheduler), and they all reach the queue within a few milliseconds, behind the frame's first one.
+// A submission's commit is held while the GPU still runs a main command buffer committed earlier. When the next submission shares the same allocator and stayed inside one
+// unpublished record block with no intervening upload batch, queue block, or raw CB block (RO_CB_NEW a[0]=1), it encodes directly into the still-open held command buffer
+// (g_rx_open_cb), collapsing many small or empty submissions into one MTL4CommandBuffer and one residency-set naming. Otherwise the open CB is ended into g_rx_held_cb[] first
+// and the next submission gets a CB of its own, so an upload batch or queue operation recorded inside a submission still flushes only the earlier held CBs before running (the
+// first naive coalescing version lacked this check and ran uploads after draws that sampled them). A game that splits its frame at every event signal makes many small submissions
+// (Ocarina of Time 22 to 30 a frame, Clubhouse Games ~95 a frame), and they all reach the queue within a few milliseconds, behind the frame's first one.
 // Command buffers queued behind running work are the condition for the kernel's stall (docs/reference/frame-rate.md, "The GPU idles with the next command buffer already
 // committed"): on the iPhone 17, with the GPU at a low clock, the second command buffer of a frame started 22 to 37 ms after the first had ended in three frames of four, the GPU then
 // read 55 to 75 % busy and its governor never raised the clock again (5 to 12 fps where the same scene holds 30). The held ones are committed when the GPU runs out of work (read at the end
 // of an encoder, and every 50 us while nothing is recorded, for half a millisecond at most), when the submit thread drains the encode thread, and before anything else goes to the queue (an
-// upload batch, a snapshot copy, a queue operation, a signal of its own): each command buffer keeps its place among those exactly as when it was committed on its own. A first version
-// put the next submissions into the held command buffer itself; an upload batch recorded inside a submission then went to the queue after the draws of that submission recorded
-// before it, which sampled the textures before their upload (pink and dark flashes on the iPhone, and a GPU error and recovery). Each held submission's feedback gets its own part of
-// the commit's GPU time, from the stamp its successor's first encoder writes (ts_sub_begin) where there is one, so a counter report that falls back to its command buffer's times
-// (rep_ticks) reads what it read on its own. DM_NVN_SUB_MERGE=0 commits every submission on its own again (ab: alternates with the DM_AB phases, for measurement)
+// upload batch, a snapshot copy, a queue operation, a signal of its own): each command buffer keeps its place among those exactly as when it was committed on its own. Each held
+// submission's feedback gets its own part of the commit's GPU time, from the stamp its successor's first encoder writes (ts_sub_begin) where there is one, so a counter report that
+// falls back to its command buffer's times (rep_ticks) reads what it read on its own. Held event signals and commit notes are deduplicated per event/atomic to their highest value
+// per commit. DM_NVN_SUB_MERGE=0 commits every submission on its own again (ab: alternates with the DM_AB phases, for measurement)
 // Whether the GPU still has work is read from an event the encode thread signals after each of its commits (g_rx_ev: the GPU has run out of its work once that reads g_rx_seq):
 // the GPU writes it as it gets there, about 0.04 ms after the work's end on an M6, where the commit feedback runs 0.08-1.2 ms after it, and nothing woke the encode thread for it
 // (it looked at the end of its next encoder or after a 150 us wait), so each held batch sat that long in front of an idle GPU. An upload batch or a snapshot copy counts as
 // work too. DM_NVN_SUB_IDLE_FB=1 reads the commit feedback's count instead, as the first version did (ab: alternates with the DM_AB phases, for measurement)
 enum { RX_PEND_MAX = 48 };
 enum { REC_CMT_NOW = 0, REC_CMT_END = 1, REC_CMT_SEG = 2 };   // RO_COMMIT a[5]: commit now (mdi_wait / copy cut / busy=0), submission end (DM_NVN_SUB_MERGE), or segment cut (held while rx_inflight >= cut_busy_limit)
-static id g_rx_held_cb[RX_PEND_MAX]; static DmCommitFB *g_rx_fb[RX_PEND_MAX]; static id g_rx_stamp_heap[RX_PEND_MAX]; static int g_rx_stamp[RX_PEND_MAX], g_rx_npend;   // the held submissions, oldest first; stamp: the heap slot of the boundary after it (-1: none)
-static int g_rx_after, g_rx_want_stamp;   // the last record was a held submission-end commit (or its signal or note); the next boundary stamp is the last held CB's end
+static id g_rx_held_cb[RX_PEND_MAX]; static int g_rx_nheld_cb;   // already-ended held command buffers, oldest first
+static DmCommitFB *g_rx_fb[RX_PEND_MAX]; static id g_rx_stamp_heap[RX_PEND_MAX]; static int g_rx_stamp[RX_PEND_MAX], g_rx_npend;   // the held submissions, oldest first; stamp: the heap slot of the boundary after it (-1: none)
+static int g_rx_after, g_rx_want_stamp, g_rx_want_coalesce, g_rx_coalesced;   // last record was a held commit/signal/note; next boundary stamp closes last held submission; next CB may coalesce into g_rx_open_cb; active g_rx_cb is coalesced from g_rx_open_cb
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
-static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
+static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // deduplicated signals (an event) and notes that followed held commits: made after the real one
 static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
 static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
-static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
+static uint64_t g_rx_merged, g_rx_cbs, g_rx_coalesced_n, g_rx_signals; static int g_rx_last_nb;   // submissions/segments held; commit calls of main command buffers; submissions encoded into an already-open CB; RO_SIGNAL calls issued on g_q4; command buffers in the last commit
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int rx_merge_on(void) {
     static int v = -1;
@@ -201,15 +205,26 @@ static double rx_stamp_s(id heap, int slot) {   // a boundary stamp in seconds o
     double ago = (double)gpu - (double)en->timestamp * scale;
     return cpu && ago >= 0 && ago < 2e9 ? ((double)cpu - ago) / 1e9 : 0;
 }
-// One commit call: the held command buffers, then (cur) the encode thread's own, ended by the caller, with its feedback own (nil: none). The held ones' feedback comes first
+static void rx_close_open(void) {
+    if (!g_rx_open_cb) return;
+    cb_end(g_rx_open_cb, nil);
+    g_rx_held_cb[g_rx_nheld_cb++] = g_rx_open_cb;
+    g_rx_open_cb = nil; g_rx_open_alloc = nil;
+}
+// One commit call: the held command buffers (closing g_rx_open_cb first if open), then (cur) the encode thread's own, with its feedback own (nil: none). The held ones' feedback comes first
 static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
-    int n = g_rx_npend, nb = n + (cur != 0), cnt = nb; if (!nb) return;
+    rx_close_open();
+    int n = g_rx_npend, cnt = n + (cur != 0);
+    int ncb = g_rx_nheld_cb, nb = ncb + (cur != 0);
+    if (!cnt) return;
     id<MTL4CommandBuffer> buffers[RX_PEND_MAX + 1];
+    for (int i = 0; i < ncb; i++) { buffers[i] = g_rx_held_cb[i]; g_rx_held_cb[i] = nil; }
+    if (cur) { cb_end(g_rx_cb, nil); buffers[ncb] = g_rx_cb; }
     NSMutableArray *fbs = [NSMutableArray arrayWithCapacity:(NSUInteger)cnt], *heaps = [NSMutableArray arrayWithCapacity:(NSUInteger)(n ? n : 1)]; NSMutableData *st = [NSMutableData dataWithLength:(NSUInteger)(n ? n : 1) * sizeof(int)]; int *sl = st.mutableBytes;
-    for (int i = 0; i < n; i++) { buffers[i] = g_rx_held_cb[i]; [fbs addObject:g_rx_fb[i]]; [heaps addObject:g_rx_stamp_heap[i] ?: (id)NSNull.null]; sl[i] = g_rx_stamp[i]; g_rx_held_cb[i] = nil; g_rx_fb[i] = nil; g_rx_stamp_heap[i] = nil; }
-    if (cur) { buffers[n] = g_rx_cb; [fbs addObject:own ?: (id)NSNull.null]; }
+    for (int i = 0; i < n; i++) { [fbs addObject:g_rx_fb[i]]; [heaps addObject:g_rx_stamp_heap[i] ?: (id)NSNull.null]; sl[i] = g_rx_stamp[i]; g_rx_fb[i] = nil; g_rx_stamp_heap[i] = nil; }
+    if (cur) [fbs addObject:own ?: (id)NSNull.null];
     if (g_rx_ubc > ubc) ubc = g_rx_ubc;
-    g_rx_ubc = 0; g_rx_npend = 0; g_rx_want_stamp = 0; atomic_store(&g_rx_held, 0);
+    g_rx_ubc = 0; g_rx_npend = 0; g_rx_nheld_cb = 0; g_rx_want_stamp = 0; atomic_store(&g_rx_held, 0);
     ubc_wait(ubc);   // the uniform shadows these command buffers read
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     atomic_fetch_add(&g_rx_fly, 1);
@@ -227,38 +242,54 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);
     rx_mark_locked();
     os_unfair_lock_unlock(&g_res_commit_mu);
-    atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)nb, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
-    if (cur) g_rx_cb = nil;
+    atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)cnt, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
+    if (cur) { g_rx_cb = nil; g_rx_cb_alloc = nil; g_rx_coalesced = 0; }
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
-    for (int i = 0; i < g_rx_npost; i++) {   // what followed the held commits
-        if (g_rx_post_ev[i]) { [g_q4 signalEvent:g_rx_post_ev[i] value:g_rx_post[i].v]; g_rx_post_ev[i] = nil; }
-        else { _Atomic uint64_t *np = g_rx_post[i].p; pthread_mutex_lock(&g_note_mu); if (g_rx_post[i].v > atomic_load(np)) atomic_store(np, g_rx_post[i].v); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); }
+    for (int i = 0; i < g_rx_npost; i++) {   // deduplicated event signals first, so notes never publish ahead of their fence signal
+        if (g_rx_post_ev[i]) { [g_q4 signalEvent:g_rx_post_ev[i] value:g_rx_post[i].v]; g_rx_post_ev[i] = nil; g_rx_signals++; }
+    }
+    for (int i = 0; i < g_rx_npost; i++) {
+        if (g_rx_post[i].p) { _Atomic uint64_t *np = g_rx_post[i].p; pthread_mutex_lock(&g_note_mu); if (g_rx_post[i].v > atomic_load(np)) atomic_store(np, g_rx_post[i].v); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); g_rx_post[i].p = NULL; }
     }
     g_rx_npost = 0;
     q4_commit_slow(elapsed, "encode thread (main command buffers)");
-    if (g_rx_cbs % 20000 == 0) MLOG("held submissions: %llu commits of main command buffers so far, %llu submissions committed with a later one (DM_NVN_SUB_MERGE)", (unsigned long long)g_rx_cbs, (unsigned long long)g_rx_merged);
+    if (g_rx_cbs % 20000 == 0) MLOG("held submissions: %llu commits of main command buffers so far, %llu submissions committed with a later one (%llu coalesced into an open CB; DM_NVN_SUB_MERGE)", (unsigned long long)g_rx_cbs, (unsigned long long)g_rx_merged, (unsigned long long)g_rx_coalesced_n);
 }
 static void rx_flush(void) { if (g_rx_npend) rx_commit(0, nil, 0); }   // the held command buffers go to the queue now
 static void rec_exec(const rec_t *r) {
     const uint64_t *a = r->a; __unsafe_unretained id e = g_rx_enc;
     int after = g_rx_after; if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
     switch (r->op) {
-    case RO_CB_NEW: g_rx_cb = [g_dev newCommandBuffer]; break;
-    case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
-    case RO_CB_END: cb_end(g_rx_cb, nil); break;   // names the residency sets (nvn_mtl.m res_name)
+    case RO_CB_NEW: g_rx_want_coalesce = (int)a[0]; break;
+    case RO_CB_BEGIN: {
+        id alloc = rec_id(a[0]);
+        if (g_rx_want_coalesce && g_rx_open_cb && g_rx_open_alloc == alloc) {
+            g_rx_cb = g_rx_open_cb; g_rx_cb_alloc = g_rx_open_alloc;
+            g_rx_open_cb = nil; g_rx_open_alloc = nil; g_rx_coalesced = 1; g_rx_coalesced_n++;
+        } else {
+            rx_close_open();
+            g_rx_cb = [g_dev newCommandBuffer]; g_rx_cb_alloc = alloc; g_rx_coalesced = 0;
+            [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:alloc];
+        }
+        g_rx_want_coalesce = 0;
+        break; }
+    case RO_CB_END: break;   // deferred to RO_COMMIT / rx_close_open / rx_commit so held same-allocator submissions can coalesce into g_rx_open_cb
     case RO_CB_BLOCK: ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); break;
-    case RO_COMMIT: {   // a main command buffer (ended): a[0] its feedback, a[2] its uniform shadows, a[5] REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG
+    case RO_COMMIT: {   // a main command buffer: a[0] its feedback, a[2] its uniform shadows, a[5] REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG
         DmCommitFB *fb = rec_id(a[0]);
         int mode = (int)a[5], lim = cut_busy_limit();
         uint64_t cap = lim > 0 ? (uint64_t)lim : 1;
         int can_hold = (mode == REC_CMT_END && rx_inflight() >= cap) || (mode == REC_CMT_SEG && lim > 0 && rx_inflight() >= (uint64_t)lim);
         if (can_hold && fb && g_rx_npend < RX_PEND_MAX && !atomic_load(&g_rx_drain) && rx_merge_on()) {   // held: the GPU has work up to the in-flight limit
-            g_rx_held_cb[g_rx_npend] = g_rx_cb; g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++; if (a[2] > g_rx_ubc) g_rx_ubc = a[2];
-            g_rx_cb = nil; g_rx_after = mode == REC_CMT_END; g_rx_want_stamp = 1; atomic_store(&g_rx_held, 1);
+            if (mode == REC_CMT_END) { g_rx_open_cb = g_rx_cb; g_rx_open_alloc = g_rx_cb_alloc; }
+            else { cb_end(g_rx_cb, nil); g_rx_held_cb[g_rx_nheld_cb++] = g_rx_cb; }
+            g_rx_fb[g_rx_npend] = fb; g_rx_stamp[g_rx_npend] = -1; g_rx_stamp_heap[g_rx_npend] = nil; g_rx_npend++; if (a[2] > g_rx_ubc) g_rx_ubc = a[2];
+            g_rx_cb = nil; g_rx_cb_alloc = nil; g_rx_coalesced = 0; g_rx_after = mode == REC_CMT_END; g_rx_want_stamp = 1; atomic_store(&g_rx_held, 1);
             break; }
         rx_commit(1, fb, a[2]);
         break; }
     case RO_COMMIT_REAL: {   // a whole command buffer, after everything recorded before it; a[2] is the commit site
+        if (g_rx_coalesced) MDIE("deferred encoding: upload batch inside a coalesced command buffer");
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         os_unfair_lock_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
@@ -267,6 +298,7 @@ static void rec_exec(const rec_t *r) {
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
         break; }
     case RO_Q2_WAIT: {   // cross-queue wait on g_q4 (a[0]==0) or g_q4b (a[0]==1) for g_evq[a[1]] >= a[2]
+        if (g_rx_coalesced) MDIE("deferred encoding: cross-queue wait inside a coalesced command buffer");
         rx_flush();
         id<MTL4CommandQueue> tq = a[0] ? g_q4b : g_q4;
         os_unfair_lock_lock(&g_res_commit_mu);
@@ -278,6 +310,7 @@ static void rec_exec(const rec_t *r) {
         uint64_t fence = a[1], ubc = a[2], wait_v = a[4];
         int mq = (int)a[3], lost_test = (int)a[5];
         if (wait_v) rx_flush();   // flush held Q0 command buffers (and their deferred signals) before Q1 waits on Q0
+        cb_end(g_rx_cb, nil);   // deferred from RO_CB_END
         id<MTL4CommandQueue> tq = mq ? g_q4b : g_q4;
         ubc_wait(ubc);
         id<MTL4CommandBuffer> buffers[] = {g_rx_cb};
@@ -290,16 +323,24 @@ static void rec_exec(const rec_t *r) {
         if (!lost_test) [tq signalEvent:g_evq[mq] value:fence];
         os_unfair_lock_unlock(&g_res_commit_mu);
         atomic_fetch_sub_explicit(&g_rx_queued, 1, memory_order_release);
-        g_rx_cb = nil;
+        g_rx_cb = nil; g_rx_cb_alloc = nil;
         break; }
-    case RO_SIGNAL:
-        if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = rec_id(a[0]); g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }   // its command buffer is not committed yet
-        rx_flush(); [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; break;
-    case RO_Q_BLOCK: rx_flush(); ((void (^)(void))rec_id(a[0]))(); break;
+    case RO_SIGNAL: {
+        id ev = rec_id(a[0]);
+        if (after && g_rx_npend) {
+            int dup = 0;
+            for (int i = 0; i < g_rx_npost; i++) if (g_rx_post_ev[i] == ev) { if (a[1] > g_rx_post[i].v) g_rx_post[i].v = a[1]; g_rx_after = 1; dup = 1; break; }
+            if (dup) break;
+            if (g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = ev; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }
+        }
+        rx_flush(); [g_q4 signalEvent:ev value:a[1]]; g_rx_signals++; break; }
+    case RO_Q_BLOCK:
+        if (g_rx_coalesced) MDIE("deferred encoding: queue block inside a coalesced command buffer");
+        rx_flush(); ((void (^)(void))rec_id(a[0]))(); break;
     case RO_RE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; break;
     case RO_CE_BEGIN: g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; break;
     case RO_END: [(id<MTL4CommandEncoder>)e endEncoding]; g_rx_enc = nil; g_rx_want_stamp = 0;
-        if (g_rx_npend && (atomic_load(&g_rx_drain) || rx_inflight() < rx_hold_limit())) rx_flush();   // the GPU has room (or rec_drain waits): the held ones go to it
+        if (g_rx_npend && !g_rx_coalesced && (atomic_load(&g_rx_drain) || rx_inflight() < rx_hold_limit())) rx_flush();   // the GPU has room (or rec_drain waits): the held ones go to it
         break;
     case RO_BAR_QUEUE: [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]]; break;
     case RO_BAR_AFTER_STAGES: [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]]; break;
@@ -373,14 +414,10 @@ static void rec_exec(const rec_t *r) {
         break;
     case RO_NOTE: { _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)a[0];
         if (g_rx_npend) {
-            if (g_rx_npost > 0 && !g_rx_post_ev[g_rx_npost - 1] && g_rx_post[g_rx_npost - 1].p == p) {
-                if (a[1] > g_rx_post[g_rx_npost - 1].v) g_rx_post[g_rx_npost - 1].v = a[1];
-                break;
-            }
-            if (g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) {
-                g_rx_post_ev[g_rx_npost] = nil; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = p;
-                break;
-            }
+            int dup = 0;
+            for (int i = 0; i < g_rx_npost; i++) if (!g_rx_post_ev[i] && g_rx_post[i].p == p) { if (a[1] > g_rx_post[i].v) g_rx_post[i].v = a[1]; dup = 1; break; }
+            if (dup) break;
+            if (g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = nil; g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = p; break; }
             rx_flush();
         }
         pthread_mutex_lock(&g_note_mu); if (a[1] > atomic_load(p)) atomic_store(p, a[1]); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); break; }
@@ -396,7 +433,7 @@ static void *rec_thread(void *arg) {
     for (;;) {
         pthread_mutex_lock(&g_rb_mu);
         while (!g_rb_head) {
-            if (g_rx_npend) {   // held commits and nothing more to encode: a short wait for the next submission while the GPU still has work (looked at every 50 us), then they go
+            if (g_rx_npend && !g_rx_coalesced) {   // held commits and nothing more to encode: a short wait for the next submission while the GPU still has work (looked at every 50 us), then they go
                 for (int k = 0; k < 9 && !g_rb_head && !rx_need_flush() && rx_inflight() >= rx_hold_limit(); k++) { struct timespec ts = {0, 50000}; g_rb_sleeping = 1; pthread_cond_timedwait_relative_np(&g_rb_work, &g_rb_mu, &ts); g_rb_sleeping = 0; }
                 if (g_rb_head) break;
                 g_rb_busy = 1; pthread_mutex_unlock(&g_rb_mu);
@@ -419,7 +456,10 @@ static void *rec_thread(void *arg) {
 }
 
 // ---------- The submit thread's side ----------
+static rec_blk *g_rec_sub_blk;   // g_rb_cur holding the current CB's RO_CB_NEW (NULL once published)
+static int g_rec_sub_idx, g_rec_sub_ok;   // index of RO_CB_NEW in g_rec_sub_blk; 1 while no upload/queue/cb/signal op ran since RO_CB_NEW
 static void rec_publish(void) {
+    g_rec_sub_blk = NULL; g_rec_sub_ok = 0;
     if (!g_rb_cur || !g_rb_cur->n) return;
     pthread_mutex_lock(&g_rb_mu);
     g_rb_cur->next = NULL; if (g_rb_tail) g_rb_tail->next = g_rb_cur; else g_rb_head = g_rb_cur; g_rb_tail = g_rb_cur; g_rb_cur = NULL;
@@ -599,16 +639,24 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
 @end
 
 // The replay's entry points
-static id rec_cb_new(void) { if (!rec_on()) return [g_dev newCommandBuffer]; rec_put(RO_CB_NEW, 0); return [DmRecCB new]; }
+static id rec_cb_new(void) {
+    if (!rec_on()) return [g_dev newCommandBuffer];
+    rec_t *r = rec_put(RO_CB_NEW, 0);
+    r->a[0] = 0;   // set to 1 by rec_commit if the CB stayed in this unpublished block with no upload/queue/cb/signal ops
+    g_rec_sub_blk = g_rb_cur; g_rec_sub_idx = g_rb_cur->n - 1; g_rec_sub_ok = 1;
+    return [DmRecCB new];
+}
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders
 static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
-    if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
+    if ([cb isKindOfClass:[DmRecCB class]]) { g_rec_sub_ok = 0; rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]); }
     else block(cb);
 }
 static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait)
 static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG
     if ([cb isKindOfClass:[DmRecCB class]]) {
+        if (g_rec_sub_ok && g_rec_sub_blk && g_rec_sub_blk == g_rb_cur && g_rb_cur->n < REC_BLK) g_rec_sub_blk->r[g_rec_sub_idx].a[0] = 1;
+        g_rec_sub_blk = NULL; g_rec_sub_ok = 0;
         atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
         rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(fb); r->a[2] = ubc_head(); r->a[5] = (uint64_t)end;
         return;
@@ -626,6 +674,7 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
 static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
     if (rec_on() && g_rb_started) {
+        g_rec_sub_ok = 0;
         rec_t *r = rec_put(RO_COMMIT_REAL, 2);
         r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (upload batch)";
         return;
@@ -648,6 +697,7 @@ static inline int q2_wait_claim(int mq, uint64_t v) {
 static int rec_q2_wait(int mq, int k, uint64_t v) {
     if (!q2_wait_claim(mq, v)) return 0;
     if (rec_on() && g_rb_started) {
+        g_rec_sub_ok = 0;
         rec_t *r = rec_put(RO_Q2_WAIT, 0); r->a[0] = (uint64_t)mq; r->a[1] = (uint64_t)k; r->a[2] = v;
         return 1;
     }
@@ -659,5 +709,5 @@ static int rec_q2_wait(int mq, int k, uint64_t v) {
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch
 // committed after it and after the command buffers committed before it
-static void rec_queue_block(void (^block)(void)) { if (rec_on() && g_rb_started) rec_put(RO_Q_BLOCK, 1)->a[0] = rec_obj([block copy]); else block(); }
-static void rec_signal(id ev, uint64_t v) { if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; } else [g_q4 signalEvent:ev value:v]; }
+static void rec_queue_block(void (^block)(void)) { if (rec_on() && g_rb_started) { g_rec_sub_ok = 0; rec_put(RO_Q_BLOCK, 1)->a[0] = rec_obj([block copy]); } else block(); }
+static void rec_signal(id ev, uint64_t v) { if (rec_on() && g_rb_started) { g_rec_sub_ok = 0; rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; } else [g_q4 signalEvent:ev value:v]; }
