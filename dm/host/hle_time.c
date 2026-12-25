@@ -281,12 +281,12 @@ typedef struct {
 } tz_rule;
 _Static_assert(sizeof(tz_rule) == 0x4000 && offsetof(tz_rule, type) == 0x2338 && offsetof(tz_rule, first_type) == 0x2d38, "nn::time::TimeZoneRule");
 static const int64_t TZ_LAST = 4102444800;   // 2100-01-01
-static int64_t tz_big(const uint8_t *p, int n) { int64_t v = (int8_t)p[0]; for (int k = 1; k < n; k++) v = (int64_t)((uint64_t)v << 8 | p[k]); return v; }
+static int64_t tz_big(const uint8_t *p, int n) { int64_t v = p[0] & 0x80 ? -1 : 0; for (int k = 0; k < n; k++) v = (int64_t)((uint64_t)v << 8 | p[k]); return v; }
 // The type with these values, added when the rule has none; -1 when it is full
 static int tz_add_type(tz_rule *rule, int32_t offset, int dst, const char *name) {
     for (int k = 0; k < rule->types; k++) if (rule->type[k].offset == offset && rule->type[k].dst == dst && !strcmp(rule->names + rule->type[k].name, name)) return k;
     size_t n = strlen(name) + 1;
-    if (rule->types == 128 || (size_t)rule->chars + n > sizeof rule->names) return -1;
+    if (rule->types < 0 || rule->types >= 128 || (size_t)rule->chars + n > sizeof rule->names) return -1;
     rule->type[rule->types] = (tz_type){.offset = offset, .dst = dst != 0, .name = rule->chars};
     memcpy(rule->names + rule->chars, name, n);
     rule->chars += (int32_t)n;
