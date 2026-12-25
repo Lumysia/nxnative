@@ -276,7 +276,19 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     for (unsigned k = 0; k < nrecv && q.nc < 4; k++, list += 2)
         if (list[1] >> 16) { q.c[q.nc].p = (uint8_t *)(uintptr_t)sf_desc_addr(list[0], list[1] & 15, list[1] >> 4 & 0xfff); q.c[q.nc++].size = list[1] >> 16; }
     q.cmd = cmd; q.object = obj; q.in = base + hin + 16; q.in_len = end_in > hin + 16 ? end_in - hin - 16 : 0;
-    if (dom) { size_t body = *(uint16_t *)(base + cm + 2); q.in_len = body > 16 && body - 16 < q.in_len ? body - 16 : body > 16 ? q.in_len : 0; }   // the object IDs a request carries follow its raw data
+    sf_obj *sent[2] = {0};
+    if (dom) {   // the object IDs a request carries follow its raw data
+        size_t body = *(uint16_t *)(base + cm + 2);
+        q.in_len = body > 16 && body - 16 < q.in_len ? body - 16 : body > 16 ? q.in_len : 0;
+        unsigned nsent = base[cm + 1];
+        const uint32_t *ids = (const uint32_t *)(base + ((hin + body + 3) & ~(size_t)3));
+        pthread_mutex_lock(&g_sf_mu);
+        for (unsigned k = 0; k < nsent && k < 2 && (const uint8_t *)(ids + k + 1) <= base + end_in; k++) {
+            sf_obj *s = ids[k] && ids[k] <= session->nobjects ? session->objects[ids[k] - 1] : NULL;
+            if (s && s->answer == sf_state_answer) { s->refs++; sent[k] = s; q.in_objects[k] = s->ctx; }
+        }
+        pthread_mutex_unlock(&g_sf_mu);
+    }
     Result res = SF_TARGET_NOT_FOUND;
     unsigned object = 0;
     if (o) {
@@ -289,6 +301,7 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
             LOG("sf: %s object %u command %u (%u data words in): %s%s%s", o->name, obj, cmd, ndw, result, q.out_copy ? ", a copied handle" : "", object ? ", a new domain object" : q.out_move ? ", a moved session" : "");
         }
     }
+    for (unsigned k = 0; k < 2; k++) if (sent[k]) sf_obj_put(sent[k]);
     // The response: no descriptors. The special header (its handle counts) and the handles come right after the HIPC header, when there are any; the CMIF part starts at the next
     // 16-byte boundary (+0x10 with none or one handle), the domain's out header first in a domain. Everything after it up to the buffer's end reads as zero
     unsigned nc = q.out_copy ? q.out_copy2 ? 2 : 1 : 0, nm = q.out_move ? 1 : 0;

@@ -104,6 +104,15 @@ typedef struct { const char *name; void *fn; const char *why; const char *to; } 
 // writes there. The host's entry (hle_bigstack.c) replaces it at link time
 __attribute__((weak, naked, visibility("hidden"))) void dm_bigstack_enter(void) { __asm__ volatile("br x16"); }
 __attribute__((weak, naked, visibility("hidden"))) void dm_bigstack_enter_n(void) { __asm__ volatile("br x16"); }
+// The SDK's own definition of a function the host takes over (loader.c), NULL when there is none to call: no loaded module has it, or the game is a 32-bit one. A take-over of a module's
+// Initialize calls it when the host answers the module's service: the SDK then holds a client of its own, which the module's functions the host does not take over read instead of a null
+// pointer (services.md, "The SDK's own clients"). The weak one is for the same programs as above;
+// loader.c, which has the real one, leaves it out
+void *dm_sdk_own(const char *mangled);
+#ifndef DM_LOADER
+__attribute__((weak, visibility("hidden"))) void *dm_sdk_own(const char *mangled) { (void)mangled; return NULL; }
+#endif
+static inline void dm_sdk_open(const char *mangled) { void (*open)(void) = (void (*)(void))dm_sdk_own(mangled); if (open) open(); }
 // The game's call site inside a HLE_FORCE implementation: pass __builtin_return_address(0), which after a stack switch is the entry's own (hle_bigstack.c). The weak one is for the
 // same programs as above
 void *dm_bigstack_caller(void *ra);
@@ -116,6 +125,7 @@ typedef struct {
     unsigned cmd, object;                              // CMIF command; domain object (0 outside a domain)
     const uint8_t *in; size_t in_len;                  // raw input data
     uint32_t copy[4], move[4]; unsigned ncopy, nmove;  // handles the client sent
+    void *in_objects[2];                               // the state of the objects it sent (sf_state_session's, in a domain), NULL for any other
     struct { uint8_t *p; uint64_t size; } a[4], b[4], x[4], c[4]; unsigned na, nb, nx, nc;   // c: the receive list, what the service returns by pointer
     uint8_t out[0xc0]; size_t out_len;                 // raw output data (zeroed; out_len is how much of it the service wrote)
     uint32_t out_copy, out_copy2, out_move;            // handles for the client (0: none)

@@ -69,7 +69,8 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (or `sfdnsres`, `nifm:u`, `ssl`, `bsdcfg`), then an abort with `Result=0xe15` or a network library that never starts.
 - **Cause:** middleware can speak to these services directly, or through a copy of the SDK's client the host does not know, so taking over `nn::socket`, `nn::nifm` and `nn::ssl` by function name misses them.
 - **Fix:** `hle_net_sv.c` answers the services from command tables, on the same sockets, resolver, TLS connections and connection state as the functions, so both ways share descriptors. Offline, `nifm:u` refuses a request with "no internet connection", names do not resolve and TLS connections are not made. The service's errors are always Linux numbers, though the offline function hooks give a few as BSD ones. What only system software may do (`bsd:s`, `ssl:s`, device sockets) is refused.
-- **Check:** `t_net_sv`, and `t_net_sv --lan` on real loopback sockets. Not run in a game yet.
+- **The resolver's other functions:** `nn::socket`'s lookups with resolver options, `GetHostByAddr`, `GetNameInfo` and `GetHErrno` belong to a client the host's `Initialize` never opens, so they are taken over too (`hle_net.c`, `hle_offline.c`). The host asks for no reverse records: an address has no name, and `GetNameInfo` writes numbers.
+- **Check:** `t_net_sv`, `t_net_resolve`, and `t_net_sv --lan` on real loopback sockets. Not run in a game yet.
 - **Found on:** no game; from the services' command lists on Switchbrew.
 
 ### Account, time, add-on content, font and module services opened by name
@@ -100,6 +101,21 @@ Most service calls can be found before they crash, before the first boot or the 
   - `miiimg` (`hle_mii.c`): no stored Mii picture.
 - **Check:** `t_device_sv`, `t_ldn`. Not run in a game yet. `chat:u`, `cam:u` and `stpl:u` (Switch 2) stay refused by name: the public lists number their commands without saying what they do, and the SDK's functions over them are taken over instead. So does `jit:u`, whose plugin the host loads itself (`hle_jit.c`).
 - **Found on:** no game; from the services' command lists on Switchbrew.
+
+### The SDK's own clients
+
+- **Symptom:** a null pointer read inside `nnSdk` a few instructions into a function of `nn::ldn`, `nn::nifm`, `nn::account`, `nn::aoc` or `nn::bcat` that the host does not take over: the radio's transmit power and channel, action frames, an older `Connect` overload, a network request's extra options, an account's image.
+- **Cause:** the host takes over the module's `Initialize`, so the SDK's own client was never opened, and every function of the module the host does not take over reads that client. Which functions a module has differs from one SDK version to the next, so taking the rest over one by one never ends.
+- **Fix:** the take-over of `Initialize` calls the SDK's own as well (`dm_sdk_open` / `dm_sdk_own` in `hle.h`, over `guest_sym`). It opens the module's service by name, which the host answers from a command table, and the functions left to the SDK then ask the host for each thing they do. `nn::ldn::Finalize` closes that client too. The 32-bit games keep the take-overs alone.
+- **Check:** `t_ldn` (the client opens and closes with the take-over, and is refused outside a room). Running the exported functions of these modules from six SDK builds, old and new, in an emulator, over the host's real answers: every `Initialize` opens its client, and the null pointers left belong to system-only functions (`ldn:m`, a network error applet that was never started). Not run in a game yet.
+- **Found on:** no game; from the functions the SDK builds export against those the host takes over.
+
+### A game that starts a system applet or another program through am
+
+- **Symptom:** `[RED] sf: am:applets: unknown command 0`, `3` or `10`, or `am:app: unknown command 12`, `120` or `122`, then an abort: a game, or a function of the SDK the host does not take over, that uses `appletOE`'s objects itself.
+- **Fix:** `hle_am_sv.c`. Storages (`CreateStorage`, `CreateTransferMemoryStorage`, `CreateHandleStorage`) hold what they are given. A library applet of any ID opens, takes its arguments, and ends as soon as it starts, as if the player had closed it: a red line names its ID (`the game starts library applet 0x11 itself`). The applets the host has (the keyboard, the web pages, the user selection, the error screen) are taken over at their own functions and do not come here. `ExecuteProgram` and a request for this application again go the way of `nn::oe`'s. Another application's ID ends this one, as on the console, with a red line, since the host runs one title. A domain request may carry other objects, which a table reads in `sf_req.in_objects`.
+- **Check:** `t_sf`. Not run in a game yet.
+- **Found on:** no game; from the command lists on Switchbrew.
 
 ### Applet manager interfaces opened on first use
 

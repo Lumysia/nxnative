@@ -1570,8 +1570,12 @@ static Result ldn_set_protocol(ldn_ctx *ctx, uint32_t protocol) {
 }
 
 // ---------- nn::ldn HLE_FORCE takeovers ----------
+static atomic_int g_ldn_own;   // the SDK's own client is open
 HLE_FORCE("_ZN2nn3ldn10InitializeEv", "local wireless: ldn_mitm LAN protocol under DM_NETWORK=lan or vlan, else wireless off (0x2ECB)", Result, h_ldn_Init, void) {
-    Result r = ldn_init(&g_ldn);
+    // The SDK's own client asks ldn:u for the same (ldn_sv_open below), and is what its functions the host does not take over use: the radio's settings, action frames, older overloads
+    Result (*own)(void) = (Result (*)(void))dm_sdk_own("_ZN2nn3ldn10InitializeEv");
+    Result r = own ? own() : ldn_init(&g_ldn);
+    atomic_store(&g_ldn_own, own && !r);
     static atomic_int told;
     if (dm_net_local_play() && !atomic_exchange(&told, 1)) LOG("ldn: Initialize for local play (%s): 0x%x", dm_net_vlan() ? "vlan" : "lan", (unsigned)r);
     return r;
@@ -1582,6 +1586,8 @@ HLE_FORCE("_ZN2nn3ldn11SetProtocolENS0_8ProtocolE",
     return ldn_set_protocol(&g_ldn, protocol);
 }
 HLE_FORCE("_ZN2nn3ldn8FinalizeEv", "local wireless: closes active AP/station sessions", void, h_ldn_Fini, void) {
+    void (*own)(void) = (void (*)(void))dm_sdk_own("_ZN2nn3ldn8FinalizeEv");
+    if (atomic_exchange(&g_ldn_own, 0) && own) own();
     ldn_fini(&g_ldn);
 }
 HLE_FORCE("_ZN2nn3ldn8GetStateEv", "local wireless: current nn::ldn::State (0 with wireless off)", int, h_ldn_State, void) {
@@ -1785,8 +1791,8 @@ static Result ldn_sv_clear_filter(sf_req *r) { (void)r; return h_ldn_ClearFilter
 static Result ldn_sv_open_station(sf_req *r) { (void)r; return h_ldn_OpenSta(); }
 static Result ldn_sv_close_station(sf_req *r) { (void)r; return h_ldn_CloseSta(); }
 static Result ldn_sv_disconnect(sf_req *r) { (void)r; return h_ldn_Disc(); }
-static Result ldn_sv_open(sf_req *r) { Result res = h_ldn_Init(); if (!res) ((ldn_client_session *)r->state)->opened = 1; return res; }
-static Result ldn_sv_finish(sf_req *r) { h_ldn_Fini(); ((ldn_client_session *)r->state)->opened = 0; return RES_OK; }
+static Result ldn_sv_open(sf_req *r) { Result res = ldn_init(&g_ldn); if (!res) ((ldn_client_session *)r->state)->opened = 1; return res; }
+static Result ldn_sv_finish(sf_req *r) { ldn_fini(&g_ldn); ((ldn_client_session *)r->state)->opened = 0; return RES_OK; }
 // The radio's own settings (audio policy, operation mode, home channel, transmission power): taken, since the LAN carries the room
 static Result ldn_sv_radio(sf_req *r) { (void)r; return h_nifm_WirelessOn() ? RES_OK : LDN_RES_WIRELESS_OFF; }
 // Action frames are raw radio frames between consoles that share no room, which ldn_mitm's protocol has nothing for
@@ -1804,7 +1810,7 @@ SF_IFACE(ldn_communication, "ldn:user", CALL(0, ldn_sv_state), CALL(1, ldn_sv_in
          CALL(400, ldn_sv_open), CALL(401, ldn_sv_finish), CALL(402, ldn_sv_open), CALL(403, ldn_sv_radio),
          CALL(500, ldn_sv_frames), CALL(501, ldn_sv_frames), CALL(502, ldn_sv_frames), CALL(503, ldn_sv_frames), CALL(505, ldn_sv_radio), CALL(600, ldn_sv_radio), CALL(601, ldn_sv_radio));
 SF_IFACE(ldn_monitor, "ldn:process", OK(0));
-static void ldn_sv_close(void *state) { ldn_client_session *s = state; if (s->opened) h_ldn_Fini(); free(s); }   // a client that goes away leaves its room
+static void ldn_sv_close(void *state) { ldn_client_session *s = state; if (s->opened) ldn_fini(&g_ldn); free(s); }   // a client that goes away leaves its room
 static Result ldn_sv_new(sf_req *r) {
     ldn_client_session *s = calloc(1, sizeof *s);
     if (!s) return RES_FAIL;

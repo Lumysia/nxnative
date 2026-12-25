@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#define DM_LOADER
 #include "hle.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
@@ -162,6 +163,7 @@ void *guest_sym(const char *name) {
     pthread_rwlock_rdlock(&g_modules_mu); void *p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
     return p;
 }
+void *dm_sdk_own(const char *mangled) { return g_is_arm32 ? NULL : guest_sym(mangled); }
 void *guest_next_sym(const void *caller, const char *name) {
     void *symbol = NULL;
     pthread_rwlock_rdlock(&g_modules_mu);

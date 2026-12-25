@@ -1,4 +1,5 @@
 // Exercise the real HLE, forced-takeover and stub indexes with synthetic Mach-O sections; no game files required.
+#define DM_LOADER
 #include "../hle.h"
 #include <mach-o/getsect.h>
 #include <assert.h>

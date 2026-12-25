@@ -1,6 +1,7 @@
 // nn::ldn over DM_NETWORK=lan (hle_ldn.c): the wireless-off answers outside a room (ldn, nifm, settings), ldn_mitm wire codec / malformed-input bounds,
 // and full loopback AP + multi-station lifecycle (Scan + ScanFilter, Connect + SyncNetwork, NodeLatestUpdate,
 // SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
+#define DM_LOADER   // dm_sdk_own is below: the SDK's own Initialize and Finalize
 #include "../hle_ldn.c"
 #include "sf_stubs.h"
 #include <mach-o/getsect.h>
@@ -16,6 +17,15 @@ static uint8_t g_ev_ap[0x40], g_ev_sta1[0x40], g_ev_sta2[0x40];
 void dm_thread_native_wait(int entering) {
     if (entering) atomic_fetch_add(&g_wait_depth, 1);
     else atomic_fetch_sub(&g_wait_depth, 1);
+}
+// The SDK's own client as its functions the host does not take over see it: Initialize and Finalize ask ldn:u (ldn_sv_open, ldn_sv_finish)
+static int g_own, g_own_open, g_own_closed;
+static ldn_client_session g_own_session;
+static Result own_open(void) { sf_req r = {.state = &g_own_session}; g_own_open++; return ldn_sv_open(&r); }
+static void own_close(void) { sf_req r = {.state = &g_own_session}; g_own_closed++; ldn_sv_finish(&r); }
+void *dm_sdk_own(const char *mangled) {
+    if (!g_own) return NULL;
+    return !strcmp(mangled, "_ZN2nn3ldn10InitializeEv") ? (void *)own_open : !strcmp(mangled, "_ZN2nn3ldn8FinalizeEv") ? (void *)own_close : NULL;
 }
 uint32_t hle_new_bound_event(void *key) { (void)key; return 0; }
 uint32_t hle_dup_readable_handle(uint32_t h) { (void)h; return 0; }
@@ -191,6 +201,20 @@ static void check_offline_hooks(void) {
     g_room_gone = 0;
     CHECK(wireless_on && wireless_on() == 1, "a room again turns wireless on");
     g_test_mode = DM_NET_LAN;
+
+    // The SDK's own client opens with the take-over, once, and closes with it
+    g_own = 1;
+    CHECK(h_ldn_Init() == RES_OK && g_own_open == 1 && g_own_session.opened && h_ldn_State() == 1, "Initialize opens the SDK's own client, and local wireless with it");
+    h_ldn_Fini();
+    CHECK(g_own_closed == 1 && !g_own_session.opened && h_ldn_State() == 0, "Finalize closes both");
+    h_ldn_Fini();
+    CHECK(g_own_closed == 1, "a client that is not open is not closed");
+    g_test_mode = DM_NET_OFF;
+    CHECK(h_ldn_Init() == LDN_RES_WIRELESS_OFF && g_own_open == 2, "outside a room the SDK's client is refused as the host is");
+    h_ldn_Fini();
+    CHECK(g_own_closed == 1, "and has nothing to close");
+    g_test_mode = DM_NET_LAN;
+    g_own = 0;
 }
 
 static void check_wire_codec(void) {
