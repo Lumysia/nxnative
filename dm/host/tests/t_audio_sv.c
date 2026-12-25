@@ -51,6 +51,7 @@ void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sam
     if (channels) *channels = 1;
 }
 
+static float float_at(const void *p) { float v; memcpy(&v, p, sizeof v); return v; }
 static uint32_t word(uint32_t h, unsigned cmd) { answer r = ask_(h, cmd, NONE, NONE, NONE); CHECK(!r.result, "a query succeeds"); return (uint32_t)r.w[0]; }
 static Result append(uint32_t h, unsigned cmd, int16_t *pcm, size_t size, int tag) {
     aout_buf b = {.ptr = pcm, .cap = size, .size = size};
@@ -93,7 +94,9 @@ static void outputs(uint32_t manager) {
     CHECK(take(h, 5, tags, 3) == 3 && tags[0] == 100 && tags[1] == 101 && tags[2] == 102, "the tags come back in order");
     CHECK(word(h, 9) == 0 && word(h, 10) == 3 * FRAMES && ask_(h, 6, IN(101, 0), NONE, NONE).w[0] == 0, "all of it was played");
     const float half = 0.5f;
-    CHECK(!ask_(h, 12, &half, 4, NONE, NONE).result && !memcmp(ask_(h, 13, NONE, NONE, NONE).w, &half, 4) && h_au_GetVol(((audio_session *)g_sf[sf_slot(h)].obj->ctx)->info) == half, "its volume");
+    CHECK(!ask_(h, 12, &half, 4, NONE, NONE).result && float_at(ask_(h, 13, NONE, NONE, NONE).w) == half, "its volume");
+    int slot = sf_slot(h);
+    CHECK(slot >= 0 && h_au_GetVol(((audio_session *)g_sf[slot].obj->ctx)->info) == half, "the output's own volume");
     CHECK(!ask_(h, 2, NONE, NONE, NONE).result && word(h, 0) == 1, "stop");
     // Stopped, 64 buffers wait and one more is refused; a stop gives them all back, and a client that takes one tag for each signal is signaled again
     for (int i = 0; i < 64; i++) if (append(h, 3, pcm, 4, i)) CHECK(0, "the queue takes 64 buffers");
@@ -128,7 +131,7 @@ static void inputs(uint32_t manager) {
     CHECK(wait_signal(before) && take(h, 9, tags, 2) == 2 && tags[0] == 11 && tags[1] == 12, "the filled buffers' tags");
     CHECK(pcm[0][0] > 4000 && pcm[1][FRAMES - 1] == pcm[0][0], "with the samples");
     const float two = 2.0f;
-    CHECK(!ask_(h, 12, &two, 4, NONE, NONE).result && !memcmp(ask_(h, 13, NONE, NONE, NONE).w, &two, 4), "a gain is read back");
+    CHECK(!ask_(h, 12, &two, 4, NONE, NONE).result && float_at(ask_(h, 13, NONE, NONE, NONE).w) == two, "a gain is read back");
     append(h, 3, pcm[0], sizeof pcm[0], 13);
     CHECK(word(h, 14) == 1 && take(h, 5, tags, 1) == 1 && tags[0] == 13, "a flush gives the empty buffer back");
     CHECK(!ask_(h, 2, NONE, NONE, NONE).result && word(h, 0) == 1, "stop");

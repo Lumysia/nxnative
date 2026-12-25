@@ -62,6 +62,7 @@ static const uint8_t *out_raw(void) { size_t dw = 8 + (msg[1] >> 31 ? 4 + 4 * ((
 enum { NMP = 1, NCR = 2, NV = 2, NFX = 1, NMIX = 1, NSINK = 1 };
 static uint8_t upd[HDR + BEH_IN + NMP * MP_IN + NCR * CR_IN + NV * V_IN + NFX * FX_IN + NMIX * MIX_IN + NSINK * SINK_IN + PERF_IO];
 static uint8_t *u_mp, *u_cr, *u_v, *u_fx, *u_mix, *u_sink;
+static float float_at(const void *p) { float v; memcpy(&v, p, sizeof v); return v; }
 static void wrf(uint8_t *p, float v) { memcpy(p, &v, 4); }
 static void build(void) {
     memset(upd, 0, sizeof upd);
@@ -90,7 +91,7 @@ static void device(uint32_t mgr) {
     uint32_t d = msg[3];
     memset(name, 0xff, sizeof name);
     CHECK(call(d, 0, NULL, 0, 0, NULL, 0, NULL, 0, name, sizeof name, NULL, 0) == RES_OK && rd32(out_raw()) == 1 && !strcmp(name, "Speaker") && !name[0x100], "one output device");
-    CHECK(call(d, 1, &v, 4, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && call(d, 2, NULL, 0, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && !memcmp(out_raw(), &v, 4), "its volume");
+    CHECK(call(d, 1, &v, 4, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && call(d, 2, NULL, 0, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && float_at(out_raw()) == v, "its volume");
     CHECK(call(d, 5, NULL, 0, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 6, "its channels");
     CHECK(call(d, 13, NULL, 0, 0, NULL, 0, NULL, 0, name, sizeof name, NULL, 0) == RES_OK && !strcmp(name, "Speaker"), "command 13 with a buffer is the active device");
     CHECK(call(d, 13, NULL, 0, 0, NULL, 0, "Speaker", 8, NULL, 0, NULL, 0) == RES_OK && rd32(out_raw()) == 0x3f800000, "and without one the system's volume");
