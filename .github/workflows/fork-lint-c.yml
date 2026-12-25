@@ -1,0 +1,91 @@
+# lint-c.yml for this fork, whose copy is switched off in the repository settings: upstream's baseline is kept as it is, and findings it lists that do not show up on this
+# repository's runners are no failure. Only a finding above the baseline fails, so the baseline never has to be edited here (docs/decisions.md).
+name: fork-lint-c
+
+on:
+  pull_request:
+    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**.inc', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
+            dm/tools/lint_c_baseline.tsv, dm/tools/gen_arm32_bridges.py, .github/workflows/fork-lint-c.yml]
+  push:
+    branches: [main]
+    paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**.inc', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
+            dm/tools/lint_c_baseline.tsv, dm/tools/gen_arm32_bridges.py, .github/workflows/fork-lint-c.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# As in tests.yml: it waits for the same Mac runners, so a push to main never cancels, or main's runs do not finish.
+concurrency:
+  group: fork-lint-c-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The LLVM release whose clang-tidy runs here, and the sha256 of its macOS arm64 archive (github.com/llvm/llvm-project/releases). The baseline names
+  # the version it was made with; dm/tools/tests/test_lint_c.py keeps the two in step: raising LLVM means a new baseline (lint_c.py tidy --rebaseline) in the same change.
+  LLVM_VERSION: 23.1.4
+  LLVM_SHA256: 0f8b0db925ab54a63028d788e85b14abaa25492e9608819728c17f6786948da4
+  # The toolchain the project supports (README: Xcode 27.2) on GitHub's xcode-27 image, named by path: the SDK's headers are part of what clang-tidy reads
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  GAME: 010015100B514000   # Super Mario Bros. Wonder: the profile header the sources are parsed with (any profile does)
+
+defaults:
+  run:
+    shell: bash
+
+# Actions are pinned to commit SHAs (the tag in the comment), as in tests.yml.
+# Time: about 5 minutes: 30 s for LLVM (an 870 MB download, of which clang-tidy and clang's headers are unpacked), 2-3 minutes of clang-tidy over the sources on the
+# runner's 3 cores (65 s on 8 cores of an M2 Max), seconds for the compile database.
+jobs:
+  lint:
+    name: clang-tidy (new findings)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2   # a pull request checks out its merge commit: HEAD^1 is the base revision it merges onto, the ratchet's base
+      - name: Cache LLVM ${{ env.LLVM_VERSION }} (clang-tidy)
+        id: llvm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nxnative-llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ env.LLVM_SHA256 }}
+      - name: LLVM ${{ env.LLVM_VERSION }} (clang-tidy)
+        run: |
+          if [ "${{ steps.llvm-cache.outputs.cache-hit }}" != "true" ]; then
+            name="LLVM-$LLVM_VERSION-macOS-ARM64"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.zst"
+            echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.zst" | shasum -a 256 -c -
+            command -v zstd || brew install zstd
+            rm -rf "$HOME/.cache/nxnative-llvm"
+            mkdir -p "$HOME/.cache/nxnative-llvm"
+            # the archive is compressed with a 1 GB window (--long=30)
+            zstd -dc --long=30 "$RUNNER_TEMP/llvm.tar.zst" | tar -x -C "$HOME/.cache/nxnative-llvm" --strip-components 1 \
+              "$name/bin/clang-tidy" "$name/lib/clang/${LLVM_VERSION%%.*}/include"
+            rm "$RUNNER_TEMP/llvm.tar.zst"
+          fi
+          echo "LLVM=$HOME/.cache/nxnative-llvm" >> "$GITHUB_ENV"
+          "$HOME/.cache/nxnative-llvm/bin/clang-tidy" --version
+          xcodebuild -version
+      - name: Cache per-TU clang-tidy diagnostics
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nxnative-lint-c
+          key: lint-c-${{ env.LLVM_VERSION }}-${{ hashFiles('.clang-tidy', '.github/workflows/fork-lint-c.yml') }}-${{ github.sha }}
+          restore-keys: |
+            lint-c-${{ env.LLVM_VERSION }}-${{ hashFiles('.clang-tidy', '.github/workflows/fork-lint-c.yml') }}-
+      - name: Compile database (dry runs of the Makefiles)
+        run: python3 dm/tools/lint_c.py compdb
+      - name: clang-tidy against the baseline
+        run: |
+          mkdir -p logs
+          python3 dm/tools/lint_c.py tidy --cache-dir "$HOME/.cache/nxnative-lint-c" -j "$(sysctl -n hw.ncpu)" --report logs/clang-tidy.txt | tee logs/lint-c.txt | grep -v 'the baseline still has' || true
+          grep -q ' 0 file/check pairs above it' logs/lint-c.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: lint-c
+          path: logs
+          retention-days: 7
