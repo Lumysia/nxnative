@@ -38,6 +38,27 @@ int hle_signal_system_event_binding(uint64_t binding) { (void)binding; return 1;
 uint32_t hle_hid_connected_npad(void) { return 0; }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 extern const struct mach_header_64 _mh_execute_header;
+uint32_t hle_new_event(uint32_t *write_end) { (void)write_end; return 0; }
+int hle_signal_event_handle(uint32_t h) { (void)h; return 0; }
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
+static const hle_readonly_shmem *shared;
+uint32_t hle_new_readonly_shmem(const hle_readonly_shmem *memory) { shared = memory; return 0x2001; }
+#include "../hle_sf.c"
+#include "sf_request.h"
+// pl:u by name: every font in the service's memory, as a TTF, at the offset and with the size it answers
+static int fonts_by_name(const char *const want[FONT_TYPES]) {
+    uint32_t h = open_service("pl:u"), types[8], offsets[8], sizes[8];
+    int before = fails;
+    CHECK(check_tables() == 1 && ask_(h, 4, NONE, NONE, NONE).copy[0] == 0x2001 && shared->size == 0x1100000, "pl:u gives its shared memory");
+    for (int t = 0; t < FONT_TYPES; t++) {
+        uint32_t offset = (uint32_t)ask_(h, 3, IN(t), NONE, NONE).w[0], size = (uint32_t)ask_(h, 2, IN(t), NONE, NONE).w[0];
+        CHECK(ask_(h, 1, IN(t), NONE, NONE).w[0] == 1 && size == 3 && !memcmp((const uint8_t *)shared->bytes + offset, want[t], 3), "pl:u: a font is loaded and where the service says");
+    }
+    answer r = ask_(h, 5, IN(0, 0), NONE, BUFS({types, sizeof types}, {offsets, sizeof offsets}, {sizes, sizeof sizes}));
+    CHECK(r.w[0] == 1 && r.w[1] == FONT_TYPES && types[4] == 4 && sizes[4] == 3 && !memcmp((const uint8_t *)shared->bytes + offsets[4], want[4], 3), "pl:u: the fonts in order");
+    h_sf_Close(h);
+    return fails != before;
+}
 // One font per type from DM_FONT_DIR (a child each, as the fonts are opened once): a type's own file, else the standard font; DM_SHARED_FONT is one font for types 0-4
 static int fonts_from_folder(const char *dir, const char *one) {
     pid_t child = fork();
@@ -49,20 +70,21 @@ static int fonts_from_folder(const char *dir, const char *one) {
     const char *want[FONT_TYPES] = {one ? "one" : "std", "std", "std", "std", "kor", "ext"};
     if (one) want[1] = want[2] = want[3] = want[4] = "one";
     for (int t = 0; t < FONT_TYPES; t++) bad += !f[t].p || f[t].n != 8 + 3 || memcmp(f[t].p + 8, want[t], 3);
+    bad += fonts_by_name(want);
     bad += f[1].p != f[0].p || f[2].p != f[0].p;                   // no file of its own: the standard font's mapping itself
     bad += font_get(-1).p != f[0].p || font_get(FONT_TYPES).p != f[0].p;   // an unknown type: the standard font
     bad += font_payload(f[4].p) != f[4].p + 8 || font_payload(f[5].p + 8) != f[5].p + 8;   // every type's base skips the header, once
     _exit(bad);
 }
-static void put(const char *dir, const char *file, const char *text) {
+static void put_font(const char *dir, const char *file, const char *text) {
     char p[1024]; snprintf(p, sizeof p, "%s/%s", dir, file);
     FILE *f = fopen(p, "wb"); if (f) { fputs(text, f); fclose(f); }
 }
 int main(void) {
     char dir[] = "/tmp/t_shared_font.XXXXXX";
     if (mkdtemp(dir)) {
-        put(dir, "standard.ttf", "std"); put(dir, "korean.ttf", "kor"); put(dir, "nintendo_ext.ttf", "ext");
-        char one[1100]; snprintf(one, sizeof one, "%s/one.ttf", dir); put(dir, "one.ttf", "one");
+        put_font(dir, "standard.ttf", "std"); put_font(dir, "korean.ttf", "kor"); put_font(dir, "nintendo_ext.ttf", "ext");
+        char one[1100]; snprintf(one, sizeof one, "%s/one.ttf", dir); put_font(dir, "one.ttf", "one");
         CHECK(fonts_from_folder(dir, NULL) == 0, "a type's own file, else the standard font");
         CHECK(fonts_from_folder(dir, one) == 0, "DM_SHARED_FONT: one font for types 0-4, the extension font still its own");
         const char *files[] = {"standard.ttf", "korean.ttf", "nintendo_ext.ttf", "one.ttf"};

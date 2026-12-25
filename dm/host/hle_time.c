@@ -2,6 +2,7 @@
 // Layout follows the public Horizon ABI: PosixTime = int64 seconds; CalendarTime = {s16 year, s8 month/day/hour/minute/second};
 // CalendarAdditionalInfo = {u32 day of week, u32 day of year, char time zone name[8], u32 DST, s32 UTC offset in seconds}.
 #include "hle.h"
+#include "sf_table.h"
 #include "online.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
@@ -265,11 +266,132 @@ HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditi
               ai->dst = tm.tm_isdst > 0; ai->offset = (int32_t)tm.tm_gmtoff; }
     return RES_OK;
 }
-// Explicit time zone rules (Monster Hunter Rise, SDK 11): LoadTimeZoneRule reads the rule from the time service; the host keeps the game's rule buffer untouched and converts with localtime_r as above
-HLE_FORCE("_ZN2nn4time16LoadTimeZoneRuleEPNS0_12TimeZoneRuleERKNS0_12LocationNameE", "time zone rule from the time service; the host converts with its own zone, the rule stays unused", Result, h_time_LoadRule,
-          void *rule, const char *name) { (void)rule; LOG("time::LoadTimeZoneRule %.36s (host time zone used instead)", name ? name : "?"); return RES_OK; }
-HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeERKNS0_12TimeZoneRuleE", "conversion with an explicit time zone rule; same as the device zone (host localtime_r)",
-          Result, h_time_ToCalendarTimeRule, CalendarTime *ct, CalendarAdditionalInfo *ai, const int64_t *pt, const void *rule) { (void)rule; return h_time_ToCalendarTime(ct, ai, pt); }
+// A time zone rule as the time service gives it, 0x4000 bytes the game keeps and hands back (the layout libnx and Ryujinx use): the moments the zone's offset changes, and what it changes to.
+// The host fills it from the system's zone data (CFTimeZoneGetData, a TZif file), and past the data's last change from the system's daylight saving rule, up to TZ_LAST
+typedef struct { int32_t offset; uint8_t dst, pad0[3]; int32_t name; uint8_t is_standard, is_utc, pad1[2]; } tz_type;
+typedef struct {
+    int32_t changes, types, chars;
+    uint8_t goes_back, goes_ahead, pad[2];
+    int64_t at[1000];
+    uint8_t type_at[1000];
+    tz_type type[128];
+    char names[512];
+    int32_t first_type;
+    uint8_t reserved[0x12c4];
+} tz_rule;
+_Static_assert(sizeof(tz_rule) == 0x4000 && offsetof(tz_rule, type) == 0x2338 && offsetof(tz_rule, first_type) == 0x2d38, "nn::time::TimeZoneRule");
+static const int64_t TZ_LAST = 4102444800;   // 2100-01-01
+static int64_t tz_big(const uint8_t *p, int n) { int64_t v = (int8_t)p[0]; for (int k = 1; k < n; k++) v = (int64_t)((uint64_t)v << 8 | p[k]); return v; }
+// The type with these values, added when the rule has none; -1 when it is full
+static int tz_add_type(tz_rule *rule, int32_t offset, int dst, const char *name) {
+    for (int k = 0; k < rule->types; k++) if (rule->type[k].offset == offset && rule->type[k].dst == dst && !strcmp(rule->names + rule->type[k].name, name)) return k;
+    size_t n = strlen(name) + 1;
+    if (rule->types == 128 || (size_t)rule->chars + n > sizeof rule->names) return -1;
+    rule->type[rule->types] = (tz_type){.offset = offset, .dst = dst != 0, .name = rule->chars};
+    memcpy(rule->names + rule->chars, name, n);
+    rule->chars += (int32_t)n;
+    return rule->types++;
+}
+static int tz_add_change(tz_rule *rule, int64_t at, int type) {
+    if (type < 0 || rule->changes == 1000 || (rule->changes && rule->at[rule->changes - 1] >= at)) return 0;
+    rule->at[rule->changes] = at;
+    rule->type_at[rule->changes++] = (uint8_t)type;
+    return 1;
+}
+static void tz_from_file(tz_rule *rule, const uint8_t *p, size_t size) {   // RFC 8536: the 64-bit block of a version 2 file, else the only one
+    enum { HEAD = 44 };
+    for (int wide = 0; wide < 2; wide++) {
+        if (size < HEAD || memcmp(p, "TZif", 4)) return;
+        size_t n[6], time = wide ? 8 : 4;   // UTC marks, standard marks, leap seconds, changes, types, characters
+        for (int k = 0; k < 6; k++) { n[k] = (size_t)(uint32_t)tz_big(p + 20 + 4 * k, 4); if (n[k] > 100000) return; }
+        size_t body = n[3] * (time + 1) + n[4] * 6 + n[5] + n[2] * (time + 4) + n[1] + n[0];
+        if (size - HEAD < body) return;
+        if (!wide && p[4] >= '2') { p += HEAD + body; size -= HEAD + body; continue; }
+        const uint8_t *at = p + HEAD, *index = at + n[3] * time, *type = index + n[3], *names = type + n[4] * 6;
+        int own[256];
+        if (!n[4] || n[4] > 256 || !n[5] || names[n[5] - 1]) return;
+        for (size_t k = 0; k < n[4]; k++) own[k] = type[6 * k + 5] < n[5] ? tz_add_type(rule, (int32_t)tz_big(type + 6 * k, 4), type[6 * k + 4], (const char *)names + type[6 * k + 5]) : -1;
+        rule->first_type = own[0] < 0 ? 0 : own[0];
+        size_t skip = n[3] > 700 ? n[3] - 700 : 0;   // leaves room for the years to come
+        if (skip && index[skip - 1] < n[4] && own[index[skip - 1]] >= 0) rule->first_type = own[index[skip - 1]];
+        for (size_t k = skip; k < n[3]; k++) if (index[k] < n[4]) (void)tz_add_change(rule, tz_big(at + time * k, (int)time), own[index[k]]);
+        return;
+    }
+}
+static int tz_type_now(tz_rule *rule, CFTimeZoneRef zone, int64_t at) {
+    char name[16] = "UTC";
+    CFAbsoluteTime when = (double)at - kCFAbsoluteTimeIntervalSince1970;
+    CFStringRef text = CFTimeZoneCopyAbbreviation(zone, when);
+    if (text) { if (!CFStringGetCString(text, name, sizeof name, kCFStringEncodingASCII)) memcpy(name, "UTC", 4); CFRelease(text); }
+    return tz_add_type(rule, (int32_t)CFTimeZoneGetSecondsFromGMT(zone, when), CFTimeZoneIsDaylightSavingTime(zone, when), name);
+}
+static int load_rule(tz_rule *rule, const char *location) {   // 1 when the system knows the zone
+    char name[LOCATION_NAME_SIZE] = {0};
+    memcpy(name, location, LOCATION_NAME_SIZE - 1);
+    memset(rule, 0, sizeof *rule);
+    CFStringRef text = CFStringCreateWithCString(NULL, name, kCFStringEncodingASCII);
+    CFTimeZoneRef zone = text && name[0] ? CFTimeZoneCreateWithName(NULL, text, true) : NULL;
+    if (text) CFRelease(text);
+    if (!zone) return 0;
+    CFDataRef data = CFTimeZoneGetData(zone);
+    if (data) tz_from_file(rule, CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+    if (!rule->types) rule->first_type = tz_type_now(rule, zone, 0);
+    int64_t at = rule->changes ? rule->at[rule->changes - 1] : 0;
+    while (at < TZ_LAST) {
+        CFAbsoluteTime next = CFTimeZoneGetNextDaylightSavingTimeTransition(zone, (double)at - kCFAbsoluteTimeIntervalSince1970);
+        int64_t then = (int64_t)(next + kCFAbsoluteTimeIntervalSince1970);
+        if (next == 0 || then <= at || then >= TZ_LAST || !tz_add_change(rule, then, tz_type_now(rule, zone, then))) break;
+        at = then;
+    }
+    CFRelease(zone);
+    return 1;
+}
+static const tz_type *rule_type(const tz_rule *rule, int64_t t) {   // NULL for memory that is not a rule
+    if (!rule || rule->types < 1 || rule->types > 128 || rule->changes < 0 || rule->changes > 1000 || rule->chars < 1 || rule->chars > 512) return NULL;
+    int low = 0, high = rule->changes;   // the changes up to t
+    while (low < high) { int mid = (low + high) / 2; if (rule->at[mid] <= t) low = mid + 1; else high = mid; }
+    int k = low ? rule->type_at[low - 1] : rule->first_type;
+    return k >= 0 && k < rule->types ? &rule->type[k] : NULL;
+}
+static int rule_calendar(CalendarTime *ct, CalendarAdditionalInfo *ai, int64_t t, const tz_rule *rule) {
+    const tz_type *type = rule_type(rule, t);
+    time_t local = type ? (time_t)(t + type->offset) : 0;
+    struct tm tm;
+    if (!type || !gmtime_r(&local, &tm)) return 0;
+    if (ct) *ct = (CalendarTime){(int16_t)(tm.tm_year + 1900), (int8_t)(tm.tm_mon + 1), (int8_t)tm.tm_mday, (int8_t)tm.tm_hour, (int8_t)tm.tm_min, (int8_t)tm.tm_sec, 0};
+    if (ai) {
+        *ai = (CalendarAdditionalInfo){.wday = (uint32_t)tm.tm_wday, .yday = (uint32_t)tm.tm_yday, .dst = type->dst, .offset = type->offset};
+        if (type->name >= 0 && type->name < 512) for (int k = 0; k < 7 && type->name + k < 512 && rule->names[type->name + k]; k++) ai->tzname[k] = rule->names[type->name + k];
+    }
+    return 1;
+}
+// The moments a local time names in the zone: two when the clocks went back over it; one that they skipped is read with the offset before the change, as mktime does. -1 for memory that is not a rule
+static int rule_posix(int64_t *out, int max, const CalendarTime *ct, const tz_rule *rule) {
+    struct tm tm = {.tm_year = ct->year - 1900, .tm_mon = ct->month - 1, .tm_mday = ct->day, .tm_hour = ct->hour, .tm_min = ct->minute, .tm_sec = ct->second};
+    int64_t utc = (int64_t)timegm(&tm), found[2];
+    const tz_type *before = rule_type(rule, utc - 86400), *after = rule_type(rule, utc + 86400), *at;
+    int n = 0;
+    if (!before || !after) return -1;
+    if ((at = rule_type(rule, utc - before->offset)) && at->offset == before->offset) found[n++] = utc - before->offset;
+    if (after->offset != before->offset && (at = rule_type(rule, utc - after->offset)) && at->offset == after->offset) found[n++] = utc - after->offset;
+    if (!n) found[n++] = utc - before->offset;
+    for (int k = 0; k < n && k < max; k++) out[k] = found[k];
+    return n < max ? n : max < 0 ? 0 : max;
+}
+HLE_FORCE("_ZN2nn4time16LoadTimeZoneRuleEPNS0_12TimeZoneRuleERKNS0_12LocationNameE", "time zone rule from the time service; the host's zone data, the device's zone for a name it does not know", Result, h_time_LoadRule,
+          void *rule, const char *name) {
+    dm_guest_write_prepare(rule, sizeof(tz_rule));
+    if (name && load_rule(rule, name)) return RES_OK;
+    char device[LOCATION_NAME_SIZE];
+    device_location_name(device);
+    LOG("time::LoadTimeZoneRule: the host does not know the zone %.36s, the device's (%s) is used", name ? name : "?", device);
+    (void)load_rule(rule, device);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeERKNS0_12TimeZoneRuleE", "conversion with an explicit time zone rule (LoadTimeZoneRule above)",
+          Result, h_time_ToCalendarTimeRule, CalendarTime *ct, CalendarAdditionalInfo *ai, const int64_t *pt, const void *rule) {
+    return rule_calendar(ct, ai, *pt, rule) ? RES_OK : h_time_ToCalendarTime(ct, ai, pt);
+}
 // Whether the network clock's last sync is recent enough (the service compares the steady time point of its context with now). The host does not know when its clock last synced,
 // so it never claims it: the answer a Switch gives when its last sync is old
 HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", "network clock accuracy (time service): the host does not know its last sync, never sufficient", unsigned, h_time_NetAccurate, void) { return (unsigned)dm_online_enabled(); }
@@ -355,9 +477,14 @@ HLE_FORCE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE",
     if (n > 0 && out) out[0] = (int64_t)t;
     return RES_OK;
 }
-// With an explicit time zone rule (Pokémon Legends: Z-A, SDK 19; the rule came from the host's LoadTimeZoneRule above and stays unused): the device zone, as for ToCalendarTime
-HLE_FORCE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeERKNS0_12TimeZoneRuleE", "conversion with an explicit time zone rule; same as the device zone (host mktime)",
-          Result, h_time_ToPosixTimeRule, int *count, int64_t *out, int n, const CalendarTime *ct, const void *rule) { (void)rule; return h_time_ToPosixTime(count, out, n, ct); }
+// With an explicit time zone rule (Pokémon Legends: Z-A, SDK 19), from LoadTimeZoneRule above
+HLE_FORCE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeERKNS0_12TimeZoneRuleE", "conversion with an explicit time zone rule (LoadTimeZoneRule above)",
+          Result, h_time_ToPosixTimeRule, int *count, int64_t *out, int n, const CalendarTime *ct, const void *rule) {
+    int found = rule_posix(out, out ? n : 0, ct, rule);
+    if (found < 0) return h_time_ToPosixTime(count, out, n, ct);
+    if (count) *count = found;
+    return RES_OK;
+}
 // UTC calendar → absolute seconds (Super Mario Odyssey); no time zone involved, the host's timegm
 HLE_FORCE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", "UTC calendar → absolute seconds; host timegm", int64_t, h_time_ToPosixUtc, const CalendarTime *ct) {
     struct tm tm = {.tm_year = ct->year - 1900, .tm_mon = ct->month - 1, .tm_mday = ct->day, .tm_hour = ct->hour, .tm_min = ct->minute, .tm_sec = ct->second};
@@ -366,3 +493,123 @@ HLE_FORCE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", "UTC calendar
 // The C library's localtime / localtime_r / mktime are not taken over: on a Switch they are UTC. The SDK's musl time zone helper (__secs_to_zone) is a fixed stub, offset 0, no DST, name "UTC",
 // in every sdk checked from SDK 3.5.0 to 22.2.10, so its mktime(gmtime_r(t)) == t. Local time on a Switch comes only from nn::time (ToCalendarTime / ToPosixTime above, in the host's zone).
 // The host once forced them onto its own local-time functions: Hades II then read its save times' UTC struct tm as local time and showed them shifted by the host's offset (issue #2784)
+
+// ---------- time:u, for clients that open the service themselves: the functions above, as its commands (https://switchbrew.org/wiki/PSC_services#time:u) ----------
+enum { TIME_DENIED = SF_R(116, 1), TIME_OTHER_CLOCK = SF_R(116, 102), TIME_NOT_FOUND = SF_R(116, 200), TIME_NO_ZONE = SF_R(116, 989) };
+static Result time_now(sf_req *r) { int64_t now = h_time_now(); return put(r, &now, sizeof now); }
+static Result time_context(sf_req *r) { uint8_t context[0x20]; read_clock_context(context, fixed_time()); return put(r, context, sizeof context); }
+SF_IFACE(time_clock, "time:clock", CALL(0, time_now), FAILS(1, 1, TIME_DENIED), CALL(2, time_context), FAILS(3, 3, TIME_DENIED), NEVER(4));
+
+static Result time_steady(sf_req *r) { uint8_t point[0x18]; h_time_SteadyNow(point); return put(r, point, sizeof point); }
+static Result time_rtc(sf_req *r) { return put_u64(r, (uint64_t)time(NULL)); }
+static Result time_zero(sf_req *r) { return put_u64(r, 0); }
+SF_IFACE(time_steady_clock, "time:steady", CALL(0, time_steady), CALL(2, time_zero), FAILS(3, 3, TIME_DENIED), CALL(100, time_rtc), OKS(101, 102), CALL(200, time_zero), FAILS(201, 201, TIME_DENIED));
+
+static Result time_zone_name(sf_req *r) {   // alone, or with when it was set: a time point of no clock, as h_time_LocUpdated
+    struct { char name[LOCATION_NAME_SIZE]; uint32_t pad; uint8_t point[0x18]; } out = {0};
+    device_location_name(out.name);
+    return put(r, &out, r->cmd ? sizeof out : LOCATION_NAME_SIZE);
+}
+static Result time_zone_count(sf_req *r) { return put_u32(r, (uint32_t)h_time_LocCount()); }
+static Result time_zone_list(sf_req *r) {
+    int32_t first, count = 0;
+    args(r, &first, sizeof first);
+    sf_span to = sf_out(r, 0);
+    if (to.size) { dm_guest_write_prepare(to.p, to.size); h_time_LocList(&count, to.p, (int)(to.size / LOCATION_NAME_SIZE), first < 0 ? 0 : first); }
+    return put_u32(r, (uint32_t)count);
+}
+static Result time_zone_version(sf_req *r) { char version[16]; h_time_TzVersion(version); return put(r, version, sizeof version); }
+static Result time_zone_rule(sf_req *r) {
+    char name[LOCATION_NAME_SIZE];
+    args(r, name, sizeof name);
+    sf_span to = sf_out(r, 0);
+    if (to.size < sizeof(tz_rule)) return SF_R(10, 235);
+    dm_guest_write_prepare(to.p, to.size);
+    return load_rule((tz_rule *)(void *)to.p, name) ? RES_OK : TIME_NO_ZONE;
+}
+static const tz_rule *time_rule_of(const sf_req *r) { sf_span rule = sf_in(r, 0); return rule.size >= sizeof(tz_rule) ? (const tz_rule *)(void *)rule.p : NULL; }
+static Result time_to_calendar(sf_req *r) {
+    struct { CalendarTime calendar; CalendarAdditionalInfo info; } out = {0};
+    int64_t at;
+    args(r, &at, sizeof at);
+    if (r->cmd == 100 && !rule_calendar(&out.calendar, &out.info, at, time_rule_of(r))) return TIME_NOT_FOUND;
+    if (r->cmd == 101) h_time_ToCalendarTime(&out.calendar, &out.info, &at);
+    return put(r, &out, sizeof out);
+}
+static Result time_to_posix(sf_req *r) {
+    CalendarTime calendar;
+    args(r, &calendar, sizeof calendar);
+    int64_t found[2] = {0};
+    int count = 0;
+    if (r->cmd == 202) h_time_ToPosixTime(&count, found, 2, &calendar);
+    else if ((count = rule_posix(found, 2, &calendar, time_rule_of(r))) < 0) return TIME_NOT_FOUND;
+    sf_span to = sf_out(r, 0);
+    if ((size_t)count > to.size / 8) count = (int)(to.size / 8);
+    if (to.size) sf_fill(to, found, (size_t)count * 8);
+    return put_u32(r, (uint32_t)count);
+}
+SF_IFACE(time_zone, "time:zone",
+    CALL(0, time_zone_name), FAILS(1, 1, TIME_DENIED), CALL(2, time_zone_count), CALL(3, time_zone_list), CALL(4, time_zone_rule), CALL(5, time_zone_version), CALL(6, time_zone_name),
+    FAILS(7, 8, TIME_DENIED), NEVER(20), CALL(100, time_to_calendar), CALL(101, time_to_calendar), CALL(201, time_to_posix), CALL(202, time_to_posix));
+
+// The service's shared memory (6.0.0+), which clients read instead of asking: each value behind a counter that says which of its two copies is current. The steady clock's holds what to add
+// to the system counter; both clocks' contexts are the user clock's
+enum { TIME_SHMEM_SIZE = 0x1000 };
+static Result time_memory(sf_req *r) {
+    static uint8_t bytes[TIME_SHMEM_SIZE];
+    static const hle_readonly_shmem memory = {bytes, sizeof bytes};
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint8_t context[0x20], point[0x18];
+    pthread_mutex_lock(&lock);
+    read_clock_context(context, fixed_time());
+    write_steady_point(point, 0);
+    int64_t offset = host_steady_ns() - (int64_t)guest_ns();
+    for (int copy = 0; copy < 2; copy++) {
+        memcpy(bytes + 0x08 + copy * 0x18, &offset, 8);
+        memcpy(bytes + 0x10 + copy * 0x18, point + 8, 16);
+        memcpy(bytes + 0x40 + copy * 0x20, context, sizeof context);
+        memcpy(bytes + 0x88 + copy * 0x20, context, sizeof context);
+        memcpy(bytes + 0xd8 + copy * 0x28, &offset, 8);   // the continuous adjustment: this offset, and no change of rate
+    }
+    pthread_mutex_unlock(&lock);
+    return (r->out_copy = hle_new_readonly_shmem(&memory)) ? RES_OK : SF_R(1, 105);
+}
+static Result time_correction_point(sf_req *r) { uint8_t point[0x18]; h_time_AutoCorrUpdated(point); return put(r, point, sizeof point); }
+static Result time_first_year(sf_req *r) { return put_u32(r, (uint32_t)h_time_InitialYear()); }
+static Result time_accurate(sf_req *r) { return put_u32(r, h_time_NetAccurate()); }
+static Result time_monotonic_base(sf_req *r) {   // what to add to the time since the start to get the context's clock
+    uint8_t context[0x20], point[0x18];
+    args(r, context, sizeof context);
+    h_time_SteadyNow(point);
+    if (memcmp(context + 0x10, point + 8, 16)) return TIME_OTHER_CLOCK;
+    return put_u64(r, (uint64_t)(snap64(context, 0) + snap64(point, 0) - (int64_t)(guest_ns() / 1000000000)));
+}
+static Result time_snapshot(sf_req *r) {   // {type}, and for 401 the user and network clocks' contexts
+    struct { uint8_t type, pad[7]; uint8_t contexts[0x40]; } in;
+    uint8_t snapshot[0xd0];
+    args(r, &in, sizeof in);
+    h_time_Snapshot(snapshot);
+    snapshot[0xcd] = in.type;
+    if (r->cmd == 401) for (int k = 0; k < 2; k++) {
+        const uint8_t *context = in.contexts + 0x20 * k;
+        if (memcmp(context + 0x10, snapshot + 0x98, 16)) { if (!k) return TIME_OTHER_CLOCK; continue; }
+        int64_t at = snap64(context, 0) + snap64(snapshot, 0x90);
+        memcpy(snapshot + 0x20 * k, context, 0x20);
+        memcpy(snapshot + 0x40 + 8 * k, &at, 8);
+        h_time_ToCalendarTime((CalendarTime *)(void *)(snapshot + 0x50 + 8 * k), (CalendarAdditionalInfo *)(void *)(snapshot + 0x60 + 0x18 * k), &at);
+    }
+    return sf_fill(sf_out(r, 0), snapshot, sizeof snapshot);
+}
+static Result time_between(sf_req *r) {
+    sf_span a = sf_in(r, 0), b = sf_in(r, 1);
+    int64_t span;
+    if (a.size < 0xd0 || b.size < 0xd0) return SF_R(10, 235);
+    if (r->cmd == 500) span = h_time_UserDiff(a.p, b.p);
+    else if (!h_time_SpanBetween(&span, a.p, b.p)) return TIME_NOT_FOUND;
+    return put(r, &span, sizeof span);
+}
+SF_IFACE(time_service, "time:u",
+    OBJECT_RANGE(0, 1, time_clock), OBJECT(2, time_steady_clock), OBJECT(3, time_zone), OBJECT_RANGE(4, 5, time_clock), CALL(20, time_memory), NEVER(30), NEVER(31), FAILS(50, 50, TIME_DENIED),
+    CALL(51, time_rtc), OK(100), FAILS(101, 101, TIME_DENIED), CALL(102, time_first_year), CALL(200, time_accurate), CALL(201, time_correction_point), CALL(300, time_monotonic_base),
+    CALL(400, time_snapshot), CALL(401, time_snapshot), CALL(500, time_between), CALL(501, time_between));
+SF_TABLE_SERVICE("time:u", time_service);

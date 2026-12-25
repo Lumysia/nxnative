@@ -1,5 +1,6 @@
 #define DM_ONLINE_IMPL
 #include "../hle_account.c"
+#include "sf_stubs.h"   // for its service's tables
 #include <assert.h>
 #include <stdio.h>
 

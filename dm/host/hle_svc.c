@@ -1708,30 +1708,32 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data in free ASLR pages
         const hle_readonly_shmem *memory = hle_get_readonly_shmem((uint32_t)regs[0]);
-        uintptr_t addr = regs[1]; size_t size = regs[2], pg = (size_t)getpagesize();
+        uintptr_t addr = regs[1]; size_t size = regs[2];
         if (g_flag.svc) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
         if (!memory) { regs[0] = 0xe401u; return 0; }
-        if (addr & (pg - 1)) { regs[0] = 0xcc01u; return 0; }
-        if (size != memory->size || !size || (size & (pg - 1))) { regs[0] = 0xca01u; return 0; }
+        if (addr & 0xfff) { regs[0] = 0xcc01u; return 0; }
+        if (size != memory->size || !size || (size & 0xfff)) { regs[0] = 0xca01u; return 0; }
         if (num == 0x13 && regs[3] != 1) { regs[0] = 0xd801u; return 0; }
+        // Horizon's pages are 4 KB. The time service's memory is one of them, less than a host page, so the host pages around the range are taken whole: the SDK leaves guard space around it
+        uintptr_t lo = addr & ~((uintptr_t)getpagesize() - 1), hi = (addr + size + (uintptr_t)getpagesize() - 1) & ~((uintptr_t)getpagesize() - 1);
         // Horizon's Shared state uses the ASLR region and excludes the heap and physical-memory alias regions.
         // Free pages in the stack region are also eligible. Occupied stacks are already in g_map.
-        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, addr, size) &&
-            !memory_contains((uintptr_t)g_stack, g_stack_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
+        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, lo, hi - lo) &&
+            !memory_contains((uintptr_t)g_stack, g_stack_cap, lo, hi - lo)) { regs[0] = 0xdc01u; return 0; }
         pthread_mutex_lock(&g_map_lock);
-        int k = map_find(addr, size);
+        int k = num == 0x13 ? map_find(lo, hi - lo) : map_find(addr, size);
         uint32_t result = 0xd401u;
         if (num == 0x13 && !k && g_nmap < MAX_MAP) {
             void *dst = (void *)addr;
-            if (mprotect(dst, size, PROT_READ | PROT_WRITE)) die("MapSharedMemory writable mapping: errno=%d", errno);
+            if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapSharedMemory writable mapping: errno=%d", errno);
             dm_guest_write_prepare(dst, size);
             memcpy(dst, memory->bytes, size);
-            if (mprotect(dst, size, PROT_READ)) die("MapSharedMemory read-only protection: errno=%d", errno);
+            if (mprotect((void *)lo, hi - lo, PROT_READ)) die("MapSharedMemory read-only protection: errno=%d", errno);
             map_add(addr, size, (uintptr_t)memory, SHARED_MEMORY_STATE);
             result = 0;
         } else if (num == 0x14 && k && g_map[k-1].state == SHARED_MEMORY_STATE && g_map[k-1].base == addr &&
                    g_map[k-1].size == size && g_map[k-1].src == (uintptr_t)memory) {
-            (void)guest_release(addr, addr + size, 0);
+            (void)guest_release(lo, hi, 0);
             map_del(k - 1);
             result = 0;
         }

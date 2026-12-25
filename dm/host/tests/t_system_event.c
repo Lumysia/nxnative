@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 static void *(*jobs[32])(void *);
-static void *args[32];
+static void *job_args[32];
 static int njobs, sleeps, observed_signal, sleep_slack_pct;
 static uint64_t clock_ns, job_t0_ns;
 static uint64_t tick_times[8];
@@ -19,7 +19,7 @@ static test_event *observe;
 static void destroy_event(test_event *ev);
 static int test_create(pthread_t *th, const pthread_attr_t *attr, void *(*fn)(void *), void *arg) {
     (void)attr; assert(njobs < 32); *th = (pthread_t)(uintptr_t)(njobs + 1);
-    jobs[njobs] = fn; args[njobs++] = arg; return 0;
+    jobs[njobs] = fn; job_args[njobs++] = arg; return 0;
 }
 static int test_detach(pthread_t th) { (void)th; return 0; }
 static int test_sleep(const struct timespec *ts, struct timespec *left) {
@@ -42,6 +42,8 @@ static int test_sleep(const struct timespec *ts, struct timespec *left) {
 #define pthread_detach test_detach
 #define nanosleep test_sleep
 #include "../hle_sdk16.c"
+#define SF_STUBS_TABLES_ONLY
+#include "sf_stubs.h"   // for its service's tables
 #undef pthread_create
 #undef pthread_detach
 #undef nanosleep
@@ -95,7 +97,7 @@ static int signalled(test_event *ev) {
 }
 static void run_job(int i) {
     void *guest = pthread_getspecific(g_keythr); pthread_setspecific(g_keythr, NULL);
-    sleeps = 0; job_t0_ns = clock_ns; jobs[i](args[i]);
+    sleeps = 0; job_t0_ns = clock_ns; jobs[i](job_args[i]);
     pthread_setspecific(g_keythr, guest);
 }
 static void duplicate(void) {

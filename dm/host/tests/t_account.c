@@ -1,5 +1,6 @@
 // Account contracts: persistent registration, explicit choices and live sessions.
 #include "../hle_account.c"
+#include "sf_stubs.h"   // for its service's tables
 #include <assert.h>
 #include <sys/stat.h>
 #include <sys/wait.h>

@@ -6,6 +6,8 @@ static ssize_t account_pwrite(int fd, const void *buf, size_t n, off_t off);
 #include "../hle_fs.c"
 #undef pwrite
 #include "../hle_account.c"
+#define SF_STUBS_NO_WRITE_PREPARE
+#include "sf_stubs.h"   // for its service's tables
 #include <assert.h>
 #include <sys/wait.h>
 #define k_uid ((Uid[]){user_uid(0)}[0])

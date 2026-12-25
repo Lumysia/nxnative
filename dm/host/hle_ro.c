@@ -7,6 +7,7 @@
 // (on Horizon they become the module's memory; the game keeps them until UnloadModule).
 // Only success matters for the failures: the game checks IsSuccess only, so a failure code is a non-zero value under the ro module number 22.
 #include "hle.h"
+#include "sf_table.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <stdbool.h>
 #include <unistd.h>
@@ -107,9 +108,8 @@ static void capture_nro(const uint8_t *h, uint32_t n, const uint8_t sha[32]) {
     fflush(NULL); _exit(0);
 }
 
-// LoadModule and UnloadModule run the module's init / fini, the game's own code: on the caller's stack (hle.h HLE_FORCE_DIRECT)
-HLE_FORCE_DIRECT("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewritten offline (loader.c): found by the image's SHA-256, relocated against the loaded modules, its init called",
-          Result, h_ro_LoadModule, void *mod, const void *image, void *buf, size_t size, int flag) {
+// The host's module for an NRO image: found by the image's SHA-256 and relocated against the loaded modules. info is the SDK's Module, or NULL for a client of the service
+static Result ro_load(const void *image, ro_module *info, void *buf, module_t **out) {
     const uint8_t *h = image;
     if (!h || memcmp(h + 0x10, "NRO0", 4)) return RO_NOT_NRO;
     uint32_t n = *(const uint32_t *)(h + 0x18);
@@ -125,10 +125,18 @@ HLE_FORCE_DIRECT("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewr
     if (m->loaded) { pthread_mutex_unlock(&g_ro_mu); LOG("[RED] ro::LoadModule: %s (%s…) is loaded already", m->name, hx); return RO_FAIL; }
     if (m->nro_size != n) LOG("[RED] ro::LoadModule: %s is %u bytes, nro.tsv says %u", m->name, n, m->nro_size);
     nro_load(m);
-    ro_module *rm = mod;
-    if (rm) { rm->module = m; rm->state = 1; rm->image = image; rm->buffer = buf; }
+    if (info) { info->module = m; info->state = 1; info->image = image; info->buffer = buf; }
     pthread_mutex_unlock(&g_ro_mu);
-    LOG("ro::LoadModule %s (SHA-256 %s…, %u bytes, buffer %#zx, bind %s): init %s", m->name, hx, n, size, flag & 1 ? "now" : "lazy", m->init ? "called" : "none");
+    *out = m;
+    return 0;
+}
+// LoadModule and UnloadModule run the module's init / fini, the game's own code: on the caller's stack (hle.h HLE_FORCE_DIRECT)
+HLE_FORCE_DIRECT("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewritten offline (loader.c): found by the image's SHA-256, relocated against the loaded modules, its init called",
+          Result, h_ro_LoadModule, void *mod, const void *image, void *buf, size_t size, int flag) {
+    module_t *m;
+    Result result = ro_load(image, mod, buf, &m);
+    if (result) return result;
+    LOG("ro::LoadModule %s (SHA-256 %02x%02x%02x%02x…, %u bytes, buffer %#zx, bind %s): init %s", m->name, m->sha256[0], m->sha256[1], m->sha256[2], m->sha256[3], m->nro_size, size, flag & 1 ? "now" : "lazy", m->init ? "called" : "none");
     if (m->init) ((void (*)(void))(m->base + m->init))();   // as RoModule::CallInit: the module's _init (registers it and runs its init_array)
     return 0;
 }
@@ -167,3 +175,29 @@ HLE_FORCE("_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv", "register
 }
 
 HLE_FORCE("_ZN2nn2ro20UnregisterModuleInfoEPNS0_16RegistrationInfoE", "NRRs are not registered", void, h_ro_UnregisterModuleInfo, void *info) { (void)info; }
+
+// ---------- ldr:ro, for a client that opens the service itself (a copy of nn::ro the host does not know): https://switchbrew.org/wiki/RO_services ----------
+// Mapping an NRO answers the base of the host's rewritten module, already relocated; the client's own pass over its relative relocations writes the same words again, and it calls the init and fini
+static Result ro_map(sf_req *r) {
+    struct { uint64_t pid, image, size, bss, bss_size; } in;
+    args(r, &in, sizeof in);
+    module_t *m;
+    Result result = ro_load((const void *)(uintptr_t)in.image, NULL, NULL, &m);
+    if (result) return result;
+    LOG("ldr:ro: mapped %s (%u bytes)", m->name, m->nro_size);
+    return put_u64(r, (uint64_t)(uintptr_t)m->base);
+}
+static Result ro_unmap(sf_req *r) {
+    uint64_t in[2];
+    args(r, in, sizeof in);
+    module_t *m = NULL;
+    for (int i = 0; in[1] && i < g_nmod; i++) if (g_mod[i].nro && g_mod[i].loaded && (uintptr_t)g_mod[i].base == in[1]) m = &g_mod[i];
+    if (!m) return RO_FAIL;
+    pthread_mutex_lock(&g_ro_mu);
+    nro_unload(m);
+    pthread_mutex_unlock(&g_ro_mu);
+    return RES_OK;
+}
+static Result ro_register(sf_req *r) { uint64_t in[3]; args(r, in, sizeof in); return h_ro_RegisterModuleInfo(NULL, (const void *)(uintptr_t)in[1]); }
+SF_IFACE(ro_service, "ldr:ro", CALL(0, ro_map), CALL(1, ro_unmap), CALL(2, ro_register), OKS(3, 4), CALL(10, ro_register));
+SF_TABLE_SERVICE("ldr:ro", ro_service);
