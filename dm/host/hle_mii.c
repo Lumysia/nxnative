@@ -67,38 +67,24 @@ static uint16_t mii_crc16(const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i++) { c ^= (uint16_t)(p[i] << 8); for (int b = 0; b < 8; b++) c = (uint16_t)(c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1); }
     return c;
 }
-// Where CoreData's words keep each CharInfo field
-#define M(field, word, at, len) {offsetof(mii_charinfo, field), word, at, len}
-static const struct { uint8_t field, word, at, len; } k_mii_bits[] = {
-    M(hair_type, 0, 0, 8), M(height, 0, 8, 7), M(mole_type, 0, 15, 1), M(build, 0, 16, 7), M(hair_flip, 0, 23, 1), M(hair_color, 0, 24, 7), M(type, 0, 31, 1),
-    M(eye_color, 1, 0, 7), M(gender, 1, 7, 1), M(eyebrow_color, 1, 8, 7), M(mouth_color, 1, 16, 7), M(beard_color, 1, 24, 7), M(glass_color, 2, 0, 7), M(eye_type, 2, 8, 6),
-    M(region_move, 2, 14, 2), M(mouth_type, 2, 16, 6), M(font_region, 2, 22, 2), M(eye_y, 2, 24, 5), M(glass_scale, 2, 29, 3), M(eyebrow_type, 3, 0, 5),
-    M(mustache_type, 3, 5, 3), M(nose_type, 3, 8, 5), M(beard_type, 3, 13, 3), M(nose_y, 3, 16, 5), M(mouth_aspect, 3, 21, 3), M(mouth_y, 3, 24, 5),
-    M(eyebrow_aspect, 3, 29, 3), M(mustache_y, 4, 0, 5), M(eye_rotate, 4, 5, 3), M(glass_y, 4, 8, 5), M(eye_aspect, 4, 13, 3), M(mole_x, 4, 16, 5), M(eye_scale, 4, 21, 3),
-    M(mole_y, 4, 24, 5), M(glass_type, 5, 0, 5), M(favorite_color, 5, 8, 4), M(faceline_type, 5, 12, 4), M(faceline_color, 5, 16, 4), M(faceline_wrinkle, 5, 20, 4),
-    M(faceline_make, 5, 24, 4), M(eye_x, 5, 28, 4), M(eyebrow_scale, 6, 0, 4), M(eyebrow_rotate, 6, 4, 4), M(eyebrow_x, 6, 8, 4), M(eyebrow_y, 6, 12, 4),
-    M(nose_scale, 6, 16, 4), M(mouth_scale, 6, 20, 4), M(mustache_scale, 6, 24, 4), M(mole_scale, 6, 28, 4),
-};
-#undef M
-enum { MII_CORE = 0x30, MII_CORE_NAME = 0x1c, MII_EYEBROW_Y = 3 };
-static void mii_from_core(mii_charinfo *c, const uint8_t *core) {
+static unsigned mii_bits(const uint8_t *w, int word, int at, int len) { uint32_t x; memcpy(&x, w + 4 * word, 4); return (x >> at) & ((1u << len) - 1); }
+static void mii_from_store(mii_charinfo *c, const uint8_t *sd) {
     memset(c, 0, sizeof *c);
-    memcpy(c->nickname, core + MII_CORE_NAME, 20);
-    for (size_t i = 0; i < sizeof k_mii_bits / sizeof *k_mii_bits; i++) {
-        uint32_t w; memcpy(&w, core + 4 * k_mii_bits[i].word, 4);
-        ((uint8_t *)c)[k_mii_bits[i].field] = (uint8_t)(w >> k_mii_bits[i].at & ((1u << k_mii_bits[i].len) - 1));
-    }
-    c->eyebrow_y += MII_EYEBROW_Y;
+    memcpy(c->create_id, sd + 0x30, 16); memcpy(c->nickname, sd + 0x1c, 20);
+    c->hair_type = mii_bits(sd, 0, 0, 8); c->height = mii_bits(sd, 0, 8, 7); c->mole_type = mii_bits(sd, 0, 15, 1); c->build = mii_bits(sd, 0, 16, 7);
+    c->hair_flip = mii_bits(sd, 0, 23, 1); c->hair_color = mii_bits(sd, 0, 24, 7); c->type = mii_bits(sd, 0, 31, 1);
+    c->eye_color = mii_bits(sd, 1, 0, 7); c->gender = mii_bits(sd, 1, 7, 1); c->eyebrow_color = mii_bits(sd, 1, 8, 7); c->mouth_color = mii_bits(sd, 1, 16, 7); c->beard_color = mii_bits(sd, 1, 24, 7);
+    c->glass_color = mii_bits(sd, 2, 0, 7); c->eye_type = mii_bits(sd, 2, 8, 6); c->region_move = mii_bits(sd, 2, 14, 2); c->mouth_type = mii_bits(sd, 2, 16, 6);
+    c->font_region = mii_bits(sd, 2, 22, 2); c->eye_y = mii_bits(sd, 2, 24, 5); c->glass_scale = mii_bits(sd, 2, 29, 3);
+    c->eyebrow_type = mii_bits(sd, 3, 0, 5); c->mustache_type = mii_bits(sd, 3, 5, 3); c->nose_type = mii_bits(sd, 3, 8, 5); c->beard_type = mii_bits(sd, 3, 13, 3);
+    c->nose_y = mii_bits(sd, 3, 16, 5); c->mouth_aspect = mii_bits(sd, 3, 21, 3); c->mouth_y = mii_bits(sd, 3, 24, 5); c->eyebrow_aspect = mii_bits(sd, 3, 29, 3);
+    c->mustache_y = mii_bits(sd, 4, 0, 5); c->eye_rotate = mii_bits(sd, 4, 5, 3); c->glass_y = mii_bits(sd, 4, 8, 5); c->eye_aspect = mii_bits(sd, 4, 13, 3);
+    c->mole_x = mii_bits(sd, 4, 16, 5); c->eye_scale = mii_bits(sd, 4, 21, 3); c->mole_y = mii_bits(sd, 4, 24, 5);
+    c->glass_type = mii_bits(sd, 5, 0, 5); c->favorite_color = mii_bits(sd, 5, 8, 4); c->faceline_type = mii_bits(sd, 5, 12, 4); c->faceline_color = mii_bits(sd, 5, 16, 4);
+    c->faceline_wrinkle = mii_bits(sd, 5, 20, 4); c->faceline_make = mii_bits(sd, 5, 24, 4); c->eye_x = mii_bits(sd, 5, 28, 4);
+    c->eyebrow_scale = mii_bits(sd, 6, 0, 4); c->eyebrow_rotate = mii_bits(sd, 6, 4, 4); c->eyebrow_x = mii_bits(sd, 6, 8, 4); c->eyebrow_y = (uint8_t)(mii_bits(sd, 6, 12, 4) + 3);
+    c->nose_scale = mii_bits(sd, 6, 16, 4); c->mouth_scale = mii_bits(sd, 6, 20, 4); c->mustache_scale = mii_bits(sd, 6, 24, 4); c->mole_scale = mii_bits(sd, 6, 28, 4);
 }
-static void mii_to_core(uint8_t *core, const mii_charinfo *info) {
-    mii_charinfo c = *info;
-    uint32_t words[7] = {0};
-    c.eyebrow_y -= MII_EYEBROW_Y;
-    for (size_t i = 0; i < sizeof k_mii_bits / sizeof *k_mii_bits; i++)
-        words[k_mii_bits[i].word] |= (((uint8_t *)&c)[k_mii_bits[i].field] & ((1u << k_mii_bits[i].len) - 1)) << k_mii_bits[i].at;
-    memcpy(core, words, sizeof words); memcpy(core + MII_CORE_NAME, c.nickname, 20);
-}
-static void mii_from_store(mii_charinfo *c, const uint8_t *sd) { mii_from_core(c, sd); memcpy(c->create_id, sd + MII_CORE, 16); }
 // The database the service answers from: the console's Miis (g_mii_own of them), then the Miis made in the host's stand-in for the editor (AppendMii), up to MII_DB_MAX in all
 static mii_charinfo g_mii_db[MII_DB_MAX];
 static int g_mii_n, g_mii_own, g_mii_changed;   // g_mii_changed: a Mii was added since the game last asked IsUpdated about the database

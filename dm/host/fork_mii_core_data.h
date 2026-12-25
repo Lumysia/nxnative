@@ -1,4 +1,31 @@
 // Mii core data (hle_mii.c includes it where its own statics are in scope)
+// Where CoreData's words keep each CharInfo field
+#define M(field, word, at, len) {offsetof(mii_charinfo, field), word, at, len}
+static const struct { uint8_t field, word, at, len; } k_mii_bits[] = {
+    M(hair_type, 0, 0, 8), M(height, 0, 8, 7), M(mole_type, 0, 15, 1), M(build, 0, 16, 7), M(hair_flip, 0, 23, 1), M(hair_color, 0, 24, 7), M(type, 0, 31, 1),
+    M(eye_color, 1, 0, 7), M(gender, 1, 7, 1), M(eyebrow_color, 1, 8, 7), M(mouth_color, 1, 16, 7), M(beard_color, 1, 24, 7), M(glass_color, 2, 0, 7), M(eye_type, 2, 8, 6),
+    M(region_move, 2, 14, 2), M(mouth_type, 2, 16, 6), M(font_region, 2, 22, 2), M(eye_y, 2, 24, 5), M(glass_scale, 2, 29, 3), M(eyebrow_type, 3, 0, 5),
+    M(mustache_type, 3, 5, 3), M(nose_type, 3, 8, 5), M(beard_type, 3, 13, 3), M(nose_y, 3, 16, 5), M(mouth_aspect, 3, 21, 3), M(mouth_y, 3, 24, 5),
+    M(eyebrow_aspect, 3, 29, 3), M(mustache_y, 4, 0, 5), M(eye_rotate, 4, 5, 3), M(glass_y, 4, 8, 5), M(eye_aspect, 4, 13, 3), M(mole_x, 4, 16, 5), M(eye_scale, 4, 21, 3),
+    M(mole_y, 4, 24, 5), M(glass_type, 5, 0, 5), M(favorite_color, 5, 8, 4), M(faceline_type, 5, 12, 4), M(faceline_color, 5, 16, 4), M(faceline_wrinkle, 5, 20, 4),
+    M(faceline_make, 5, 24, 4), M(eye_x, 5, 28, 4), M(eyebrow_scale, 6, 0, 4), M(eyebrow_rotate, 6, 4, 4), M(eyebrow_x, 6, 8, 4), M(eyebrow_y, 6, 12, 4),
+    M(nose_scale, 6, 16, 4), M(mouth_scale, 6, 20, 4), M(mustache_scale, 6, 24, 4), M(mole_scale, 6, 28, 4),
+};
+#undef M
+enum { MII_CORE = 0x30, MII_CORE_NAME = 0x1c, MII_EYEBROW_Y = 3 };
+static void mii_from_core(mii_charinfo *c, const uint8_t *core) {   // StoreData starts with the CoreData; the create ID after it stays zero
+    uint8_t store[MII_CORE + 16] = {0};
+    memcpy(store, core, MII_CORE);
+    mii_from_store(c, store);
+}
+static void mii_to_core(uint8_t *core, const mii_charinfo *info) {
+    mii_charinfo c = *info;
+    uint32_t words[7] = {0};
+    c.eyebrow_y -= MII_EYEBROW_Y;
+    for (size_t i = 0; i < sizeof k_mii_bits / sizeof *k_mii_bits; i++)
+        words[k_mii_bits[i].word] |= (((uint8_t *)&c)[k_mii_bits[i].field] & ((1u << k_mii_bits[i].len) - 1)) << k_mii_bits[i].at;
+    memcpy(core, words, sizeof words); memcpy(core + MII_CORE_NAME, c.nickname, 20);
+}
 // CoreData holds no create ID: the Mii made from it gets a fresh one
 HLE_FORCE("_ZN2nn3mii25ConvertCoreDataToCharInfoEPNS0_8CharInfoERKNS0_8CoreDataE", "mii:u service; unpack a CoreData", Result, h_mii_CoreToInfo, mii_charinfo *out, const uint8_t *core) {
     mii_charinfo fresh; mii_default(&fresh, 0, -1);
