@@ -80,7 +80,7 @@ int save_sync_device_part(void);
 // on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
 // SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).
 enum { SS_LOCK_ERR = -1, SS_LOCK_OK = 0, SS_LOCK_BUSY = 1 };
-// Acquire persistent ownership for this process (reuses existing same-process ownership; OS releases on exit, crash, or execve via O_CLOEXEC).
+// Acquire persistent ownership for this process (reuses existing same-process ownership; OS releases on exit or crash; execve calls save_store_release_all() below).
 int save_store_acquire(const char *base);
 // Acquire temporary ownership when not already persistently owned by this process: returns SS_LOCK_OK and stores a release token in *token_out
 // (passed to save_store_release(); releasing while persistent ownership is held leaves the persistent lock intact).

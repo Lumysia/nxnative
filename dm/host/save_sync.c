@@ -1286,6 +1286,7 @@ int save_store_acquire_temp(const char *base, uint64_t *token_out) {
 }
 
 void save_store_release(uint64_t token) { (void)token; }
+void save_store_release_all(void) {}
 #else
 typedef struct {
     dev_t dev;
