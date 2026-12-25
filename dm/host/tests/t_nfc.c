@@ -1,6 +1,7 @@
 // Public NFC hooks must stop an older SDK from opening nfc:user, while preserving
 // the existing NFP no-tag path. Exercise the real forced registrations, no guest SDK.
 #include "../hle_sdk16.c"
+#include "sf_stubs.h"   // for its service's tables
 #include <ftw.h>
 
 static int checks, fails, lookups;

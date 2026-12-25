@@ -15,3 +15,10 @@ static void check_table(const sf_iface *s, int depth) {
         if (s->cmds[i].object && depth < 8) check_table(s->cmds[i].object, depth + 1);
     }
 }
+static inline unsigned check_tables(void) {   // every service linked into the test
+    unsigned long n;
+    const sf_service_ent *services = sf_registered(&n);
+    unsigned tables = 0;
+    for (unsigned long k = 0; k < n; k++) if (services[k].iface) { tables++; check_table(services[k].iface, 0); }
+    return tables;
+}

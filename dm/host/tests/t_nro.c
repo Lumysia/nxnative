@@ -2,6 +2,7 @@
 #include "../loader.c"
 void dm_thread_service_connect(void) {}   // threads started so far have nothing to wait for here
 #include "../hle_ro.c"
+#include "sf_stubs.h"   // for its service's tables
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -154,6 +155,20 @@ static void fixture(int i) {
     m->init = (uintptr_t)init - (uintptr_t)m->base; m->fini = (uintptr_t)fini - (uintptr_t)m->base;
 }
 static void load(int i) { assert(h_ro_LoadModule(&handles[i - 1], raw[i - 1], NULL, 32, 1) == 0); }
+// The same through ldr:ro, as a client with its own copy of nn::ro asks: {process ID, image, its size, bss, its size} answers the module's base, {process ID, base} takes it away
+static Result ro_request(unsigned cmd, const uint64_t *in, size_t size, uint64_t *out) {
+    sf_req r = {.cmd = cmd, .in = (const uint8_t *)in, .in_len = size};
+    Result result = ro_service.cmds[cmd].answer(&r);
+    if (out && !result) memcpy(out, r.out, sizeof *out);
+    return result;
+}
+static void service_load(int i) {
+    uint64_t base = 0, in[5] = {0, (uintptr_t)raw[i - 1], 128, 0, 0};
+    assert(ro_request(0, in, sizeof in, &base) == 0 && base == (uintptr_t)g_mod[i].base && g_mod[i].loaded);
+    assert(ro_request(0, in, sizeof in, &base) != 0);
+    in[1] = base;
+    assert(ro_request(1, in, 16, NULL) == 0 && !g_mod[i].loaded && ro_request(1, in, 16, NULL) != 0);
+}
 static void unload(int i) { h_ro_UnloadModule(&handles[i - 1]); assert(!g_mod[i].loaded); }
 
 static void rtld_manual_lookup(void) {
@@ -249,6 +264,8 @@ int main(void) {
     unload(2);
     assert(!guest_sym("shared") && images[0].slots[0] == (uint64_t)&missing + 8);
     assert(inits == 3 && finis == 3);
+    service_load(1);
+    assert(inits == 3 && finis == 3);   // the client calls them
 
     // The last manifest slot must support the same lookup, relocation and unload lifecycle as the first ones.
     module_t *first_slot = &g_mod[1];

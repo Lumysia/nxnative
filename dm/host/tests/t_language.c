@@ -1,6 +1,7 @@
 // Settings language comparisons through the host hooks. All codes are synthetic;
 // no game module, control data, graphics device or font file is needed.
 #include "../hle_sdk16.c"
+#include "sf_stubs.h"   // for its service's tables
 #include <limits.h>
 
 module_t *g_mod;

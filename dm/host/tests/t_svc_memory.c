@@ -53,7 +53,8 @@ void hlecount_svc(int num) { (void)num; }
 int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
 static const uint8_t readonly_bytes[0x8000] = { 0x53, [0x7fff] = 0x49 };
 static const hle_readonly_shmem readonly_memory = { readonly_bytes, sizeof readonly_bytes };
-const hle_readonly_shmem *hle_get_readonly_shmem(uint32_t handle) { return handle == 0x1042 ? &readonly_memory : NULL; }
+static const hle_readonly_shmem small_memory = { readonly_bytes, 0x1000 };
+const hle_readonly_shmem *hle_get_readonly_shmem(uint32_t handle) { return handle == 0x1042 ? &readonly_memory : handle == 0x1044 ? &small_memory : NULL; }
 static hle_transfer_memory transfer_memory;
 uint32_t hle_new_transfer_memory(hle_transfer_memory memory) { transfer_memory = memory; return 0x1043; }
 int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) {
@@ -179,6 +180,21 @@ static uint32_t shared_svc(int svc, uint32_t handle, uintptr_t addr, size_t size
     uint64_t regs[31] = { handle, addr, size, permission };
     svc_dispatch(svc, regs, 0);
     return (uint32_t)regs[0];
+}
+// The time service's memory is one 4 KB page, less than a host page: the host page around it is taken whole.
+static void small_shared_memory(void) {
+    uintptr_t addr = stack + 0x23000;
+    size_t size = small_memory.size;
+    assert(shared_svc(0x13, 0x1044, addr + 1, size, 1) == 0xcc01u);
+    assert(shared_svc(0x13, 0x1044, addr, 0x4000, 1) == 0xca01u);
+    assert(!shared_svc(0x13, 0x1044, addr, size, 1));
+    assert(!memcmp((void *)addr, readonly_bytes, size));
+    assert(shared_svc(0x13, 0x1044, addr, size, 1) == BAD);
+    if (memory_getpagesize() > 0x1000) assert(shared_svc(0x13, 0x1044, addr - 0x1000, size, 1) == BAD);
+    assert(shared_svc(0x14, 0x1044, addr - 0x1000, size, 0) == BAD);
+    assert(!shared_svc(0x14, 0x1044, addr, size, 0));
+    assert(!shared_svc(0x13, 0x1044, addr - 0x1000, size, 1));
+    assert(!shared_svc(0x14, 0x1044, addr - 0x1000, size, 0));
 }
 static void readonly_shared_memory(void) {
     uintptr_t addr = stack + 0x10000;
@@ -1349,7 +1365,7 @@ int main(int argc, char **argv) {
 #endif
     }
 #endif
-    layout_order(); readonly_shared_memory(); transfer_memory_setup();
+    layout_order(); readonly_shared_memory(); small_shared_memory(); transfer_memory_setup();
     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
     guest_helper();
     if (!mem_map_limit_on()) metadata_limit();

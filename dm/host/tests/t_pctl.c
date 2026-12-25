@@ -39,6 +39,24 @@ static void *hook(const char *name) {
     CHECK(count == 1 && fn, name);
     return count == 1 ? fn : NULL;
 }
+uint32_t hle_new_event(uint32_t *write_end) { if (write_end) *write_end = 0x2001; return 0x1001; }
+int hle_signal_event_handle(uint32_t h) { (void)h; return 0; }
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; }
+#include "../hle_sf.c"
+#include "sf_request.h"
+static void aoc_by_name(int count) {   // aoc:u answers what the functions do
+    uint32_t h = open_service("aoc:u");
+    int32_t some[3] = {0};
+    CHECK(check_tables() == 1 && ask_(h, 2, IN(0, 0), NONE, NONE).w[0] == count, "aoc:u: the count");
+    CHECK(ask_(h, 3, IN(1, 3, 0, 0), NONE, BUFS({some, sizeof some})).w[0] == 3 && some[0] == 2 && some[2] == 4, "aoc:u: the list from an index");
+    CHECK(ask_(h, 3, IN(count, 3, 0, 0), NONE, BUFS({some, sizeof some})).w[0] == 0, "aoc:u: nothing past its end");
+    answer r = ask_(h, 5, IN(0, 0), NONE, NONE);
+    CHECK((r.w[0] & 0xfff) == 0 && r.w[0] & 0x1000, "aoc:u: the base ID");
+    CHECK(ask_(h, 8, NONE, NONE, NONE).copy[0], "aoc:u: the change event");
+    uint32_t purchases = ask_(h, 100, NONE, NONE, NONE).move;
+    CHECK(ask_(purchases, 2, NONE, NONE, NONE).copy[0] && ask_(purchases, 3, NONE, NONE, NONE).result == 0x320a4, "aoc:u: nothing was bought");
+    h_sf_Close(purchases); h_sf_Close(h);
+}
 static void aoc_checks(void) {
     int (*count)(void) = hook("_ZN2nn3aoc17CountAddOnContentEv");
     int (*list)(int *, int, int) = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
@@ -69,6 +87,7 @@ static void aoc_checks(void) {
     int page[4] = {0};
     CHECK(list(page, 1248, 4) == 2 && page[0] == 1249 && page[1] == 2000, "aoc: pagination past end");
     CHECK(list(page, -5, 2) == 2 && page[0] == 1 && page[1] == 2, "aoc: negative offset starts at 0");
+    aoc_by_name(1250);
     setenv("DM_AOC_OWNED", "0", 1); g_naoc = -1;
     CHECK(count() == 0 && list(page, 0, 2) == 0, "aoc: DM_AOC_OWNED=0 reports none");
     unsetenv("DM_AOC_DIR"); unsetenv("DM_AOC_OWNED"); g_naoc = -1;

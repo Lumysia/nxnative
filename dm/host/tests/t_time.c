@@ -21,6 +21,7 @@ static time_t test_time(time_t *out) {
 #define time test_time
 void hle_bind_system_event(void *ev, int autoclear) { (void)ev; (void)autoclear; }
 #include "../hle_time.c"
+#include "sf_stubs.h"   // for its service's tables
 #undef time
 #undef clock_gettime_nsec_np
 
