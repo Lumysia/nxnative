@@ -111,15 +111,15 @@ int main(void) {
     void *res = NULL;
     // Offline mode: numeric host entries work without a resolver queue
     g_test_mode = DM_NET_OFF;
-    t_errno = 0; CHECK(dm_net_request_cancel_handle() == 0 && t_errno == NX_ENETDOWN_OFFLINE, "offline RequestCancelHandle returns 0 with ENETDOWN");
-    t_errno = 0; CHECK(dm_net_cancel(0) == -1 && t_errno == NX_ENETDOWN_OFFLINE, "offline Cancel(0) returns -1 with ENETDOWN (never EINVAL)");
-    t_errno = 0; CHECK(dm_net_cancel(1) == -1 && t_errno == NX_ENETDOWN_OFFLINE, "offline Cancel(1) returns -1 with ENETDOWN");
+    t_errno = 0; CHECK(dm_net_request_cancel_handle() == 0 && t_errno == NX_ENETDOWN, "offline RequestCancelHandle returns 0 with ENETDOWN");
+    t_errno = 0; CHECK(dm_net_cancel(0) == -1 && t_errno == NX_ENETDOWN, "offline Cancel(0) returns -1 with ENETDOWN (never EINVAL)");
+    t_errno = 0; CHECK(dm_net_cancel(1) == -1 && t_errno == NX_ENETDOWN, "offline Cancel(1) returns -1 with ENETDOWN");
     nx_hostent *h = dm_net_gethostbyname("0.0.0.0", 0);
     CHECK(h && h->addresses[0] && entry_address(h, 0) == 0 && !h->addresses[1], "offline wildcard address for bind");
     h = dm_net_gethostbyname("127.0.0.1", 0);
     CHECK(h && entry_address(h, 0) == 0x7f000001, "offline loopback address");
     CHECK(*dm_net_herrno() == 0, "a lookup that answers clears h_errno");
-    t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN_OFFLINE, "offline hostname fails with ENETDOWN");
+    t_errno = 0; CHECK(!dm_net_gethostbyname("example.test", 0) && t_errno == NX_ENETDOWN, "offline hostname fails with ENETDOWN");
     CHECK(*dm_net_herrno() == 2, "h_errno says to try again when there is no network");
     const nx_addr from = {.len = 16, .family = 2, .port = htons(8080), .address = htonl(0xc0a80009)};
     char host[16], port[8];

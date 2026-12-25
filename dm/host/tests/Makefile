@@ -114,6 +114,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_pad_pro
 	$(B)/t_stick_deadzone
 	$(B)/t_switch2
+	$(B)/t_gmem_map
 	$(B)/t_haptics
 	$(B)/t_haptics_apple
 	$(B)/t_front_role
@@ -124,6 +125,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	$(B)/t_fs_archive
 	$(B)/t_nro
+	$(B)/t_jit_capture
 	$(B)/t_symbols
 	$(B)/t_gates
 	$(B)/t_server_environment
@@ -134,6 +136,7 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 run: $(B)/t_nro
+run: $(B)/t_jit_capture
 run: $(B)/t_album
 $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_album.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO
@@ -184,6 +187,8 @@ system-event: $(B)/t_system_event
 	$(B)/t_system_event
 $(B)/t_nro: t_nro.c sf_stubs.h ../sf_table.h ../loader.c ../hle_ro.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_nro.c
+$(B)/t_jit_capture: t_jit_capture.c ../hle_jit.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_jit_capture.c
 .PHONY: nro
 nro: $(B)/t_nro
 	$(B)/t_nro
@@ -772,6 +777,9 @@ $(B)/t_stick_deadzone: t_stick_deadzone.c ../stick_deadzone.h ../pad_hid.h ../pa
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_stick_deadzone.c
 $(B)/t_switch2: t_switch2.c ../switch2_proto.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2.c
+run: $(B)/t_gmem_map
+$(B)/t_gmem_map: t_gmem_map.c ../../gfx/nvn/nvn_gmem_map.h ../../gfx/nvn/dmsh_abi.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I../../gfx/nvn -o $@ t_gmem_map.c
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.
 # It measures, it does not test: make -i runs every test even after one fails (the plain run reports that), so the coverage of the others is kept.
@@ -822,3 +830,7 @@ run-online: $(B)/t_online
 	$(B)/t_online
 $(B)/t_online: t_online.c ../hle_online.c ../online.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_online.c
+run: $(B)/t_save_store_end
+	TMPDIR="$(abspath $(B))" $(B)/t_save_store_end $(QUIET)
+$(B)/t_save_store_end: t_save_store_end.c ../save_sync.c ../save_sync.h ../session_end.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_store_end.c ../save_sync.c
