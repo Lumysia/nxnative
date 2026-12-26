@@ -46,11 +46,17 @@ HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileERKNS
           Result, h_fr_GetProfileList, void *ctx, void *out, const void *uid, const void *ids, int n) { (void)ctx; (void)uid; if (dm_account_identity()) return dm_online_profiles(out, ids, n) ? RES_FAIL : RES_OK; (void)out; (void)ids; (void)n; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileEPKNS_7account23NetworkServiceAccountIdEi", "profile query fails (cut)",
           Result, h_fr_GetProfileListNoUid, void *ctx, void *out, const void *ids, int n) { (void)ctx; if (dm_account_identity()) return dm_online_profiles(out, ids, n) ? RES_FAIL : RES_OK; (void)out; (void)ids; (void)n; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", "friend info update fails (cut)",
-          Result, h_fr_UpdateFriendInfo, void *f, const void *uid, const void *ids, int n) { (void)f; (void)uid; (void)ids; (void)n; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", "friend info update fails (cut)",
-          Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { (void)f; (void)ids; (void)n; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut)", Result, h_fr_FriendUpdate, void *self) { (void)self; return RES_FAIL; }
+// UpdateFriendInfo fills one Friend per account id. NPLN's friend service gives a game ids alone, and it takes their names from here
+static Result friends_update(void *f, const void *ids, int n) { return dm_account_identity() && !dm_online_friend_info(f, ids, n) ? RES_OK : RES_FAIL; }
+HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", "friend info update fails (cut); with an online identity, from its friend list",
+          Result, h_fr_UpdateFriendInfo, void *f, const void *uid, const void *ids, int n) { (void)uid; return friends_update(f, ids, n); }
+HLE_FORCE("_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", "friend info update fails (cut); with an online identity, from its friend list",
+          Result, h_fr_UpdateFriendInfoNoUid, void *f, const void *ids, int n) { return friends_update(f, ids, n); }
+HLE_FORCE("_ZN2nn7friends6Friend6UpdateEv", "friend info update fails (cut); with an online identity, from its friend list", Result, h_fr_FriendUpdate, void *self) {
+    uint64_t id;
+    memcpy(&id, (const uint8_t *)self + 0x10, sizeof id);
+    return friends_update(self, &id, 1);
+}
 // Profile::GetProfileImageUrl calls ShimLibraryGlobal::GetSyncSession() (friend:u) in SDK 21; The Binding of Isaac: Afterbirth+ (1.7.17, nro0+0x37332c)
 // aborts via nn::diag::detail::AbortImpl on any non-zero Result and skips downloading when url->value[0] == '\0'.
 HLE_FORCE("_ZNK2nn7friends7Profile18GetProfileImageUrlEPNS0_3UrlENS0_9ImageSizeE", "profile image URL is empty offline",

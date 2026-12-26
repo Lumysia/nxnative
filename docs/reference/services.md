@@ -1783,6 +1783,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `make -C dm/host/tests GAME=<id> run` runs `t_friends`.
 - **Found on:** [Twelve Minutes](../../dm/games/0100CD701434C000/README.md) (`0100CD701434C000`, Unity 2019.4.31f1 IL2CPP, SDK 12.3.7; seedds/nxnative#217).
 
+### `friends::UpdateFriendInfo` names the friends NPLN tells a game about
+
+- **Symptom:** two players in one room are signed in to the game's online service and each other's friend, but neither is in the game's own friend list, so nobody can be invited or joined. The log has `unanswered: _ZN2nn7friends16UpdateFriendInfo… -> 0x2a2`.
+- **Cause:** NPLN's friend service gives the game account ids alone. The game keeps those that `GetFriendList` has too, then asks `UpdateFriendInfo` for each one's name. The host failed that call always, so every friend stayed without a name and was left out; Splatoon 3 asks again at each change (`main+0x32788f8`, `main+0x3279378`).
+- **Fix:** `UpdateFriendInfo`, with and without a `Uid`, and `Friend::Update` answer from the friend list the front end writes (`DM_ONLINE_FRIENDS`, `dm_online_friend_info` in `hle_online.c`), which has the players in the room as well as the player's friends. An account that is not in it is not valid, and a call that finds none fails as before. Without an online identity all three still fail. The log says `[net] friends looked up by account id: <asked> asked, <found> in the friend list`.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) (12.0.0), between an iPhone and an iPad in one room.
+- **Check:** `t_online` and `t_friends` in `make -C dm/host/tests run`. Not run in a game yet.
+
 ### The friends notification queue opens offline
 
 - **Symptom:** the game quits by itself right after its first textures, with no `[RED]` line and no crash: the last lines are `ngc: ProfanityFilter host vtable of 9 slots (3 matched to the class's methods)`, then `SVC 0x7 … (placeholder returns success)` and an abort under `nn::os::detail::ThreadManagerImplByHorizon::ExitProcessImpl` on the Mac (`__nnmusl_ProcessExit` → `nnosExitProcess`), `svcExitProcess` / `graceful exit` on an iPhone (Beach Buggy Racing 2).

@@ -82,6 +82,13 @@ int main(void) {
               "in a room the friend list is the room's, not the local play table's");
         static uint8_t profiles[2 * 0x100];
         uint64_t asked[2] = {0xa1b2c3d4e5f60718ull, 0x1234};
+        static uint8_t info[3 * 0x200];
+        memset(info, 0x5a, sizeof info);
+        CHECK(!dm_online_friend_info(info, asked, 2) && (memcpy(&id, info + 0x10, 8), id == asked[0]) && !strcmp((char *)info + 0x18, "Mia") &&
+              info[0x58] == 2 && info[0x128] == 1, "a friend asked for by account id: nickname, in-room status, valid");
+        CHECK((memcpy(&id, info + 0x210, 8), id == 0x1234) && !info[0x218] && !info[0x328], "an account id that is no friend keeps its place and is not valid");
+        CHECK(info[0x400] == 0x5a && dm_online_friend_info(NULL, asked, 1) && dm_online_friend_info(info, NULL, 1), "only the asked entries are written");
+        CHECK(dm_online_friend_info(info + 0x400, asked + 1, 1) && info[0x400] == 0x5a, "when no asked account is a friend the call fails and writes nothing, so the game asks again");
         CHECK(!dm_online_profiles(profiles, asked, 2) && (memcpy(&id, profiles, 8), id == asked[0]) && !strcmp((char *)profiles + 8, "Mia") && profiles[0xd0] == 1,
               "a friend's profile has their name");
         CHECK((memcpy(&id, profiles + 0x100, 8), id == 0x1234) && !profiles[0x108] && profiles[0x1d0] == 1, "someone who is not a friend gets a valid profile with no name");

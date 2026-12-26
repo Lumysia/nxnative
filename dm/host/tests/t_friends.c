@@ -8,6 +8,8 @@ static int g_identity;
 int dm_online_enabled(void) { return g_room; }
 uint64_t dm_account_identity(void) { return g_room || g_identity ? 0xa0 : 0; }
 uint32_t dm_online_profiles(void *out, const uint64_t *ids, int count) { (void)out; (void)ids; (void)count; return 1; }
+static uint64_t g_asked;
+uint32_t dm_online_friend_info(void *out, const uint64_t *ids, int count) { memcpy(&g_asked, ids, 8); memset(out, 1, (size_t)count); return 0; }
 uint32_t dm_online_friends(int *count, void *out, int offset, int max, const void *filter, int ids) {
     (void)out; (void)offset; (void)max; (void)filter; (void)ids; if (count) *count = 0; return 0;
 }
@@ -167,6 +169,16 @@ int main(void) {
     CHECK(h_fr_ListEnsureNoUid(ctx) == RES_OK && h_fr_AcResult(ctx) == RES_OK, "offline with an online identity EnsureFriendListAvailable succeeds");
     { int n = 7; uint8_t ids[64]; CHECK(h_fr_GetBlocked(&n, ids, uid, 0, 8) == RES_OK && n == 0, "offline with an online identity the blocked list is empty"); }
     CHECK(h_fr_OpenSession(uid) != RES_OK && h_fr_OpenSessionNoUid() != RES_OK, "offline no online play session is declared");
+    {
+        uint8_t f[0x200] = {0};
+        uint64_t id = 0xaa;
+        CHECK(h_fr_UpdateFriendInfoNoUid(f, &id, 1) == RES_OK && g_asked == 0xaa && f[0] == 1, "with an online identity UpdateFriendInfo asks the friend list");
+        id = 0xbb;
+        CHECK(h_fr_UpdateFriendInfo(f, uid, &id, 1) == RES_OK && g_asked == 0xbb, "UpdateFriendInfo with Uid asks it too");
+        id = 0xcc;
+        memcpy(f + 0x10, &id, 8);
+        CHECK(h_fr_FriendUpdate(f) == RES_OK && g_asked == 0xcc, "Friend::Update asks for the friend's own account id");
+    }
     g_identity = 0;
     printf("t_friends: %d checks, %d failed\n", checks, fails);
     return fails != 0;

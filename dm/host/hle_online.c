@@ -269,6 +269,21 @@ static int friend_wanted(const room_friend *r, const uint8_t *filter) {
     return 1;
 }
 
+static const room_friend *friend_with(const room_friend *list, int total, uint64_t id) {
+    for (int i = 0; i < total; i++) if (list[i].id == id) return &list[i];
+    return NULL;
+}
+
+static void write_friend(uint8_t *f, const room_friend *r) {
+    memset(f, 0, FRIEND_SIZE);
+    memcpy(f + 0x10, &r->id, 8);
+    memcpy(f + 0x18, r->name, strlen(r->name));
+    memcpy(f + 0x58, &r->status, 4);
+    f[0x5c] = r->status == 2;
+    f[0x120] = r->favorite;
+    f[0x128] = 1;
+}
+
 uint32_t dm_online_friends(int *count, void *out, int offset, int max, const void *filter, int ids) {
     if (!count) return 1;
     *count = 0;
@@ -282,14 +297,7 @@ uint32_t dm_online_friends(int *count, void *out, int offset, int max, const voi
         if (ids) {
             memcpy((uint8_t *)out + (size_t)written * 8, &list[i].id, 8);
         } else {
-            uint8_t *f = (uint8_t *)out + (size_t)written * FRIEND_SIZE;
-            memset(f, 0, FRIEND_SIZE);
-            memcpy(f + 0x10, &list[i].id, 8);
-            memcpy(f + 0x18, list[i].name, strlen(list[i].name));
-            memcpy(f + 0x58, &list[i].status, 4);
-            f[0x5c] = list[i].status == 2;
-            f[0x120] = list[i].favorite;
-            f[0x128] = 1;
+            write_friend((uint8_t *)out + (size_t)written * FRIEND_SIZE, &list[i]);
         }
         written++;
     }
@@ -298,6 +306,29 @@ uint32_t dm_online_friends(int *count, void *out, int offset, int max, const voi
     free(list);
     *count = written;
     return 0;
+}
+
+// The friends with these account ids, one entry per id in their order. An id that is not in the list keeps its place as an entry
+// with the id alone, not valid (0x128). When none is in the list the call fails and writes nothing: a game asks again after a
+// failure, and takes a success for a friend it can show (Splatoon 3, main+0x32788f8)
+uint32_t dm_online_friend_info(void *out, const uint64_t *ids, int count) {
+    if (!out || !ids || count < 0) return 1;
+    room_friend *list = malloc(FRIENDS_MAX * sizeof *list);
+    if (!list) return 1;
+    int total = read_friends(list, FRIENDS_MAX), found = 0;
+    for (int i = 0; i < count; i++) found += friend_with(list, total, ids[i]) != NULL;
+    for (int i = 0; i < count && found; i++) {
+        const room_friend *r = friend_with(list, total, ids[i]);
+        uint8_t *f = (uint8_t *)out + (size_t)i * FRIEND_SIZE;
+        if (r) { write_friend(f, r); continue; }
+        memset(f, 0, FRIEND_SIZE);
+        memcpy(f + 0x10, &ids[i], 8);
+    }
+    free(list);
+    static _Atomic int last = -1;
+    int now = count << 16 | found;
+    if (atomic_exchange(&last, now) != now) LOG("[net] friends looked up by account id: %d asked, %d in the friend list", count, found);
+    return count && !found;
 }
 
 // nn::friends::Profile is 0x100 bytes (SDK getters): account id at 0, nickname at 8, valid at 0xd0. A friend gets their name;
@@ -311,8 +342,8 @@ uint32_t dm_online_profiles(void *out, const uint64_t *ids, int count) {
         uint8_t *p = (uint8_t *)out + (size_t)i * 0x100;
         memset(p, 0, 0x100);
         memcpy(p, &ids[i], 8);
-        for (int k = 0; k < total; k++)
-            if (list[k].id == ids[i]) { memcpy(p + 8, list[k].name, strlen(list[k].name)); break; }
+        const room_friend *r = friend_with(list, total, ids[i]);
+        if (r) memcpy(p + 8, r->name, strlen(r->name));
         p[0xd0] = ids[i] != 0;
     }
     free(list);
