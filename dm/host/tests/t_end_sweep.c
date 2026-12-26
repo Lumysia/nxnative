@@ -1,5 +1,6 @@
 // The end of a session in an app that goes on (dm_host_end, hle_lifecycle.c; the sweep, hle_dormant.c). The app is a library of its own here, busy inside dyld, malloc and
-// pthread. The end holds exactly the session's threads and leaves the app's running, also when a session thread stays inside another library past the end's deadline
+// pthread. The end holds exactly the session's threads and leaves the app's running, also when a session thread stays inside another library past the end's deadline,
+// and when an earlier session's thread, suspended in its own copy of the engine, has this session's code further up its stack (its guest stack's memory is this session's now)
 #ifdef END_SWEEP_APP
 #include <dlfcn.h>
 #include <pthread.h>
@@ -50,9 +51,22 @@ static void *session_thread(void *a) {
     dispatch_semaphore_wait(g_never, DISPATCH_TIME_FOREVER);
     return NULL;
 }
+static int (*g_ended_copy)(void);   // a library of this program's own file name, as each session's copy of the framework has
+static void *earlier_thread(void *a) { (void)a; int r = g_ended_copy(); return r ? NULL : a; }
+static void earlier_session(const char *self) {
+    char path[4096]; const char *slash = strrchr(self, '/');
+    snprintf(path, sizeof path, "%.*s/ended/t_end_sweep", slash ? (int)(slash - self) : 1, slash ? self : ".");
+    void *copy = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!copy || !(g_ended_copy = (int (*)(void))dlsym(copy, "app_library_call"))) { fprintf(stderr, "%s\n", dlerror()); abort(); }
+    pthread_t t; if (pthread_create(&t, NULL, earlier_thread, NULL)) abort();
+    usleep(50000);
+    if (thread_suspend(pthread_mach_thread_np(t)) != KERN_SUCCESS) abort();
+}
 static void ended(void *a) { (void)a; g_ended = 1; }
 static void *end_thread(void *a) { (void)a; dm_host_end("the test", ended, NULL); return NULL; }
-static void one_end(int stuck) {
+static void one_end(const char *self, const char *kind) {
+    int stuck = !strcmp(kind, "stuck");
+    if (!strcmp(kind, "again")) earlier_session(self);
     g_never = dispatch_semaphore_create(0);
     pthread_t t;
     for (int i = 0; i < SESSION_THREADS; i++) if (pthread_create(&t, NULL, session_thread, stuck && !i ? &t : NULL)) abort();
@@ -84,10 +98,10 @@ static int run(const char *self, const char *kind) {
     return HUNG;
 }
 int main(int argc, char **argv) {
-    if (argc > 1) one_end(!strcmp(argv[1], "stuck"));
-    static const char *const kinds[] = {"plain", "stuck"};
+    if (argc > 1) one_end(argv[0], argv[1]);
+    static const char *const kinds[] = {"plain", "stuck", "again"};
     int bad = 0;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         int rc = run(argv[0], kinds[i]);
         if (rc == OK) continue;
         bad++;

@@ -81,9 +81,9 @@ static void signals_restore(void) {
 }
 
 // ---- safe-point suspension ----
-static const void *g_image;   // this image's Mach header
+static const void *g_image; static const char *g_image_path;   // this image's Mach header and file
 static const void *image_base(void) {
-    if (!g_image) { Dl_info i; if (dladdr((const void *)image_base, &i)) g_image = i.dli_fbase; }
+    if (!g_image) { Dl_info i; if (dladdr((const void *)image_base, &i)) { g_image = i.dli_fbase; g_image_path = i.dli_fname; } }
     return g_image;
 }
 static uintptr_t strip_pac(uintptr_t p) {
@@ -108,7 +108,7 @@ static int on_open_queue(mach_port_t th) {   // a root queue, or one of this ima
     const char *label = dispatch_queue_get_label((dispatch_queue_t)(uintptr_t)q);
     return label && (!strncmp(label, "com.apple.root.", 15) || strncmp(label, "com.apple.", 10));
 }
-enum { F_OURS = 1, F_SYSTEM = 0, F_LOCKS = -1, F_UNKNOWN = 2 };
+enum { F_OURS = 1, F_SYSTEM = 0, F_LOCKS = -1, F_UNKNOWN = 2, F_ENDED = 3 };
 typedef struct { int ours, locks, root; const char *lock_lib, *lock_sym, *our_sym; } walk_t;   // root: on a root queue or one not the system's
 static int frame_kind(uintptr_t pc, walk_t *w, int inner) {   // inner: below this image's innermost frame (what its code called)
     if (module_of((const void *)pc)) return F_OURS;   // guest code
@@ -116,6 +116,7 @@ static int frame_kind(uintptr_t pc, walk_t *w, int inner) {   // inner: below th
     if (!dladdr((const void *)pc, &i) || !i.dli_fbase) return F_UNKNOWN;
     if (i.dli_fbase == image_base()) { if (!w->our_sym) w->our_sym = i.dli_sname; return F_OURS; }
     const char *lib = base_name(i.dli_fname);
+    if (!strcmp(lib, base_name(g_image_path))) return F_ENDED;   // another copy of the framework: an earlier session's
     if (!strcmp(lib, "libsystem_kernel.dylib") || !strcmp(lib, "libsystem_pthread.dylib") || !strcmp(lib, "libsystem_platform.dylib")) return F_SYSTEM;
     if (!strcmp(lib, "libsystem_c.dylib") && i.dli_sname && (!strcmp(i.dli_sname, "nanosleep") || !strcmp(i.dli_sname, "usleep") || !strcmp(i.dli_sname, "sleep") || !strcmp(i.dli_sname, "pause")))
         return F_SYSTEM;
@@ -123,7 +124,9 @@ static int frame_kind(uintptr_t pc, walk_t *w, int inner) {   // inner: below th
     w->lock_lib = lib; w->lock_sym = i.dli_sname;
     return F_LOCKS;
 }
-// Holding th suspended: whether it runs code of this image, and whether where it stands is safe to keep it
+// Holding th suspended: whether it runs code of this image, and whether where it stands is safe to keep it. A thread of an ended session stays suspended for good in its own copy
+// of the framework, but the guest memory under its stack and its modules' addresses were given back, and this session may have both: past the ended copy's frames the chain goes
+// on through this session's stacks and code. Such a frame therefore settles whose thread it is. Counted as this session's, it could never be held and the end never finished
 static void walk(mach_port_t th, walk_t *w, int *in_trap) {
     memset(w, 0, sizeof *w); *in_trap = 0;
     arm_thread_state64_t st; mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
@@ -135,6 +138,7 @@ static void walk(mach_port_t th, walk_t *w, int *in_trap) {
     uintptr_t frames[2] = {pc, lr};
     for (int k = 0; k < 2; k++) {
         int c = frame_kind(frames[k], w, !w->ours);
+        if (c == F_ENDED) { w->ours = 0; return; }
         if (c == F_OURS) w->ours = 1; else if (c == F_LOCKS) w->locks = 1;
     }
     for (int depth = 0; fp && !(fp & 7) && depth < 256; depth++) {
@@ -143,6 +147,7 @@ static void walk(mach_port_t th, walk_t *w, int *in_trap) {
         uintptr_t ret = strip_pac((uintptr_t)rec[1]);
         if (!ret) break;
         int c = frame_kind(ret, w, !w->ours);
+        if (c == F_ENDED) { w->ours = 0; return; }
         if (c == F_OURS) w->ours = 1; else if (c == F_LOCKS) w->locks = 1;
         if ((uintptr_t)rec[0] <= fp) break;
         fp = (uintptr_t)rec[0];
