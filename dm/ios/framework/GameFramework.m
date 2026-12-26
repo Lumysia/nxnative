@@ -72,6 +72,9 @@ static const char *env_kept(const char *name, size_t len) {
     for (char **e = g_env0; e && *e; e++) if (!strncmp(*e, name, len) && (*e)[len] == '=') return *e + len + 1;
     return NULL;
 }
+// Metal loads its performance HUD only if MTL_HUD_ENABLED is set when the process makes its first device, and an app makes that device long before a game starts
+// (its own GPU checks): the app sets it at launch (docs/frontends.md, A game framework on iOS), and each game's layer then shows the HUD or hides it by DM_METAL_HUD
+static bool app_hud_loaded(void) { const char *v = env_kept("MTL_HUD_ENABLED", strlen("MTL_HUD_ENABLED")); return v && atoi(v); }
 static void env_put_back(void) {   // main thread, the image dormant
     int n = 0; for (char **e = *_NSGetEnviron(); *e; e++) n++;
     char **now = calloc((size_t)n + 1, sizeof *now);
@@ -145,6 +148,9 @@ const char *dm_game_start(void) {
     if ([lang isKindOfClass:NSString.class] && lang.length) setenv("DM_LANG", lang.UTF8String, 0);
     fprintf(stderr, "boot: game framework %s, game files %s, shader libraries %s, pipeline archive %s\n", res.fileSystemRepresentation, romfs,
             getenv("DM_MSL_DIR") ?: "(none)", getenv("DM_PSO_BUNDLE") ?: "(none)");
+    const char *hud = getenv("DM_METAL_HUD");
+    if (hud && atoi(hud) && !app_hud_loaded())
+        fprintf(stderr, "[RED] front end: the performance HUD is on (DM_METAL_HUD), but the app did not set MTL_HUD_ENABLED=1 before its first Metal device, so Metal has no HUD to show in this process (docs/frontends.md, A game framework on iOS)\n");
     front_hud_env();
     chdir(r);
     g_argv[0] = strdup("dmhost"); g_argv[1] = strdup(dm.fileSystemRepresentation);
@@ -208,7 +214,7 @@ void front_ios_boot(void) {
 int front_ios_boot_ok(void) { return g_boot_ok; }
 const char *front_ios_boot_message(void) { return NULL; }
 const char *front_ios_device_check(void) { return NULL; }   // the app checks the device before it offers the game
-bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
+bool front_ios_hud_enabled_from_saved_choice(void) { return app_hud_loaded(); }   // front_ios.m hides it on this game's layer when DM_METAL_HUD is off
 bool dm_show_launcher(void *view_controller, void (*done)(void)) { (void)view_controller; (void)done; return false; }   // the app showed its settings before the start
 void dm_prewarm_upload_schedule(void) {}
 void *dm_game_menu(void) { return NULL; }
