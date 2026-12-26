@@ -17,7 +17,8 @@
 #   DM_IOS_ROMFS_OVERLAY=<dir>[:<dir>…] packs mod folders (absolute paths, each a RomFS root, the first winning) as DmIOS.app/mods/<NNN>, which main.m layers over the game's RomFS (DM_ROMFS_OVERLAY); default: none
 #   DM_SHOW_FPS=1 turns the frame-rate counter on (DMShowFPS in Info.plist; DM_SHOW_FPS in the app's Documents/env.txt overrides it on the phone);
 #   DM_LANG=<language code> is the game language (DMLanguage in Info.plist, default en-US; DM_LANG in the app's Documents/env.txt overrides it on the phone);
-#   both are also the launcher's defaults (dm/launcher.json from dm/games/settings.py; the player's choice there wins over them, Documents/env.txt over the choice);
+#   DM_LANG is also the launcher's default (dm/launcher.json from dm/games/settings.py; the player's choice there wins over it, Documents/env.txt over the choice); the launcher's
+#   frame-rate counter is on by default whatever DM_SHOW_FPS, so DMShowFPS decides only where no launcher sets DM_SHOW_FPS (DM_LAUNCHER=0);
 #   the IPA name, code modules, RomFS marker and shader tables come from the game profile
 #   PROGRAMS_TSV=<file> (the NSP script, a multi-program application: Super Mario 3D All-Stars): one app holding several programs, one row each, "<index>\t<profile>\t<patched>\t<RomFS>\t<iOS shaders>\t<graphics API>",
 #   program 0's being GAME / PATCHED / ROMFS / MSL_IOS / GFXAPI (the app's name, version, icon and identity are its). Each program's modules go in sections tagged p<N> (gen_embed.py --tag),
