@@ -12,6 +12,9 @@ Update 12.0.0 (v2818048) over the base game, SDK 20.5.32, Nintendo EPD's sead / 
 - **Memory.** The application layout comes from the executable's declared requirements (`mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`). The NPDM declares no system resource (`sys_resource 0x0`), and the rewritten modules need `mem_used 0x7600000`.
 - **Shaders.** Build-time shader tables generated from 12.0.0's files describe 31,224 unique shaders: 13,020 vertex, 17,984 pixel, 100 compute and 120 geometry. No prewarm seed list (`pso_manifest.tsv.gz`) or `validated.tsv` is committed yet.
 - **No game-specific cuts or patches.** `romfs_marker Model/Fld_PlayerMake.bfres.zs` identifies the resource root.
+- **Controls on iOS (from the code, not yet played).** `pad_layout full` turns the touch right stick on: with motion aiming on (the game's default) Splatoon still turns the camera with the stick's x and drops its y, so the gyro and the stick add up in the game instead of fighting, and the stick is the only way to make a full turn without turning the phone. The stick is undrawn: a touch that lands in the right third of the screen on no other control holds it, so the right thumb can rest there between B (jump) and X (map) presses. ZR (shoot) and ZL (swim) are the top-corner teardrops and R (sub weapon) / L sit below them, all for the index fingers; there is no layout editor, so they stay there. Motion comes from the phone through CoreMotion at 100 Hz (`DmGamepad.m`, `dm_motion_set_switch`); a Switch 1 title reads `GetSixAxisSensorStates`, whose playout delay (`DM_SIX_DELAY`) is 0, so each frame gets the newest sample. On iOS 27 and later the samples come in the pad view's frame, which also holds on iPad in either landscape orientation and on iPhone Duo's inner display ([the phone's motion in the picture's frame](../../../docs/reference/services.md#the-phones-motion-in-the-pictures-frame)); Split View on the inner display still falls back to the hardware frame. Y re-centres the camera as on hardware. A Mac without a gyro aims with **Controls → Right Stick Motion** ([playing](../../../docs/playing.md)).
+- **Memory on iOS.** `app_pool 0xCD500000` is the console's own 3,285 MB pool, the same as Splatoon 2, Breath of the Wild and Tears of the Kingdom; the heap is the pool − 64 MB. How much of it the game touches on iOS is not measured: the Mac runs did not record the footprint, and an 8 GB iPhone without the Increased Memory Limit capability gives an app about 3.4 GB ([iOS ends the app once the guest's touched pages reach its memory limit](../../../docs/reference/memory.md#ios-ends-the-app-once-the-guests-touched-pages-reach-its-memory-limit)).
+- **Mac-only settings.** `DM_PSO_PREBUILD=0` and `DM_FOCUS_KEEP=1` below were Mac test settings, not profile keys; neither is needed on iOS, where the game is either in front or in the background and never drawn behind another window.
 
 ## Rendering
 
@@ -33,5 +36,7 @@ On 2026-11-21, 12.0.0 was built for the Mac (`e74c3fa7` plus the stale-float fix
 
 ## Open
 
-- Sustained play, the DLC's content and iOS (including `pad_layout`).
+- Sustained play and the DLC's content.
+- iOS: not yet run. To check on a device: motion aiming and the right stick together in the plaza and the test range, the footprint against the memory limit (the log's `memory up to frame` and `memory limit` lines), and the frame time on an iPhone and an iPad.
+- Local multiplayer: the Mac lobby stops at the online connection error; whether the game's local and LAN battles reach `hle_ldn.c` / Pia under `DM_NETWORK=lan` or `vlan` is not tested.
 - Cold-archive first launch (`--gpu none` / empty device archive) under eager pipeline prebuild.
