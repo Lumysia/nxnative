@@ -39,7 +39,8 @@ void dm_game_hold_input(int hold);
 // local play is left), then leaves this image dormant: its threads stopped for good, its timers, observers, controllers' handlers, audio unit, files and sockets
 // closed, guest memory given back, and the environment, working directory and stderr as dm_game_start found them. Returns at once; done(ctx) runs on the main
 // thread when the image is dormant: the app then takes the game's view controller out of its window and calls nothing of this image again but dm_game_api.
-// If the end fails or overruns its deadline (about 13 s after the saves went out), the process exits with 0 as dm_game_stop's does and done never runs.
+// The process does not exit if the end takes long: done runs late, or never if something of the session stays stuck (the log names the threads), so an app that
+// starts another game after done bounds that wait. The image keeps its memory and its changes to the environment until done.
 // Any thread; the first call counts. Not after DM_GAME_EVENT_GPU_LOST: the drain cannot finish then, so that path stays dm_game_stop
 void dm_game_end(void (*done)(void *ctx), void *ctx);
 

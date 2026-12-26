@@ -16,8 +16,8 @@ __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_even
 // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
 // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way
 enum { EXIT_DRAIN_MS = 1500, EXIT_LATE_MS = 500, END_QUIESCE_MS = 3000 };
-// The one path that ends the session: the exit itself, or the end (dm_host_end), or the deadline if either is stuck. A deadline that finds the end under way exits all the same,
-// so an end that cannot finish is today's quit; one that finds the image dormant does nothing
+// The one path that ends the session: the exit itself, or the end (dm_host_end), or the deadline if either is stuck. An end that is late in an app
+// goes on without exiting (the process is the app's); under DM_END_CHECK the deadline exits all the same. One that finds the image dormant does nothing
 enum { S_RUNNING, S_EXITING, S_ENDING, S_DORMANT };
 static _Atomic int g_state = S_RUNNING;
 static void exit_end(void (*then)(void *), void *arg) {
@@ -37,7 +37,9 @@ static void deadline_fired(void *p) {
         if (d->then) d->then(d->arg);
         _exit(0);
     }
-    if (s == S_ENDING) { LOG("[RED] the end did not finish in time: the process exits as a quit does"); _exit(0); }
+    if (s != S_ENDING) return;
+    if (dm_end_check_seconds()) { LOG("[RED] the end did not finish in time: the process exits as a quit does"); _exit(0); }
+    LOG("[RED] the end did not finish in time: it goes on, and so does the app");
 }
 // In order: stop the background threads that write state, pause audio, stop the prewarm and start the archive's write, drain graphics, wait for the archive's write
 static void graceful(uint64_t t0) {

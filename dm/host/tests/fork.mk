@@ -1,6 +1,6 @@
 # The fork's own host tests, and what its changes add to the dependencies of upstream's. Makefile includes this file last
 # A test here is t_<name>.c with a build rule below; its name in FORK_TESTS makes `make run` run it, and `make run-<name>` runs it alone
-FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid launch_screen localplay memscan net_sv net_sv_lan nettrace online save_store_end save_sync_users vlan vlan_net
+FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid end_sweep launch_screen localplay memscan net_sv net_sv_lan nettrace online save_store_end save_sync_users vlan vlan_net
 run: $(FORK_TESTS:%=run-%)
 .PHONY: $(FORK_TESTS:%=run-%)
 $(filter-out run-net_sv_lan,$(FORK_TESTS:%=run-%)): run-%: $(B)/t_%
@@ -26,6 +26,10 @@ $(B)/t_device_sv: t_device_sv.c ../hle_ldn.c ../hle_lp2p_sv.c ../hle_vi_sv.c ../
 	$(FORK_ASAN) -o $@ t_device_sv.c
 $(B)/t_device_uid: t_device_uid.c ../hle_account_users.c ../account_users.h ../fork_account_uids.h | $(B)
 	$(FORK_ASAN) -o $@ t_device_uid.c ../hle_account_users.c
+$(B)/libend_sweep_app.dylib: t_end_sweep.c | $(B)
+	$(FORK_CC) -DEND_SWEEP_APP -dynamiclib -install_name "$(abspath $(B))/libend_sweep_app.dylib" -o $@ t_end_sweep.c
+$(B)/t_end_sweep: t_end_sweep.c ../hle_dormant.c ../hle_lifecycle.c ../fork_session_end.h $(B)/libend_sweep_app.dylib $(FORK_HLE) | $(B)
+	$(FORK_CC) -o $@ t_end_sweep.c ../hle_lifecycle.c $(B)/libend_sweep_app.dylib
 $(B)/t_launch_screen: t_launch_screen.c ../hle_lifecycle.c ../front.h ../front_mac.m ../../ios/Sources/front_ios.m $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_launch_screen.c ../hle_lifecycle.c -Wl,-undefined,dynamic_lookup
 $(B)/t_localplay: t_localplay.c ../hle_localplay.c ../localplay.h | $(B)
