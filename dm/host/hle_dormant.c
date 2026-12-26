@@ -148,9 +148,9 @@ static void walk(mach_port_t th, walk_t *w, int *in_trap) {
         fp = (uintptr_t)rec[0];
     }
 }
-static void thread_label(mach_port_t th, const walk_t *w, char *out, size_t cap) {
-    pthread_t pt = pthread_from_mach_thread_np(th); char name[64] = "";
-    if (pt) pthread_getname_np(pt, name, sizeof name);
+static void thread_label(mach_port_t th, const walk_t *w, char *out, size_t cap) {   // the name from the kernel: pthread's lookups take a lock
+    thread_extended_info_data_t x; mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT; char name[64] = "";
+    if (thread_info(th, THREAD_EXTENDED_INFO, (thread_info_t)&x, &n) == KERN_SUCCESS) snprintf(name, sizeof name, "%.*s", (int)sizeof x.pth_name, x.pth_name);
     snprintf(out, cap, "%s%s%s", *name ? name : "(unnamed)", w->our_sym ? " in " : "", w->our_sym ? w->our_sym : "");
 }
 static mach_port_t g_held[1024]; static int g_nheld;   // suspended for good (send rights kept)
@@ -169,30 +169,39 @@ static int sweep_pass(int report, int *host_new) {
         walk(th, &w, &trap);
         if (!w.ours) { thread_resume(th); mach_port_deallocate(mach_task_self(), th); continue; }
         if (trap && !w.locks && g_nheld < (int)(sizeof g_held / sizeof *g_held)) { g_held[g_nheld++] = th; if (host_new) ++*host_new; continue; }
+        thread_resume(th);   // before the report: th may hold the lock the log needs
         if (report) {
             char label[160]; thread_label(th, &w, label, sizeof label);
-            LOG("[RED] the end: thread %s still runs: %s%s%s%s", label, trap ? "" : "not in a system call", !trap && w.locks ? ", " : "",
-                w.locks ? "inside " : "", w.locks ? w.lock_lib : "");
+            LOG("[RED] the end: thread %s still runs: %s%s%s%s%s%s", label, trap ? "" : "not in a system call", !trap && w.locks ? ", " : "",
+                w.locks ? "inside " : "", w.locks ? w.lock_lib : "", w.locks && w.lock_sym ? " " : "", w.locks && w.lock_sym ? w.lock_sym : "");
         }
-        thread_resume(th); mach_port_deallocate(mach_task_self(), th);
+        mach_port_deallocate(mach_task_self(), th);
         left++;
     }
     vm_deallocate(mach_task_self(), (vm_address_t)ths, nt * sizeof *ths);
     mach_port_deallocate(mach_task_self(), self);
     return left;
 }
-// Until two passes in a row leave nothing running (a thread may start another before it is held), or the deadline. 0 when every thread of the image is held
+// Until two passes in a row leave nothing running (a thread may start another before it is held), or, for DM_END_CHECK, the deadline. 0 when every thread of the image is held.
+// In an app the sweep has no end: nothing of the session is given back before every thread is held, so the app can go on beside a thread that takes long to leave a library
+enum { REPORT_MS = 2000, SLOW_MS = 250 };   // the threads still running are logged after REPORT_MS, then each time the wait has doubled; past it, a pass each SLOW_MS
 int dm_threads_park(uint64_t deadline_ns, int report);   // hle_thread.c
 static int sweep(uint64_t deadline_ns) {
     int clean = 0, held_now = 0;
+    uint64_t t0 = now_ns(), report_ns = REPORT_MS * 1000000ull;
     for (;;) {
         dm_threads_park(0, 0);   // a guest thread that left host code since is signalled again, and one started meanwhile is asked to pause
         int left = sweep_pass(0, &held_now);
-        if (left < 0) { LOG("[RED] the end: cannot list the threads"); return -1; }
         clean = left ? 0 : clean + 1;
         if (clean >= 2) break;
-        if (now_ns() >= deadline_ns) { sweep_pass(1, NULL); return -1; }
-        usleep(left ? 1000 : 20000);
+        uint64_t now = now_ns(); int late = now >= deadline_ns && dm_end_check_seconds();
+        if (late || now - t0 >= report_ns) {
+            LOG("[RED] the end: threads still run after %.1f s", (now - t0) / 1e9);
+            if (sweep_pass(1, &held_now) < 0) LOG("[RED] the end: cannot list the threads");
+            report_ns *= 2;
+        }
+        if (late) return -1;
+        usleep(!left ? 20000 : now - t0 < REPORT_MS * 1000000ull ? 1000 : SLOW_MS * 1000);
     }
     LOG("the end: %d threads of the session suspended for good", g_nheld);
     return 0;
