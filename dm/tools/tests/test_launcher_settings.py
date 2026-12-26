@@ -200,6 +200,12 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn')['DM_SHOW_FPS']
         self.assertEqual((s['on'], s['off']), ('1', '0'))
 
+    def test_frame_rate_counter_starts_on_whatever_the_build_set(self):   # every game shows it until the player turns it off
+        for show in ('NO', 'YES', None):
+            with patch.dict(os.environ, {} if show is None else {'DM_SHOW_FPS': show}):
+                if show is None: os.environ.pop('DM_SHOW_FPS', None)
+                self.assertEqual(build(BOTW, 'nvn')['DM_SHOW_FPS']['default'], '1', show)
+
     def test_stick_deadzones_are_choice_rows_on_both_platforms(self):
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
         want_opts = [['default', 'Default'], ['0', 'Off'], ['5', '5%'], ['10', '10%'], ['15', '15%'], ['20', '20%'], ['25', '25%'], ['30', '30%'], ['40', '40%'], ['50', '50%']]

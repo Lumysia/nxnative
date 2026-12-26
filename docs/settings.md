@@ -126,7 +126,7 @@ iPhone and iPad. **Automatic**, the default, turns with the device as before: la
 
 ### Frame-rate counter
 
-Shows the frames per second at the top left.
+Shows the frames per second at the top left. On by default for every game; turn it off here or in the in-game menu.
 
 ## Controls
 
