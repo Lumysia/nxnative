@@ -323,7 +323,11 @@ static Result nifm_events(sf_req *r) {   // the state changed, and one the host 
     return RES_OK;
 }
 static Result nifm_cancel(sf_req *r) { nifm_settle(r->state, 0); return RES_OK; }
-static Result nifm_submit(sf_req *r) { nifm_settle(r->state, 1); return RES_OK; }
+static Result nifm_submit(sf_req *r) {
+    nifm_request *q = r->state;
+    if (!atomic_load(&q->submitted) || !nifm_connected()) nifm_settle(q, 1);
+    return RES_OK;
+}
 SF_IFACE(nifm_request_commands, "nifm:req",
     CALL(0, nifm_state), CALL(1, nifm_result), CALL(2, nifm_events), CALL(3, nifm_cancel), CALL(4, nifm_submit), OKS(5, 20), FAILS(21, 21, NIFM_NO_APPLET), OKS(22, 26));
 static void nifm_request_close(void *state) {

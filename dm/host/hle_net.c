@@ -23,7 +23,9 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
 static _Atomic int g_nifm_submitted;   // a request is pending; in online mode, or in lan mode with local network mode enabled, it settles as accepted when the host has an interface
 static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): on Horizon sets ConnectionConfirmationOption=1 (local LAN without internet check), vs 4 (internet)
-HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, local-mode only in lan, full in online", void, h_nifm_Submit, void) {
+static int nifm_available(void);
+HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, local-mode only in lan, full in online; an accepted one stays accepted", void, h_nifm_Submit, void) {
+    if (nifm_available()) return;
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
     atomic_store(&g_nifm_hold, 1);
 }
@@ -31,11 +33,12 @@ HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "drops the pending request", vo
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 0);
     atomic_store(&g_nifm_hold, 0);
 }
-HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) {
+static int nifm_query_hold(void) {
     int h = atomic_load(&g_nifm_hold);
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
+HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) { return nifm_query_hold(); }
 void dm_nifm_set_local_mode(int on) {
     if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
 }
@@ -67,7 +70,9 @@ uint32_t dm_nifm_primary(uint32_t *ip) {
     if (!ip || dm_net_ipconfig(&a, NULL)) return RES_FAIL;
     *ip = a; return RES_OK;
 }
-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) { return nifm_available(); }
+HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the host interface", int, h_nifm_Available, void) {
+    return dm_net_enabled() && !nifm_query_hold() && nifm_available();
+}
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
 HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "not resolved offline, shows no system network screen; network mode: resolved when available", unsigned, h_nifm_HandleErr, void) { return (unsigned)nifm_available(); }
 HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP; network mode: the host interface's IPv4 address", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary(a); }

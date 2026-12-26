@@ -2147,6 +2147,15 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
   - [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md) 4.0.0 (SDK 13.3.13, M3 Pro, macOS 26.7.3, fork reported on [PR #2363](https://github.com/seedds/nxnative/pull/2363)): reaches the two GATT notification-path takeovers and `DisconnectFromGattServer`. Not independently run on `main`.
   - [Pokémon Scarlet – Nintendo Switch 2 Edition](../../dm/games/0400A3D008C5C000/README.md) 4.0.0 (SDK 19.3.9 Ounce): statically linked `InitializeBle` (`main+0x4bca20`) connects to `bt` and `btm:u` directly; with `hle_bt_sv.c`, the game boots cleanly through the opening into the bedroom.
 
+### A network request submitted again stays accepted
+
+- **Symptom:** the game shows error 2618-0006 (Pia's `NetworkConnectionIsLost`) while its server connection is fine; Clubhouse Games does when the player leaves the figurine editor for the online lobby.
+- **Cause:** the lobby module submits the network request each time it is entered (`mode_globe.nro+0x43cc`) and asks for its state only on a later connect screen (`+0x4418`). The host put the accepted request back on hold, and only `IsNetworkRequestOnHold` ended the hold, so `IsNetworkAvailable`, which Pia asks as it runs (`main+0xa753d8`), answered no from then on. On Horizon both functions read the same request state, 2 for on hold and 3 for accepted (`sdk+0x40296c`, `sdk+0x402988`), and the service settles a request without being asked.
+- **Fix:** submitting an accepted request again leaves it accepted while the host has a network, in `nn::nifm` (`hle_net.c`) and in `nifm:u` (`hle_net_sv.c`). In network mode `IsNetworkAvailable` also counts as a look at the request, so one that is never asked about its hold settles too.
+- **Open:** that the service itself keeps an accepted request accepted is inferred from the game, whose own order of calls would otherwise lose the connection on a console.
+- **Check:** `t_net`, `t_net --online` and `t_net_sv` submit an accepted request again.
+- **Found on:** [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md) (2.0.1).
+
 ### Network requests stay on hold before they settle
 
 - **Symptom:** the boot sits at a black loading screen for good, CPU nearly idle, every thread waiting, about 1 boot in 6 (3 in 4 with four Mac hosts at once); the title movie is never opened, and the save files are never probed.

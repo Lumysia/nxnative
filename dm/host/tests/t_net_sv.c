@@ -170,6 +170,8 @@ static void connection(int lan) {
     CHECK(ask_(request, 0, NONE, NONE, NONE).w[0] == (online ? NIFM_ACCEPTED : NIFM_FREE), "then it is settled");
     CHECK(ask_(request, 1, NONE, NONE, NONE).result == (online ? 0 : (Result)NIFM_NO_CONNECTION), "and says why it was refused");
     CHECK(ask_(service, 21, NONE, NONE, NONE).w[0] == online, "an accepted request counts for the console");
+    CHECK(!ask_(request, 4, NONE, NONE, NONE).result, "a request can be submitted again");
+    CHECK(ask_(request, 0, NONE, NONE, NONE).w[0] == (online ? NIFM_ACCEPTED : NIFM_ON_HOLD), "an accepted one stays accepted, a refused one is looked at again");
     uint32_t ip = 0;
     if (online) dm_nifm_primary(&ip);
     r = ask_(service, 12, NONE, NONE, NONE);
