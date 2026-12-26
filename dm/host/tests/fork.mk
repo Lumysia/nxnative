@@ -26,9 +26,14 @@ $(B)/t_device_sv: t_device_sv.c ../hle_ldn.c ../hle_lp2p_sv.c ../hle_vi_sv.c ../
 	$(FORK_ASAN) -o $@ t_device_sv.c
 $(B)/t_device_uid: t_device_uid.c ../hle_account_users.c ../account_users.h ../fork_account_uids.h | $(B)
 	$(FORK_ASAN) -o $@ t_device_uid.c ../hle_account_users.c
+# Without the sanitizers: ASan starts each thread inside its own library, where the sweep rightly holds none
+$(B)/t_end_sweep $(B)/libend_sweep_app.dylib $(B)/ended/t_end_sweep: override SAN =
 $(B)/libend_sweep_app.dylib: t_end_sweep.c | $(B)
 	$(FORK_CC) -DEND_SWEEP_APP -dynamiclib -install_name "$(abspath $(B))/libend_sweep_app.dylib" -o $@ t_end_sweep.c
-$(B)/t_end_sweep: t_end_sweep.c ../hle_dormant.c ../hle_lifecycle.c ../fork_session_end.h $(B)/libend_sweep_app.dylib $(FORK_HLE) | $(B)
+$(B)/ended/t_end_sweep: t_end_sweep.c | $(B)
+	mkdir -p $(B)/ended
+	$(FORK_CC) -DEND_SWEEP_APP -dynamiclib -install_name "$(abspath $(B))/ended/t_end_sweep" -o $@ t_end_sweep.c
+$(B)/t_end_sweep: t_end_sweep.c ../hle_dormant.c ../hle_lifecycle.c ../fork_session_end.h $(B)/libend_sweep_app.dylib $(B)/ended/t_end_sweep $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_end_sweep.c ../hle_lifecycle.c $(B)/libend_sweep_app.dylib
 $(B)/t_launch_screen: t_launch_screen.c ../hle_lifecycle.c ../front.h ../front_mac.m ../../ios/Sources/front_ios.m $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_launch_screen.c ../hle_lifecycle.c -Wl,-undefined,dynamic_lookup
