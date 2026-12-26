@@ -169,6 +169,10 @@ Python standard library; LZ4 is loaded when decoding NSO files.
 
 `.github/workflows/tests.yml` runs host and CPU graphics tests, Python tool
 tests, Mac builds for NVN/Vulkan/OpenGL profiles, and iOS source compilation.
+It runs once per tree: merging a pull request cancels its run, and a push to
+`main` whose tree a pull request run already passed runs nothing (`lint-c.yml`
+does the same). Every macOS job waits for the same few runners, so keep their
+number and minutes low.
 It also runs the CPU texture layout/deswizzle test (`dm/gfx/tex/tests/t_tex`)
 and the host's `tsan` and `memory-tsan` targets for audio and memory races.
 The texture format test (`t_fmt_mtl`) creates Metal textures and stays local.
@@ -214,13 +218,13 @@ with its reason. A fix removes any existing entry in the same change: the job
 then checks the repaired code. A change to `ignorelist.txt` rebuilds the ASan tests.
 
 A `coverage` job measures which lines the tests run, and reports only: no
-threshold fails it. It builds the host unit tests and the CPU texture test again
+threshold fails it. It runs nightly and by hand, not on pull requests. It builds the host unit tests and the CPU texture test again
 with clang's source-based coverage (`make coverage`, into `build/cov` and `cov/`;
 `dm/sanitizers/coverage.mk`), and runs the tool tests (`dm/tools/tests`) under
 coverage.py over `dm/tools`, `dm/gfx/tools`, `dm/games` and `scripts`
 (configured in `pyproject.toml`, pinned in `.github/requirements/coverage.txt`).
 `dm/tools/coverage_report.py` turns the reports into the job summary: line
-coverage per area, the 15 largest files and, on a pull request, the changed lines
+coverage per area, the 15 largest files and, with `--base`, the changed lines
 the tests run and those they do not. The C areas list only the files a test
 compiles. The raw reports are the job's `coverage` artifact. Locally (about two
 minutes on an Apple-silicon Mac, most of it the tool tests):

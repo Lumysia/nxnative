@@ -3,19 +3,25 @@
 # `profile_guess.py --check` stays local too: it compares the guesses with the extractions of the games (it needs their files).
 name: tests
 
+# One run covers one tree: merging cancels the pull request's run, and a push to main whose tree a pull request run already passed runs nothing. Coverage (report only)
+# runs nightly and by hand, since every macOS job waits for the same few runners.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   push:
     branches: [main]
+  schedule:
+    - cron: '47 4 * * *'
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 # A new commit on a pull request replaces its older run. A push to main never cancels: main's pushes come faster than a run gets runners and finishes, so cancelling left main
 # with no finished run for 87 commits. The running one finishes and only the newest push waits behind it (GitHub replaces an older waiting run).
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  group: tests-${{ github.event.pull_request.number || (github.event_name == 'schedule' && 'nightly') || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -37,6 +43,7 @@ jobs:
   # Any unknown path, workflow_dispatch, or unreachable base falls back to running everything.
   changes:
     name: Changed areas
+    if: github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -45,17 +52,24 @@ jobs:
       run_gui: ${{ steps.filter.outputs.run_gui }}
       run_tool_linux: ${{ steps.filter.outputs.run_tool_linux }}
       run_tool_mac: ${{ steps.filter.outputs.run_tool_mac }}
-      run_coverage: ${{ steps.filter.outputs.run_coverage }}
-      run_coverage_c: ${{ steps.filter.outputs.run_coverage_c }}
-      run_coverage_py: ${{ steps.filter.outputs.run_coverage_py }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 20 }}
+      - id: tested
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&status=success&per_page=50" --jq '.workflow_runs[].head_commit.tree_id' | grep -x "$TREE" > /dev/null; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
+          TESTED: ${{ steps.tested.outputs.yes }}
           BEFORE: ${{ github.event.before }}
         run: |
           python3 - <<'PY'
@@ -73,11 +87,12 @@ jobs:
 
           all_on = {
               'run_c': True, 'run_ios': True, 'run_gui': True, 'run_tool_linux': True, 'run_tool_mac': True,
-              'run_coverage': True, 'run_coverage_c': True, 'run_coverage_py': True,
           }
 
           if event == 'workflow_dispatch':
               emit(all_on); raise SystemExit(0)
+          if event == 'schedule' or os.environ.get('TESTED') == 'true':
+              emit({k: False for k in all_on}); raise SystemExit(0)
 
           base = 'HEAD^1' if event == 'pull_request' else before
           if not base or set(base) == {'0'}:
@@ -123,24 +138,11 @@ jobs:
                   return True
               return False
 
-          def is_py_coverage_file(p):
-              if p in ('pyproject.toml', '.github/requirements/coverage.txt', '.github/workflows/tests.yml'): return True
-              if p.startswith(('scripts/', 'dm/tools/', 'dm/gfx/tools/', 'dm/games/')) and not is_pure_doc_file(p): return True
-              return False
-
           run_c = any(not is_non_c_file(p) for p in files)
           run_ios = run_c or any(p.startswith('dm/ios/') and not p.startswith('dm/ios/tests/') for p in files)
           run_gui = any(is_gui_only_file(p) or p == 'dm/tools/tests/test_gui_app.py' for p in files)
           run_tool_linux = any(not is_gui_only_file(p) for p in files)
           run_tool_mac = any(not (is_gui_only_file(p) or is_pure_doc_file(p)) for p in files)
-          run_cov_c = run_c
-          run_cov_py = any(is_py_coverage_file(p) for p in files)
-          run_cov = run_cov_c or run_cov_py
-          if event != 'pull_request' and run_cov:
-              # On push to main, keep the combined C + Python report complete whenever coverage runs.
-              run_cov_c = True
-              run_cov_py = True
-
           print(f'Changed ({len(files)}): {", ".join(files[:10])}')
           emit({
               'run_c': run_c,
@@ -148,9 +150,6 @@ jobs:
               'run_gui': run_gui,
               'run_tool_linux': run_tool_linux,
               'run_tool_mac': run_tool_mac,
-              'run_coverage': run_cov,
-              'run_coverage_c': run_cov_c,
-              'run_coverage_py': run_cov_py,
           })
           PY
 
@@ -324,17 +323,15 @@ jobs:
   coverage:
     name: Coverage (host, CPU texture and tool tests; report only)
     needs: changes
-    if: needs.changes.outputs.run_coverage == 'true'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2   # a pull request checks out its merge commit: HEAD^1 is the base branch it merges onto, the diff coverage's base
       - name: Cache third-party static libraries (libvpx, dav1d, opus)
         id: thirdparty-cache
-        if: needs.changes.outputs.run_coverage_c == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -343,7 +340,7 @@ jobs:
             dm/host/gen/opus
           key: thirdparty-libs-xcode27-${{ hashFiles('dm/third_party/libvpx/**', 'dm/third_party/dav1d/**', 'dm/third_party/opus/**', 'dm/mac/min_os.mk', 'dm/host/Makefile') }}
       - name: Refresh cached third-party timestamps
-        if: needs.changes.outputs.run_coverage_c == 'true' && steps.thirdparty-cache.outputs.cache-hit == 'true'
+        if: steps.thirdparty-cache.outputs.cache-hit == 'true'
         run: |
           find dm/host/gen/vpx dm/host/gen/dav1d dm/host/gen/opus -type f -name '*.o' -exec touch {} +
           touch dm/host/gen/vpx/libvpx.a dm/host/gen/dav1d/libdav1d.a dm/host/gen/opus/libopus.a
@@ -353,29 +350,24 @@ jobs:
           cache: pip
           cache-dependency-path: .github/requirements/coverage.txt
       - name: Install coverage.py and the packages the tools import
-        if: needs.changes.outputs.run_coverage_py == 'true'
         run: python -m pip install -r .github/requirements/coverage.txt
       - name: Install shader tools for the Vulkan and OpenGL tests
-        if: needs.changes.outputs.run_coverage_py == 'true'
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
         run: brew install spirv-tools glslang
       - name: Host unit tests (dm/host/tests), llvm-cov
-        if: needs.changes.outputs.run_coverage_c == 'true'
         continue-on-error: true
         run: |
           mkdir -p coverage
           make -C dm/host/tests GAME="$GAME" -j3 coverage 2>&1 | tee coverage/host.log
           cp dm/host/tests/build/cov/coverage.lcov coverage/host.lcov
       - name: CPU texture layout and deswizzle test (dm/gfx/tex/tests), llvm-cov
-        if: needs.changes.outputs.run_coverage_c == 'true'
         continue-on-error: true
         run: |
           mkdir -p coverage
           make -C dm/gfx/tex/tests coverage 2>&1 | tee coverage/textures.log
           cp dm/gfx/tex/tests/cov/coverage.lcov coverage/textures.lcov
       - name: Tool tests (dm/tools/tests), coverage.py
-        if: needs.changes.outputs.run_coverage_py == 'true'
         continue-on-error: true
         env:
           DM_GAME: ${{ env.GAME }}
@@ -384,14 +376,11 @@ jobs:
           python dm/tools/run_tool_tests.py --coverage --continue-on-error --gha --logs coverage/python-logs dm/tools/tests/test_*.py 2>&1 | tee coverage/python.log
           python -m coverage combine -q
           python -m coverage json -q -o coverage/python.json
-      - name: Summary (diff coverage against the pull request's base)
-        env:
-          EVENT: ${{ github.event_name }}
+      - name: Summary
         run: |
           mkdir -p coverage
           args=()
           for f in coverage/host.lcov coverage/textures.lcov coverage/python.json; do [ -f "$f" ] && a=${f#coverage/} && args+=("--${a%.*}" "$f"); done
-          if [ "$EVENT" = pull_request ]; then args+=(--base HEAD^1); fi
           python dm/tools/coverage_report.py "${args[@]}" | tee coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

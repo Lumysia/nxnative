@@ -7,6 +7,7 @@ name: lint-c
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
     paths: ['dm/host/**', 'dm/gfx/**.[chm]', 'dm/gfx/**.mm', 'dm/gfx/**.cpp', 'dm/gfx/**.inc', 'dm/gfx/**/Makefile', .clang-tidy, dm/tools/lint_c.py,
             dm/tools/lint_c_baseline.tsv, dm/tools/gen_arm32_bridges.py, .github/workflows/lint-c.yml]
   push:
@@ -16,6 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 # As in tests.yml: it waits for the same Mac runners, so a push to main never cancels, or main's runs do not finish.
@@ -40,8 +42,28 @@ defaults:
 # Time: about 5 minutes: 30 s for LLVM (an 870 MB download, of which clang-tidy and clang's headers are unpacked), 2-3 minutes of clang-tidy over the sources on the
 # runner's 3 cores (65 s on 8 cores of an M2 Max), seconds for the compile database.
 jobs:
+  gate:
+    name: still to lint
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.tested.outputs.yes != 'true' }}
+    steps:
+      - id: tested
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/lint-c.yml/runs?event=pull_request&status=success&per_page=50" --jq '.workflow_runs[].head_commit.tree_id' | grep -x "$TREE" > /dev/null; then
+            echo "yes=true" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: clang-tidy (ratchet)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
