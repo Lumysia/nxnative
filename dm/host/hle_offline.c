@@ -6,10 +6,33 @@
 #include "online.h"
 #include "hle_net.h"
 #include "net_socket.h"
+#include "play_report.h"
+#include <mach/mach.h>
+#include <stdatomic.h>
 
 // ---------- prepo: telemetry reports. Saving / submitting all report success; nothing is sent ----------
-HLE_FORCE("_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", "telemetry report save (user); nothing is sent, reports success", Result, h_prepo_SaveU, void *self, const void *uid) { (void)self; (void)uid; return RES_OK; }
-HLE_FORCE("_ZN2nn5prepo10PlayReport4SaveEv", "telemetry report save; nothing is sent, reports success", Result, h_prepo_Save, void *self) { (void)self; return RES_OK; }
+// A game reports its own network errors here with the code or name it gives them, which is often the only place that tells why it left a session: those reports go to the log
+static int prepo_copy(uint64_t from, void *to, size_t n) {
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)from, n, (vm_address_t)to, &got) == KERN_SUCCESS && got == n;
+}
+static void prepo_log(const void *report) {
+    enum { LINES_MAX = 256 };
+    static _Atomic int lines[2];   // errors apart, so that steps on the way never use up their lines
+    uint8_t raw[PR_BYTES] = {0}, data[PR_BUFFER_MAX];
+    uint64_t buffer, used;
+    char text[900];
+    if (!prepo_copy((uint64_t)report, raw, PR_OLD_BYTES)) return;
+    prepo_copy((uint64_t)report + PR_OLD_BYTES, raw + PR_OLD_BYTES, PR_BYTES - PR_OLD_BYTES);
+    if (!pr_layout(raw, &buffer, &used)) return;
+    const char *event = (const char *)raw;
+    int error = strcasestr(event, "error") != NULL;
+    if (!error && !strcasestr(event, "network")) return;
+    if (!prepo_copy(buffer, data, used) || !pr_describe(data, used, text, sizeof text)) return;
+    if (atomic_fetch_add(&lines[error], 1) < LINES_MAX) LOG("the game reports %s:%s", event, text);
+}
+HLE_FORCE("_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", "telemetry report save (user); nothing is sent, reports success", Result, h_prepo_SaveU, void *self, const void *uid) { (void)uid; prepo_log(self); return RES_OK; }
+HLE_FORCE("_ZN2nn5prepo10PlayReport4SaveEv", "telemetry report save; nothing is sent, reports success", Result, h_prepo_Save, void *self) { prepo_log(self); return RES_OK; }
 // SDK 22's PlayReport::Send (Ocarina of Time saves one as the first scene starts, main+0x379164c) returns an AsyncContext in x8, which holds a pointer to the service's object. Null is what the SDK's
 // own default context has: GetCompletionEvent makes a signaled event (sdk+0x5a9298), GetResult answers 0 and the destructor does nothing, so only this call is taken over. Naked because x8 is the
 // hidden result pointer, 8 bytes on the caller's stack, which no C return type can name

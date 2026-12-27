@@ -149,7 +149,7 @@ $(B)/t_gates: t_gates.c ../hle.c ../hle.h ../dm.h $(GAME_H) | $(B)
 gates: $(B)/t_gates
 	$(B)/t_gates
 run: $(B)/t_server_environment
-$(B)/t_server_environment: t_server_environment.c ../hle_offline.c ../hle_net.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_server_environment: t_server_environment.c ../hle_offline.c ../play_report.h ../hle_net.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_server_environment.c
 .PHONY: server-environment
 server-environment: $(B)/t_server_environment
