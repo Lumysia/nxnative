@@ -6,7 +6,7 @@ uint64_t dm_account_identity(void) { return 0; }
 #include <stdarg.h>
 
 static int unexpected, checks, failed, enters, leaves;
-static char message[256];
+static char message[1024];
 void dm_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -148,6 +148,37 @@ static void check_ble(void) {
     }
 }
 
+static void check_play_reports(void) {
+    static const uint8_t values[] = "\xde\x00\x06"
+        "\xb2" "ApplicationErrorId" "\xce\xde\xad\xbe\xef"
+        "\xa9" "ErrorFrom" "\xa3" "P2P"
+        "\xac" "P2PSessionId" "\xa4" "abcd"
+        "\xa9" "SessionId" "\xcf\x01\x02\x03\x04\x05\x06\x07\x08"
+        "\xa4" "List" "\xdc\x00\x02\x01\x81\xa1" "k" "\xc0"
+        "\xa3" "Rtt" "\xd0\xfe";
+    static const char *saves[] = {"_ZN2nn5prepo10PlayReport4SaveEv", "_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE"};
+    static const char said[] = "[dm] the game reports x_network_error: ApplicationErrorId=0xdeadbeef ErrorFrom=P2P Rtt=-2";
+    struct { char event[32]; uint64_t w[4]; } now = {"x_network_error", {1, (uint64_t)values, 0x400, sizeof values - 1}}, before = {"x_network_error", {(uint64_t)values, 0x400, sizeof values - 1, 0}};
+    for (int i = 0; i < 2; i++) {
+        Result (*save)(void *, const void *) = hook(saves[i]);
+        if (!save) continue;
+        message[0] = 0;
+        CHECK(save(&now, "") == RES_OK && !strcmp(message, said), "a saved network error is logged without who it was");
+        message[0] = 0;
+        CHECK(save(&before, "") == RES_OK && !strcmp(message, said), "so is one in the layout without the opt-in flag");
+        message[0] = 0;
+        for (size_t n = 0; n < sizeof values - 1; n++) { now.w[3] = n; CHECK(save(&now, "") == RES_OK && !message[0], "a cut-off report logs nothing"); }
+        now.w[1] = 0x10000;
+        now.w[3] = 0x100;
+        CHECK(save(&now, "") == RES_OK && !message[0], "a report with an unreadable buffer logs nothing");
+        now.w[1] = (uint64_t)values;
+        now.w[3] = sizeof values - 1;
+        memcpy(now.event, "item_bought", 12);
+        CHECK(save(&now, "") == RES_OK && !message[0], "reports about anything else are not logged");
+        memcpy(now.event, "x_network_error", 16);
+    }
+}
+
 static void check_network_error(void) {
     void (*show)(Result) = hook("_ZN2nn3err23ShowNetworkServiceErrorENS_6ResultE");
     if (show) {
@@ -161,6 +192,7 @@ int main(void) {
     check_server_environment();
     check_friend_ids();
     check_ble();
+    check_play_reports();
     CHECK(enters == 0 && leaves == 0, "offline queries open no applet");
     check_network_error();
     CHECK(unexpected == 0, "offline handlers need no event binding or network operation");

@@ -2124,6 +2124,14 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 - **Fix:** `hle_offline.c` answers success with status 0 (idle). The offline host discards reports, so the upload queue is always empty.
 - **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
 
+### Why a game left an online session
+
+- **Symptom:** a game drops out of a match or a room with its own connection error, and the log shows only that the players left.
+- **Cause:** the game detects the fault itself and hands the error's name or code to `nn::prepo::PlayReport::Save`, which the host answered without a trace.
+- **Fix:** `hle_offline.c` logs each saved report whose event names an error or a network step, as `the game reports <event>: <key>=<value> ...`, read by `play_report.h` from either layout of `PlayReport`. Text and 64-bit numbers under a key that ends in `Id` identify a player or a session and are left out. Nothing is sent.
+- **Note:** the games built on Nintendo EPD's report library (`erepo_network_error`) give `ErrorFrom`, `ApplicationErrorId` (a hash of the error's name) and the SDK Result as `SdkErrorCategory` with its number.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.0, by reading its error report; the test `server-environment` covers the reading.
+
 ### Socket allocator result at startup
 
 - **Symptom:** The game traps with `udf #0x8002` immediately after `nn::socket::SetAllocator` in `nnMain`.
