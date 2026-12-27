@@ -1657,12 +1657,24 @@ def why_not_reused(keyfile, before, now):   # the line a stage's changed key get
     return f'[NOTE] {keyfile.name}: built again, inputs changed: {shown or "the order of its inputs"}'
 
 
+def last_note(keyfile):   # the note beside the stage's last key, whether that key still holds or not
+    try: return keyfile.read_text().partition('\n')[2].strip()
+    except OSError: return ''
+
+
 def translator_key(xlate):   # the translator by its bytes alone: a checkout that rewrites the same bytes (a commit switched and back) gives them a new mtime, and each worktree has its own path; either rebuilt every shader
     return ('files', [xlate])
 
 
-def chain_files(repo):   # what the iOS shaders run: not the split's readers (shader_split.py, unityfs.py, uepak.py)
-    return python_tool_files(repo, 'dm/gfx/tools/dmsh_build.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/games')) + [repo / 'dm/gfx/tools/dmsh_chain.lock']
+PROFILE_LOADER = 'dm/games/game.py'   # the shader tools read the profile through it: their keys take the values it returns, not its bytes, which a new launcher setting changes too
+DECODER = 'dm/host/hle_oodle.c'   # what finds and calls the game's own decoder in the Mac host and reports its answers
+
+
+def without_loader(repo, files): return [p for p in files if p != repo / PROFILE_LOADER]
+
+
+def chain_files(repo):   # what the iOS shaders run: not the split's readers (shader_split.py, unityfs.py, uepak.py); shader_profile_key has the profile's values
+    return without_loader(repo, python_tool_files(repo, 'dm/gfx/tools/dmsh_build.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/games'))) + [repo / 'dm/gfx/tools/dmsh_chain.lock']
 
 
 SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv')   # the profile tables the split reads or is checked against (derive_profile keys on them too)
@@ -1681,12 +1693,12 @@ def dlc_inputs(dlc_roms):
     return out
 
 
-def split_profile_inputs(g):   # shader_split.py's GAME reads, plus the tables the packer checks or writes; renderer settings, notes and translation tables are not extraction inputs
+def split_profile_inputs(g):   # shader_split.py's GAME reads, as the loader returns them, plus the tables the packer checks or writes; renderer settings, notes and translation tables are not extraction inputs
     return [*split_profile_settings(g), ('files', [g.table(n) for n in SPLIT_TABLES])]
 
 
 def split_profile_settings(g):
-    return [g.id, [(name, g.get(name, '')) for name in ('modules', 'shader_groups', 'shader_note', 'shader_key_skip')]]
+    return [g.id, [g.words('modules', 'main'), g.pairs('shader_groups') if g.values('shader_groups') else None, g.get('shader_note', ''), g.get('shader_key_skip', '')]]
 
 
 SPLIT_SIDE_TABLES = ('pso_pairs.tsv', 'geo_pairs.tsv')   # split tables a profile may leave out: the split's copy then stays beside the shader package, where dmsh_build.py reads it
@@ -2712,17 +2724,6 @@ def apple_silicon():
 HOST_DIRS = ('dm/host', 'dm/gfx', 'dm/gfx/nvn', 'dm/gfx/nvn/include', 'dm/gfx/tex', 'dm/gfx/vk', 'dm/gfx/gl')   # the folders the host's compile lines take their sources and headers from (dm/host/Makefile SRC, GFX)
 
 
-def decoder_host_key(host):
-    """A managed host's decoder build identity, only while its recorded executable bytes still match. Unknown/replaced hosts use their binary identity instead."""
-    host = Path(host)
-    try: record = json.loads(host.with_name(host.name + '.decoder.json').read_text())
-    except (OSError, ValueError): return None
-    if (isinstance(record, dict) and record.get('format') == 1 and isinstance(record.get('inputs'), str)
-            and re.fullmatch(r'[0-9a-f]{64}', record['inputs']) and host.is_file() and record.get('binary') == fingerprint(('files', [host]))):
-        return record['inputs']
-    return None
-
-
 def build_mac_host(repo, out, env, logs, g):
     """The Mac host for the profile, built into out: dm/host's per-game host (make gen/<id>/dmhost: one object per source on every core, kept for the next build) copied with its dSYM,
     since make takes no target path with spaces and dm/host/dmhost may be another build's.
@@ -2740,26 +2741,16 @@ def build_mac_host(repo, out, env, logs, g):
     tp_hdrs = [tp / d / rel for d in ('vulkan-headers/include', 'libvpx/vpx', 'dav1d/include', 'opus/include') for rel, _ in files_under(tp / d)]
     if (tp / 'spirv-cross').is_dir():
         tp_hdrs += [p for p in sorted((tp / 'spirv-cross').iterdir()) if p.is_file() and p.suffix in ('.h', '.hpp')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', host / 'gen/spirv_cross/libspirv_cross.a', tp / 'stb_vorbis/stb_vorbis.c', *tp_hdrs]),
-                         [p.relative_to(tp).as_posix() for p in tp_hdrs], ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
-    key = fingerprint(common, ('files', srcs))
-    chain = repo / CHAIN_H
-    # The decoder serves game bytes before rendering. DMSH_CHAIN selects translated shader libraries and appears in the startup log; it cannot change decompression.
-    # Retain every other host build input, including any other header content. Bind the identity to the built binary so a replaced/custom host cannot inherit it.
-    chain_text = re.sub(r'(?m)^#define DMSH_CHAIN "[^"]*"$', '#define DMSH_CHAIN "<chain>"', chain.read_text()) if chain.is_file() else None
-    decoder = fingerprint('oodle-host-v1', common, ('files', [p for p in srcs if p != chain]), chain_text)
-    if out.is_file() and reused(kf, key) is not None and decoder_host_key(out) == decoder: return out
+    def key(): return fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', host / 'gen/spirv_cross/libspirv_cross.a', tp / 'stb_vorbis/stb_vorbis.c', *tp_hdrs]), ('files', [*srcs, out]),
+                                  [p.relative_to(tp).as_posix() for p in tp_hdrs], ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
+    if out.is_file() and reused(kf, key()) is not None: return out
     rmtree(kf); out.parent.mkdir(parents=True, exist_ok=True)
     run(['make', '-s', f'GAME={g.id}', f'gen/{g.id}/dmhost'], logs / 'mac_host_build.log', env=env, cwd=host)
     part, dsym = out.with_name(out.name + '.partial'), Path(f'{out}.dSYM')
     shutil.copy2(built, part); os.replace(part, out)
     rmtree(dsym)
     if Path(f'{built}.dSYM').is_dir(): shutil.copytree(f'{built}.dSYM', dsym)   # crash reports and lldb read it beside the program
-    record = out.with_name(out.name + '.decoder.json')
-    part = record.with_suffix('.json.partial')
-    part.write_text(json.dumps({'format': 1, 'binary': fingerprint(('files', [out])), 'inputs': decoder}) + '\n')
-    os.replace(part, record)
-    kf.write_text(f'{key}\n')
+    k = key(); kf.write_text(f'{k}\n'); reused(kf, k)   # with the new program in it: records its inputs, so the next build can say which changed
     return out
 
 
@@ -2870,7 +2861,7 @@ def _ue_file_id(path):
 
 def _ue_decoder_key(repo):
     tools = python_tool_files(repo, 'dm/gfx/tools/uepak.py', ('dm/gfx/tools', 'dm/tools'))
-    oodle = repo / 'dm/host/hle_oodle.c'
+    oodle = repo / DECODER
     return fingerprint(('files', tools + ([oodle] if oodle.is_file() else [])))
 
 
@@ -3554,39 +3545,42 @@ def compute_reader_additions(g, tables, split_log):
     except (OSError, UnicodeError, ValueError): return False
 
 
-def scan_mod_shaders(py, repo, roms, mains, mods, pkg, env, logs, inputs, g):
+def scan_mod_shaders(py, repo, roms, mains, mods, pkg, use_host, logs, inputs, g):
     """The shaders the RomFS mod folders hold, in a file beside pkg; None when they hold none. The split takes that file, not the folders, so a mod
-    that changes no shader leaves the split and all it feeds as they are. A mod the readers cannot read is named and left out: the game's own shaders still build."""
+    that changes no shader leaves the split and all it feeds as they are. A mod the readers cannot read is named and left out: the game's own shaders still build.
+    The mods' packs go through the same decoder as the game's, so the host is built and keyed by the same rule (split_shaders): only a scan that left a mod out has it in its key."""
     found, kf = pkg.with_name(pkg.name + '.mods.json'), pkg.with_name(pkg.name + '.mods.key')
-    key = fingerprint(*inputs, ('files', [repo / 'dm/gfx/tools/mod_shaders.py']), *(('stat', Path(folder)) for folder in mods), *split_profile_settings(g))
-    note = reused(kf, key) if found.is_file() else None
+    def key(host): return fingerprint(*inputs, ('files', [repo / 'dm/gfx/tools/mod_shaders.py']), *(('stat', Path(folder)) for folder in mods), *split_profile_settings(g), *host)
+    def keyed_by(note): return [] if 'unread: 0' in note else use_host()[1]
+    note = reused(kf, key(keyed_by(last_note(kf)))) if found.is_file() else None
     if note is None:
         rmtree(kf); rmtree(found)
         PROG.set(step='reading the mod folders')
         found.parent.mkdir(parents=True, exist_ok=True)
         log = logs / 'mod_shaders.log'
         lists = [json.dumps(list(map(str, paths))) for paths in (roms, mains, mods)]
-        if run([py, repo / 'dm/gfx/tools/mod_shaders.py', '--write-mod-shaders', found, *lists], log, env=env, fatal=False):
+        if run([py, repo / 'dm/gfx/tools/mod_shaders.py', '--write-mod-shaders', found, *lists], log, env=use_host()[0], fatal=False):
             say(f'the mod folders could not be read for shaders, the build goes on without them (see {log})')
             return None
         note = re.findall(r'^mod shaders: .*$', log.read_text(errors='replace'), re.M)[-1]
-        kf.write_text(f'{key}\n{note}\n')
+        kf.write_text(f'{key(keyed_by(note))}\n{note}\n')
     say(note)
     return found if json.loads(found.read_text())['shaders'] else None
 
 
-def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, glslc_play=(), write_tables=None, mods=()):
+def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, oodle=None, dlc_roms=(), derive_dlc=None, derive_compute=None, glslc_play=(), write_tables=None, mods=(), modules=None):
     """The shader split into pkg, writing the tables into the profile when write_tables is True (the default for provisional/derived profiles and registered profiles without committed shader tables)
     or checking them against the profile's committed tables otherwise. The package is reused when the extractor and the modules it imports, the profile settings and tables it reads or is checked against,
     the DLC RomFS roots, each version's modules, RomFS (paths and sizes) and run-time capture, and the package's own contents are as at the last successful split. Returns the package's content key, the shader build's input (a damaged copy, ALLOW_DAMAGED, is keyed by its RomFS files' times and its damage list, so only the same extraction reuses it): a split that runs
     again because a reader of another engine changed writes the same package, and the iOS shaders stay reused.
-    oodle: for decoder-backed packs, builds or reuses the Mac host and returns DM_OODLE_HOST / DM_OODLE_MODULES. Verified host provenance ignores only its chain label;
-    unknown hosts use their bytes, and rewritten modules are always content inputs. Both macOS and iOS builds share this extraction cache."""
+    oodle: for decoder-backed packs, builds or reuses the Mac host and returns DM_OODLE_HOST / DM_OODLE_MODULES. The decoder is the game's own code, so what it decodes follows from the rewritten modules
+    (the folder modules) and DECODER, and the host is built only for a split that runs. A host that stops or cannot run the decoder makes its files unreadable instead: a split that left files out is reused only
+    with the same host, byte for byte, so a host fix reads them again. Both macOS and iOS builds share this extraction cache."""
     names = ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv')
     write_tables = bool(provisional) if write_tables is None else bool(write_tables)
     PROG.stage('shader split', step='checking the inputs')   # then the count of files and archive ranges scanned (shader_split.py's progress lines); the package and tables come at the end
     kf, outputkf = pkg.with_name(pkg.name + '.key'), pkg.with_name(pkg.name + '.outputs.key')
-    inputs = [('files', shader_split_files(repo)), bool(provisional), bool(write_tables), 'split-v2']
+    inputs = [('files', without_loader(repo, shader_split_files(repo))), bool(provisional), bool(write_tables), 'split-v3']
     sib_roms = []
     for r, m in zip(roms, mains):
         inputs += [('files', [m] + [m.parent / n for n in g.modules_in(m.parent) if n != 'main']), ('stat' if provisional or ALLOW_DAMAGED else 'tree', r)]
@@ -3612,16 +3606,21 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         if aoc_ue.is_dir():
             aoc_files = sorted(p for p in aoc_ue.glob('*/*.ushaderbytecode') if not p.name.startswith('._'))
             inputs += [('stat', aoc_ue)] if provisional else ['aoc_ue', [(p.parent.name, p.name) for p in aoc_files], ('files', aoc_files)]
-    if oodle:   # a host or rewriter fix can change what the game's decoder produces
-        PROG.set(step='building the Mac host for the game\'s Oodle decoder'); env = dict(env, **oodle())
-        host = Path(env['DM_OODLE_HOST'])
-        inputs += [('decoder', decoder_host_key(host) or fingerprint(('files', [host]))), ('modules', package_key(Path(env['DM_OODLE_MODULES'])))]
-    mod_shaders = scan_mod_shaders(py, repo, roms, mains, mods, pkg, env, logs, inputs, g) if mods else None
-    if mod_shaders: inputs += ['mods', ('files', [mod_shaders])]
+    if oodle: inputs += [('files', [repo / DECODER]), ('modules', package_key(modules))]
+    host = []   # the host's bytes as an input, once it is built
+    def use_host():
+        nonlocal env
+        if oodle and not host:
+            PROG.set(step='building the Mac host for the game\'s own decoder')
+            env = dict(env, **oodle()); host.append(('files', [Path(env['DM_OODLE_HOST'])]))
+        return env, host
+    last_host = use_host()[1] if 'unreadable' in last_note(kf) else []   # the last split's key has the host when it left files out; a wrong guess only splits again
+    mod_shaders = scan_mod_shaders(py, repo, roms, mains, mods, pkg, use_host, logs, inputs, g) if mods else None
+    if mod_shaders: inputs += ['mods', ('files', [repo / 'dm/gfx/tools/mod_shaders.py', mod_shaders])]
     # A damaged copy (ALLOW_DAMAGED) is reused too, but only as the same extraction: a repaired copy keeps every path and size, all 'tree' sees, so its RomFS is keyed by 'stat' (the
     # files' times, which an extraction writes again; inside RomFS.img, the image's) and by the damage list. Its key was None before, which kept the shader step from reusing as well:
     # Ocarina of Time's three damaged textures cost every build the split and all 42,848 shaders restored from the cache, about eleven minutes
-    key = fingerprint(*inputs, *split_profile_inputs(g))
+    key = fingerprint(*inputs, *split_profile_inputs(g), *last_host)
     registered_map = '' if write_tables else str(g.table('shader_map.tsv'))
     dlckf, dlckey = pkg.with_name(pkg.name + '.dlc.key'), None
     cskf, cskey, promoted = pkg.with_name(pkg.name + '.compute.key'), None, None
@@ -3633,18 +3632,19 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         dlckey = fingerprint(key, ('files', [Path(__file__)])) if key else None   # proof pins the comparison code as well as the registered tables and every split input
         if dlckey and reused(dlckf, dlckey) is not None:
             promote(derive_dlc, 'dlc')
-            key = fingerprint(*inputs, *split_profile_inputs(g))
+            key = fingerprint(*inputs, *split_profile_inputs(g), *last_host)
     if not write_tables and derive_compute:
         cskey = fingerprint(key, ('files', [Path(__file__)])) if key else None
         if cskey and reused(cskf, cskey) is not None:
             promote(derive_compute, 'compute')
-            key = fingerprint(*inputs, *split_profile_inputs(g))
+            key = fingerprint(*inputs, *split_profile_inputs(g), *last_host)
     have_tables = all(g.table(n).is_file() for n in names) if write_tables else True
     have_pairs = all(side_table(g, pkg, n).is_file() for n in SPLIT_SIDE_TABLES)   # a split from before geo_pairs.tsv runs again once
     if key and pkg.is_dir() and have_tables and have_pairs and (note := reused(kf, key)) is not None:
         pkg_key = package_key(pkg)
         if reused(outputkf, split_output_key(pkg, g, pkg_key)) is not None:
             PROG.end(f'{note}, reused (inputs unchanged)'); return pkg_key
+    use_host()
     PROG.set(step='splitting')
     tmp = pkg.with_name(pkg.name + '.partial'); rmtree(tmp); (tmp / 'tables').mkdir(parents=True)
     def counted(ln):   # shader_split.py's 'progress: <done>/<total>'
@@ -3688,7 +3688,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     note = (f'{int(m.group(1)):,} shaders' if m else '') + (f', {bad.group(1)} file(s) unreadable' if bad else '')
     pkg_key = None
     if key:   # an own profile's tables are outputs too; the next split checks the profile after they were written
-        key = fingerprint(*inputs, *split_profile_inputs(g))
+        key = fingerprint(*inputs, *split_profile_inputs(g), *(host if bad else []))
         pkg_key = package_key(pkg)
         outputkf.write_text(split_output_key(pkg, g, pkg_key) + '\n')
         kf.write_text(f'{key}\n{note}\n')
@@ -3831,12 +3831,12 @@ def prune_shader_cache(sh, chain):
 def shader_profile_key(py, repo, env, g):
     """The profile's part of the shader step's key: the game and the digest of its shader inputs (dmsh_chain.py --inputs: the shader tables, geo_mesh.tsv, geo_pairs.tsv, bf_want.tsv and the
     nvn_* / shader_* keys), which the libraries' stamp records and every per-shader cache key already assumes are all a shader build reads of the profile. Hashing every profile file
-    instead restored every library from the cache and rewrote the image after an edit of the game's note or prewarm list. Without the digest: every file, as before"""
+    instead restored every library from the cache and rewrote the image after an edit of the game's note or prewarm list. Without the digest: every file and the loader"""
     r = subprocess.run([str(py), str(repo / 'dm/gfx/tools/dmsh_chain.py'), '--inputs'], env=env, capture_output=True, text=True)
     words = r.stdout.split() if r.returncode == 0 else []
     if words: return ('shader inputs', g.id, words[-1])
     say(f'[RED] dmsh_chain.py --inputs gave no digest ({(r.stderr.strip().splitlines() or ["exit code " + str(r.returncode)])[-1]}): the shader step is keyed on every profile file, so any profile edit rebuilds it')
-    return ('files', profile_files(g))
+    return ('files', profile_files(g) + [repo / PROFILE_LOADER])
 
 
 def stale_shaders(py, repo, env, lib_dirs, chain, g):
@@ -5364,7 +5364,7 @@ def _main(args, cleanup):
             return g
         derive_dlc = (lambda: derive_shader_tables('the optional shader content differs from the registered tables (DLC, mods or gameplay captures)')) if not write_tables else None
         derive_compute = (lambda: derive_shader_tables('the reader decoded additional compute kernels from this registered build')) if not write_tables else None
-        pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables,
+        pkey = split_shaders(py, repo, [split_romfs if v == pkg_ver else rfs.source(dirs[v]) for v in sv], [dirs[v] / 'ExeFS/main' for v in sv], sh / 'pkg', env, logs, g, own, oodle, dlc_roms, derive_dlc, derive_compute, glslc_play=play, write_tables=write_tables, modules=patched,
                              mods=exefs_patch.split_dirs(overlay_spec))
         if observed_glslc is not None: check_glslc_coverage(observed_glslc, g)
         seen = seen_keys(g, sh, seen_logs(work, app), seen_lists(work, app)) if seen_shaders else None
