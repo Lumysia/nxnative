@@ -40,7 +40,7 @@ static inline int pr_read(pr_cursor *c, pr_value *v, int depth) {
         unsigned bytes = 1u << (t & 3);
         if (!pr_be(c, bytes, &v->u)) return 0;
         v->kind = 'i';
-        if (t >= 0xd0) { unsigned s = 64 - 8 * bytes; int64_t x = (int64_t)(v->u << s) >> s; v->u = (uint64_t)x; v->n = x < 0; }
+        if (t >= 0xd0) { int64_t x = bytes == 1 ? (int8_t)v->u : bytes == 2 ? (int16_t)v->u : bytes == 4 ? (int32_t)v->u : (int64_t)v->u; v->u = (uint64_t)x; v->n = x < 0; }
         return 1;
     }
     if (t == 0xc0) return 1;
