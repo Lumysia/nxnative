@@ -139,6 +139,7 @@ DM_KEYMAP	player	Mac keyboard: `<name>=<key code>,…` puts a button (`A` … `D
 DM_KEYS	diagnostic	Scripted input: `<seconds or f<frame>>:<key>[+key][~hold or ~f<frames>][*count/interval],…` presses buttons, sticks, touches and `Shake` at those times; `=@<file>` reads the steps from the file
 DM_LANG	player	Game language as a language code (default `en-US`; the iOS app sets the one the IPA was packed with)
 DM_LAN_PEERS	player	Comma, semicolon or space separated IPv4 addresses of other players on this Wi-Fi or Ethernet. The launchers save this as `launcher.DM_LAN_PEERS`. Ignored unless `DM_NETWORK=lan`. Addresses outside the local subnet are ignored
+DM_LAN_TUNNELS	switch	Private ranges of the player's own VPN whose peers count as LAN, comma separated (`100.64.0.0/10` for Tailscale). Set by a front end that lets friends join by address over a VPN; `DM_NETWORK=lan` otherwise leaves tunnels out. Unicast only, public ranges are refused (`fork_net_tunnels.h`)
 DM_LAUNCHER	switch	`0` skips the iOS settings screen or the Mac settings window and starts the game at once, with the saved choices (on the Mac also `--no-launcher`)
 DM_LAUNCH_PARAM	path	File whose bytes `oe::TryPopLaunchParameter` returns once; `oe::ExecuteProgram` sets it for the program it starts; a relaunch removes it
 DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
