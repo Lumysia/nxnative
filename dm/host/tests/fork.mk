@@ -1,6 +1,6 @@
 # The fork's own host tests, and what its changes add to the dependencies of upstream's. Makefile includes this file last
 # A test here is t_<name>.c with a build rule below; its name in FORK_TESTS makes `make run` run it, and `make run-<name>` runs it alone
-FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid end_sweep launch_screen localplay memscan net_sv net_sv_lan nettrace online save_store_end save_sync_users vlan vlan_net
+FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid end_sweep launch_screen localplay memscan net_sv net_sv_lan net_tunnels nettrace online save_store_end save_sync_users vlan vlan_net
 run: $(FORK_TESTS:%=run-%)
 .PHONY: $(FORK_TESTS:%=run-%)
 $(filter-out run-net_sv_lan,$(FORK_TESTS:%=run-%)): run-%: $(B)/t_%
@@ -43,6 +43,8 @@ $(B)/t_memscan: t_memscan.c ../hle_memscan.c ../hle_control.c $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_memscan.c
 $(B)/t_net_sv: t_net_sv.c ../hle_net_sv.c ../ssl_backend.h ../online.h $(NET_SRC) $(FORK_SF) | $(B)
 	$(FORK_ASAN) -o $@ t_net_sv.c ../hle_net_backend.c ../hle_net_resolve.c
+$(B)/t_net_tunnels: t_net_tunnels.c ../fork_net_tunnels.h | $(B)
+	$(FORK_ASAN) -o $@ t_net_tunnels.c
 $(B)/t_nettrace: t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../localplay.h ../hle_bigstack.c $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_nettrace.c ../hle_nettrace.c ../hle_localplay.c ../hle_bigstack.c
 $(B)/t_online: t_online.c ../hle_online.c ../online.h ../net_socket.h $(FORK_HLE) | $(B)

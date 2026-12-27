@@ -12,6 +12,7 @@
 #include "hle_net.h"
 #include "net_socket.h"
 #include "net_vlan.h"
+#include "fork_net_tunnels.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -229,8 +230,8 @@ static unsigned net_peer_interface_scan(uint32_t addr) {
 static unsigned net_peer_interface(uint32_t addr) {
     if (net_loopback(addr)) return net_lo0();
     const dm_lan_hooks_t *h = net_lan_hooks();
-    if (h && h->peer_interface) return h->peer_interface(addr);
-    return net_peer_interface_scan(addr);
+    unsigned index = h && h->peer_interface ? h->peer_interface(addr) : net_peer_interface_scan(addr);
+    return index ? index : net_tunnel_interface(addr);
 }
 static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
     const dm_lan_hooks_t *h = net_lan_hooks();
