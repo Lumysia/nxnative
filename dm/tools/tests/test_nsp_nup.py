@@ -575,8 +575,15 @@ class SplitContainers(Base):
         base = self.nup('base.nup', (0, TID, 0, version(), META))
         other = self.nup('other.nup', (0, TID + 0x100000, 0, version(tid=TID + 0x100000), b''))
         one, two = (self.nup(f'{i}.nup', (1, TID, VER, version(), b'')) for i in (1, 2))
-        for paths, error in (([base, other], 'different applications.*one game per folder'), ([base, one, two], 'two updates of version'), ([base, base], '2 base packages')):
-            with self.subTest(error=error), self.assertRaisesRegex(nsp.BuildError, error): nsp.scan_nup(paths)
+        opened = []
+        real_game = pack_nup.Game
+        def track(*paths):
+            g = real_game(*paths); opened.append(g); return g
+        with mock.patch.object(pack_nup, 'Game', side_effect=track):
+            for paths, error in (([base, other], 'different applications.*one game per folder'), ([base, one, two], 'two updates of version'), ([base, base], '2 base packages')):
+                with self.subTest(error=error), self.assertRaisesRegex(nsp.BuildError, error): nsp.scan_nup(paths)
+            with self.assertRaisesRegex(nsp.BuildError, 'no game'): nsp.scan_nup([base], want=TID + 0x100000)
+        self.assertTrue(all(n.mm.closed for g in opened for n in g.nups))
 
     def test_update_of_changed_files_is_laid_over_the_version_below(self):
         base = (0, TID, 0, self.tree(b'c0', self.BASE), META)
@@ -609,14 +616,43 @@ class SplitContainers(Base):
 
     def test_changed_files_without_the_version_below_are_refused(self):
         update = self.nup('update.nup', (1, TID, VER, self.tree(b'c1', {'dir/changed': b'v1'}, REMOVED=b''), b''))
-        with self.assertRaisesRegex(pack_nup.Error, 'only what changed since the version below it: add the NUP'): self.packed([update], VER)
+        with self.assertRaisesRegex(pack_nup.Error, 'no base game: add the NUP'): self.packed([update], VER)
+        with_empty_base = self.nup('empty_base.nup', (0, 0, 0, {}, META), (1, TID, VER, self.tree(b'c1', {'dir/changed': b'v1'}, REMOVED=b''), b''))
+        with self.assertRaisesRegex(pack_nup.Error, 'only what changed since the version below it: add the NUP'): self.packed([with_empty_base], VER)
 
-    def test_update_without_a_list_is_told_by_its_file_count(self):
+    def test_changed_files_over_standalone_update(self):
+        standalone = self.nup('standalone.nup', (1, TID, VER, self.tree(b'c1', self.BASE), META))
+        diff = self.nup('diff.nup', (0, TID, 2 * VER, self.tree(b'c2', {'dir/changed': b'v2'}, CHANGED=b'dir/changed\r\n', REMOVED=b'\xef\xbb\xbfdir/gone\r\n./old/gone\r\n'), b''), flags=0)
+        got, main = self.packed([diff, standalone], 2 * VER)
+        want = {k: v for k, v in self.BASE.items() if k not in ('dir/gone', 'old/gone')} | {'dir/changed': b'v2'}
+        self.assertEqual(({p.lstrip('/'): b for p, b in got.items()}, main), (want, b'c2'))
+
+    def test_complete_update_without_lists_replaces_base_even_when_smaller(self):
         base = self.nup('base.nup', (0, TID, 0, self.tree(b'c0', self.BASE), META))
-        for changed, whole in (({'dir/changed': b'v1', 'x': b'x'}, False), ({'dir/changed': b'v1', 'x': b'x', 'y': b'y'}, True)):   # 2 and 3 files over 5
-            with self.subTest(whole=whole):
-                got, _ = self.packed([base, self.nup('update.nup', (1, TID, VER, self.tree(b'c1', changed), b''))], VER)
-                self.assertEqual({p.lstrip('/'): b for p, b in got.items()}, changed if whole else {**self.BASE, **changed})
+        smaller = self.nup('update.nup', (1, TID, VER, self.tree(b'c1', {'consolidated.pak': b'all'}), b''))
+        got, _ = self.packed([base, smaller], VER)
+        self.assertEqual({p.lstrip('/'): b for p, b in got.items()}, {'consolidated.pak': b'all'})
+
+    def test_non_base_package_with_change_list_stays_its_own_kind(self):
+        base = self.nup('base.nup', (0, TID, 0, self.tree(b'c0', self.BASE), META))
+        addon = self.nup('dlc.nup', (2, TID + 0x1001, VER, {'romfs': {'dlcfile': b'dlc'}, 'CHANGED-FILES.txt': b'dlcfile\n'}, b''))
+        with pack_nup.Game(base, addon) as n:
+            _, _, vers, dlc = pack_nup.scan(n)
+            self.assertEqual((sorted(vers), sorted(dlc)), ([], [TID + 0x1001]))
+
+    def test_partial_updates_without_romfs_do_not_collide_in_reuse_digest(self):
+        merged = self.nup('all.nup',
+                          (0, TID, 0, self.tree(b'c0', self.BASE), META),
+                          (1, TID, VER, self.tree(b'c1', None, REMOVED=b'dir/gone\n'), b''),
+                          (1, TID, 2 * VER, self.tree(b'c2', None, REMOVED=b'old/gone\n'), b''))
+        img = self.dir / 'reused.img'
+        with pack_nup.Game(merged) as n:
+            _, base, vers, _ = pack_nup.scan(n)
+            self.assertEqual(pack_nup.pack([base, vers[VER]], img, say=lambda s: None), 'packed')
+            self.assertEqual(pack_nup.pack([base, vers[2 * VER]], img, say=lambda s: None), 'packed')
+            names = {p.lstrip('/') for p, (isdir, _, _) in romfs_image.read_index(img).items() if not isdir}
+            self.assertIn('dir/gone', names)
+            self.assertNotIn('old/gone', names)
 
 
 class ImageReuse(Base):

@@ -218,7 +218,7 @@ class Nup:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
             if k.romfs == NO_DIR and k.exefs != NO_DIR:
                 k.romfs = self._program_romfs(k)
-            if k.version and k.lists_changes: k.kind = UPDATE   # nupmngr writes a package's place in the file as its kind: an update in a file of its own says base
+            if k.kind == BASE and k.version and k.lists_changes: k.kind = UPDATE   # nupmngr writes a package's place in the file as its kind: an update in a file of its own says base
 
     def _program_romfs(self, k):
         """Some packers index ExeFS but omit the RomFS index for program/<index>/romfs."""
@@ -265,9 +265,6 @@ class Nup:
 
     def tree_bytes(self, d):   # the uncompressed size of everything under folder d
         return sum(self.files[i][1] if not isdir else self.tree_bytes(i) for _, isdir, i in self.children(d))
-
-    def tree_files(self, d):   # how many files are under folder d
-        return sum(self.tree_files(i) if isdir else 1 for _, isdir, i in self.children(d))
 
     READ_CHUNK = 4 << 20
     DECODE_CHUNK = 1 << 20
@@ -433,7 +430,8 @@ def scan(n, program=None):
     pack_version packs beside this one's)"""
     bases = [k for k in n.packages if k.kind == BASE]
     updates = [k for k in n.packages if k.kind == UPDATE]
-    if not bases and (not updates or any(not k.flags & STANDALONE for k in updates)):
+    whole_updates = [k for k in updates if not k.lists_changes]
+    if not bases and (not whole_updates or any(not k.flags & STANDALONE for k in whole_updates)):
         raise Error(f'{n.path}: no base game: add the NUP with the base game, or use updates marked standalone_update with complete exefs/ and romfs/')
     real = [k for k in bases if k.nup.tree_bytes(k.root)]   # a base record with no files is no base game
     # With no base the game is identified from the code actually present; each selected version is checked by pack_version.
@@ -463,7 +461,7 @@ def scan(n, program=None):
             vers[k.version] = k
         under = own_bases[0] if own_bases else None
         for _, k in sorted(vers.items()):
-            k.partial, k.under = holds_changes(k, under), under
+            k.partial, k.under = k.lists_changes, under
             if k.partial or k.romfs != NO_DIR: under = k
         layout[pid & 0xFFF] = (pid, own_bases[0] if own_bases else None, vers)
     multi_program = len(layout) > 1 and all((pid & ~0xFFF) == owner[pid] for pid in progs)
@@ -509,7 +507,15 @@ def sibling_package(n, idx):   # (newest package, base package or None) of sibli
 
 
 def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'
-    return sum(c.files[i][1] for ks in (romfs_of(k, base), *sibling_romfs(n, k).values()) for _, (c, i) in files(tree(ks)))
+    def size(ks):
+        if len(ks) == 1 and not ks[0].partial: return ks[0].nup.tree_bytes(ks[0].romfs)
+        total, todo = 0, [tree(ks)]
+        for d in todo:
+            for v in d.values():
+                if isinstance(v, dict): todo.append(v)
+                else: total += v[0].files[v[1]][1]
+        return total
+    return size(romfs_of(k, base)) + sum(size(ks) for ks in sibling_romfs(n, k).values())
 
 
 def exefs(k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
@@ -602,7 +608,8 @@ def pack(ks, img, say=print, step=lambda s: None):
     from another packer, but the image checks against the containers' hashes: its stamp is renewed) or 'packed'. step(name): the step it is in, for a progress line"""
     img.parent.mkdir(parents=True, exist_ok=True)
     dst = os.fspath(img)
-    digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes() + b''.join(k.nup.toc_sha + struct.pack('<I', k.romfs) for k in ks)).hexdigest()   # the TOC hash covers every name and file hash
+    digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes()
+                            + b''.join(k.nup.toc_sha + struct.pack('<IIB', k.root, k.romfs, k.partial) for k in ks)).hexdigest()   # the TOC hash covers every name and file hash
     if romfs_image.reusable(dst, digest): return 'kept'
     ents, name = entries(ks), ' over '.join(k.name for k in reversed(ks))
     if img.is_file():   # a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
@@ -665,18 +672,11 @@ def control(k, out, fallback=None, base=None, *, say=print):
         else: (out / name).unlink(missing_ok=True)
 
 
-def holds_changes(k, under):
-    """Whether update k's RomFS holds only what changed since under, the version below it: a list of the changed or removed files is beside it, or, in a dump without one, it has fewer than half
-    as many files as under. A whole RomFS came within 3 % of its base's count (Donkey Kong Bananza: 77,342 over 75,238), one of changes far from it (Ocarina of Time: 2,280 over 185,994)"""
-    if k.lists_changes: return True
-    while under is not None and under.partial: under = under.under
-    if under is None or NO_DIR in (k.romfs, under.romfs): return False
-    return 2 * k.nup.tree_files(k.romfs) < under.nup.tree_files(under.romfs)
-
-
 def removed_files(k):   # the RomFS paths, each a list of names, that the REMOVED-FILES.txt of an update says are gone since the version below it
     i = k.nup.child(k.root, REMOVED_FILES)
-    return [path for line in k.nup.read(i).splitlines() if (path := [x for x in line.strip().replace(b'\\', b'/').split(b'/') if x])] if i is not None else []
+    if i is None: return []
+    return [path for line in k.nup.read(i).removeprefix(b'\xef\xbb\xbf').splitlines()
+            if (path := [x for x in line.strip().replace(b'\\', b'/').split(b'/') if x and x != b'.'])]
 
 
 def romfs_of(k, base):
