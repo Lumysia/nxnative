@@ -26,7 +26,7 @@ static int unfair_free(os_unfair_lock *l) { if (!os_unfair_lock_trylock(l)) retu
 static int g_end_locks_free;   // gfx_release found none of the graphics locks held: the release steps after it may take them
 static void gfx_release(void) { @autoreleasepool {
     // A thread suspended in a syscall may hold one of these for good: leave everything as it is then (the pages stay mapped) rather than wait for a lock that is never given back.
-    if (!unfair_free(&g_mu) || !unfair_free(&g_smu) || !unfair_free(&g_res_mu) || !mu_free(&g_deferred_mu) || !unfair_free(&g_rmu) || !unfair_free(&g_big_retire_lk)) { MLOG("the end: a graphics lock is held by a suspended thread; the Metal buffers over guest memory stay"); return; }
+    if (!unfair_free(&g_mu) || !unfair_free(&g_smu) || !unfair_free(&g_res_mu) || !mu_free(&g_deferred_mu) || !unfair_free(&g_rmu) || !unfair_free(&g_big_retire_lk) || !unfair_free(&g_gsb_tmp_mu)) { MLOG("the end: a graphics lock is held by a suspended thread; the Metal buffers over guest memory stay"); return; }
     g_end_locks_free = 1;
     NSMutableArray<id<MTLBuffer>> *bufs = [NSMutableArray array];
     os_unfair_lock_lock(&g_mu);
@@ -36,6 +36,7 @@ static void gfx_release(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_big_retire_lk); for (id<MTLBuffer> b in g_big_retire) [bufs addObject:b]; os_unfair_lock_unlock(&g_big_retire_lk);
     big_drop_chunk_textures(bufs, 0);   // the textures, views and sharing-table entries standing on them (the routine that a promoted pool uses for its old chunks)
     pthread_mutex_lock(&g_deferred_mu); [g_deferred removeAllObjects]; pthread_mutex_unlock(&g_deferred_mu);   // retired objects waiting for a fence that no submission makes
+    os_unfair_lock_lock(&g_gsb_tmp_mu); for (int i = 0; i < g_gsb_tmp_n; i++) CFRelease(g_gsb_tmp[i].buf); free(g_gsb_tmp); g_gsb_tmp = NULL; g_gsb_tmp_n = g_gsb_tmp_cap = 0; os_unfair_lock_unlock(&g_gsb_tmp_mu);   // the GPU's write buffers over texture memory
     os_unfair_lock_lock(&g_mu);
     NSUInteger nb = bufs.count; int np = g_npool;
     for (int i = 0; i < g_npool; i++) g_pools[i].buf = nil;
@@ -59,9 +60,11 @@ static void gfx_purge(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_res_mu);
     NSMutableArray *all = [NSMutableArray arrayWithArray:g_res_objects.allObjects ?: @[]];
     if (g_res) [all addObjectsFromArray:g_res.allAllocations];
+    [all addObjectsFromArray:g_tmp_res_objects.allObjects ?: @[]];
+    if (g_tmp_res) [all addObjectsFromArray:g_tmp_res.allAllocations];
     if (g_snap_res) [all addObjectsFromArray:g_snap_res.allAllocations];
-    [g_res_objects removeAllObjects];
-    g_res = nil; g_snap_res = nil; atomic_store(&g_res_alloc_bytes, 0);
+    [g_res_objects removeAllObjects]; [g_tmp_res_objects removeAllObjects];
+    g_res = nil; g_tmp_res = nil; g_snap_res = nil; atomic_store(&g_res_alloc_bytes, 0); atomic_store(&g_tmp_res_alloc_bytes, 0);
     os_unfair_lock_unlock(&g_res_mu);
     uint64_t bytes = 0; unsigned n = 0; NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     for (id o in all) {
@@ -95,7 +98,9 @@ static void gfx_drop_programs(void) { @autoreleasepool {
     // The pipeline archive's current period: its serializer holds what every pipeline captured since the last write compiled to (the period stays: its group may still be entered)
     if (os_unfair_lock_trylock(&g_ep_lock)) { if (g_ep) g_ep->ser = nil; os_unfair_lock_unlock(&g_ep_lock); }
     // The tables read from files: the shader map and its side tables, the libraries of DM_PROGRAMS, and the lines of the pipeline lists already recorded (pso_user_record)
-    g_shmap = nil; g_shlib = nil; g_up_keys = nil; g_cb_ext = nil; g_c1_full = nil; g_sib_libs = nil; g_pso_user_seen = nil;
+    g_shmap = nil; g_shlib = nil; g_up_keys = nil; g_cb_ext = nil; g_c1_full = nil; g_sib_libs = nil; pso_seen_reset();
+    g_shmap_tbl_owner = nil; free(g_shmap_tbl); g_shmap_tbl = NULL; g_shmap_tbl_cap = g_shmap_tbl_n = 0; free(g_shmap_arena); g_shmap_arena = NULL; g_shmap_arena_len = g_shmap_arena_cap = 0;
+    if (os_unfair_lock_trylock(&g_c1_lock)) { free(g_c1_dedup); g_c1_dedup = NULL; g_c1_dedup_cap = g_c1_dedup_n = 0; os_unfair_lock_unlock(&g_c1_lock); }
     gfx_drop_commands();
     MLOG("the end: %u pipelines and %u shaders let go, and the command memory", n, ns);
 } }
