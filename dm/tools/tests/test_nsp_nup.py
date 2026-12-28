@@ -749,6 +749,14 @@ class ImageReuse(Base):
             self.assertEqual(nsp.extract_nup(ex, version, versions[VER], base, app, n), dst)
         self.assertIn('reused (image checked)', progress.end.call_args.args[0])
 
+    def test_unpack_steps_keep_the_unit_and_total(self):
+        n = self.open()
+        app, base, versions, _ = pack_nup.scan(n)
+        total = pack_nup.romfs_bytes(n, versions[VER], base)
+        with mock.patch.object(nsp, 'PROG') as progress:
+            nsp.extract_nup(self.dir / 'extract', f'v{VER}', versions[VER], base, app, n)
+        self.assertEqual(progress.set.call_args_list, [mock.call(step='unpacking', unit='B', total=total, est=True)])
+
 
 class Pack(Base):
     def test_package_root_control_supplies_scan_ids_and_extracted_version(self):
