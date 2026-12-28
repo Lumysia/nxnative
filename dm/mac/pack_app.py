@@ -714,14 +714,14 @@ def pack(a):
         try:
             # The large inputs as the keys took them, each with the SHA-256 of its bytes where one is known (as_packed): the app's copy's for a clone (the RomFS image, the pipeline
             # archive's files), the library image's read above, or kept from the last record when its bundle was cloned
-            sealed, sources = seals(out), {}
+            sealed, taken = seals(out), {}
             def note(path, row, sha):
-                if sha: sources[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
+                if sha: taken[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
             bundled = lambda name, rel: sealed.get(str(data_bundle(Path('Contents'), name) / 'Contents/Resources' / rel))
             if romfs.is_file(): note(romfs, [str(romfs), *romfs_rows[0][1:]], bundled('GameData', rtop))
             for f in pso: note(f, [str(f), *took[str(f)]], bundled('PipelineArchive', f'pso/{f.name}'))
             if image: note(image, [str(image), *took[str(image)]], read.get(str(image)) or (last.get(str(image)) or {}).get('sha256'))
-            write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': sources})
+            write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': taken})
         except BaseException:
             if had_old: replace_app(tmp, out)
             else: out.rename(tmp)
