@@ -1,5 +1,8 @@
 // What the fork adds to dm.h, which includes this file last
 #pragma once
+// What the game profile's pad_layout (0 simple, 1 full, 2 touch) says for the touch settings (settings.tsv DM_TOUCH_TAP, DM_TOUCH_RIGHT_STICK), as game.py header_one
+#define DM_GAME_PAD_TAP (DM_GAME_PAD_LAYOUT == 2)
+#define DM_GAME_PAD_RIGHT_STICK (DM_GAME_PAD_LAYOUT == 1)
 uint32_t hle_new_bound_event(void *key);   // hle_thread.c: a new kernel event's read end; its write end is bound to key, which the calls here then take as a SystemEvent
 void hle_drop_bound_event(void *key);       // Close that write end (the read end stays its owner's)
 void hle_close_event_handle(uint32_t h);   // hle_thread.c: close an end of an event a host service holds, as svcCloseHandle does

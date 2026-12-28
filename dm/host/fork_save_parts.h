@@ -70,6 +70,18 @@ static int undo_pending(const char *save, const char *title, int nfolders) {
     return 0;
 }
 
+// <save>.sync's `file` line, the cloud file's name: all that this fork's engines before 2026-12-28 and a front end that marks a save as synced (Potoo) write beside the hash,
+// and what those engines read. It stands for the cloud, title and user lines where a record has none of them, or every save would count as never synced once
+static const char *file_name(const char *cloud) { const char *s = strrchr(cloud, '/'); return s ? s + 1 : cloud; }
+static int base_by_file_name(const char *save, const char *cloud) {
+    char p[PATH_MAX], ln[128]; int same = 0;
+    if (snprintf(p, sizeof p, "%s.sync", save) >= (int)sizeof p) return 0;
+    FILE *f = fopen(p, "r"); if (!f) return 0;
+    while (!same && fgets(ln, sizeof ln, f)) { ln[strcspn(ln, "\n")] = 0; same = !strncmp(ln, "file\t", 5) && !strcmp(ln + 5, file_name(cloud)); }
+    fclose(f);
+    return same;
+}
+
 // DM_SAVE_SYNC_ONE_USER=1, with the files named by slot: only user 1 (user 0 here) and the device save it carries sync, and only in a session user 1 plays: slot numbers
 // name nobody across devices
 static int one_user(void) { const char *e = getenv("DM_SAVE_SYNC_ONE_USER"); return !by_person() && e && !strcmp(e, "1"); }

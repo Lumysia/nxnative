@@ -8,9 +8,9 @@
 //   user does not sync). "device" (any case) is no stem, and a stem given to two users syncs neither. The device save syncs on its own as device.dmsync, never in a person's file,
 //   and lives in DM_SAVE_device even for a game that mounts no account save. Each part has its own sync state (<part folder>.sync, -backups, .pending, .pull) and store lock.
 // A part is a user (0..7) or the device save (SS_DEVICE); every call that takes a save takes the part's own committed folder (save_sync_part_dir).
-// When: the cloud's copy comes in at the game's first save mount (hle_fs.c, before the work directory is cloned from the committed save); the committed save goes out a few
+// When: the cloud's copy comes in at the game's first save mount (hle_fs.c, before the work directory is cloned from the committed save), or when the game extends its save before that; the committed save goes out a few
 // seconds after a Commit, on a thread of its own (the game never waits), when the iPhone app goes to the background, and from the Mac launcher once the host has exited.
-// Which way: <DM_SAVE>.sync keeps the hash of the save last known to be the same here and in the cloud. Only the cloud's changed: it comes in; only this one changed: it goes out;
+// Which way: <DM_SAVE>.sync keeps the hash of the save last known to be the same here and in the cloud, bound to the canonical cloud file path, title ID, and user slot (history missing or not matching those is treated as unverified). Only the cloud's changed: it comes in; only this one changed: it goes out;
 // both changed (played on both without syncing in between, or the first sync of a device that has a save of its own): the start decides. A front end that asks the
 // player (the Mac and iPhone launchers, from save_sync_report below) sets DM_SAVE_SYNC_CHOICE (save_sync.c, read_choice): with no choice, neither replaces the other, the game plays on with this device's and nothing is sent;
 // with one, the chosen save wins. Without DM_SAVE_SYNC_CHOICE the newer one wins. Only the start decides: a send replaces a cloud save only when it is no save, the
@@ -89,9 +89,13 @@ void save_store_release(uint64_t token);
 // Give back every lock this process holds, persistent ones included (macOS). A hand-over by execve calls it first: XNU gives the new image its own descriptor table and closes
 // the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
 void save_store_release_all(void);
+// 1 once this process's save mount has evaluated a one-shot DM_SAVE_SYNC_CHOICE (cloud:<hash>, local:<hash>, local:none) for the preselected user:
+// hle_oe.c replaces DM_SAVE_SYNC_CHOICE with "ask" across execve so a restarted program never replays a consumed choice (while keeping "offline" and unused choices intact).
+int save_sync_choice_used(void);
+int save_sync_device_choice_used(void);   // the same for the device save's DM_SAVE_SYNC_DEVICE_CHOICE
 
-const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
-// The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
+const char *dm_save_title(void);          // the application title ID the cloud file is named after (hle_fs.c: program 0's ID for multi-program apps, else DM_GAME_ID): shared by the host and iPhone launcher
+// The game's first save mount, or its ExtendSaveData before that (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
 // cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender.
 // 0 (SS_LOCK_OK): the save may be mounted (whether or not the cloud's came in);
 // 1 (SS_LOCK_BUSY): another process owns the save store (not mounted, not latched);

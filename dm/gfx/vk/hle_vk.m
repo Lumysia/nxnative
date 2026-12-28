@@ -31,7 +31,7 @@
 #include <time.h>
 
 int mtl_fps_target(void);   // nvn_mtl.m: 60, or 30 when the frame rate is halved
-int mtl_link_active(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, and the wait for its ticks
+int mtl_link_active(void); int mtl_link_silent(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, whether it has been silent for STALL_NS, and the wait for its ticks
 void dm_vi_layer_crop(int c[4]);   // hle_vi.c: x, y, w, h the game last cropped its layer to (all 0 = none)
 
 #define VLOG(...) LOG("[vk] " __VA_ARGS__)
@@ -641,8 +641,8 @@ typedef struct { VkFormat fmt; VkAttachmentLoadOp load, sload; VkAttachmentStore
 struct VkRenderPass_T { uint32_t natt, ncol; ratt att[16]; int col[8], res[8], depth; };
 struct VkFramebuffer_T { uint32_t n, w, h, layers; VkImageView v[16]; };
 // Each stage's argument buffer is encoded from one set; keep its resources alive and resident once per encoder.
-typedef struct { uint8_t slot, set; __strong id<MTLArgumentEncoder> enc; VkDescriptorSet s; uint64_t gen, enc_id; __strong id<MTLBuffer> buf; __strong NSArray *keep;
-                 __unsafe_unretained id<MTLResource> *ro, *rw; uint32_t nro, nrw; } abuf_t;
+typedef struct { uint8_t slot, set; __strong id<MTLArgumentEncoder> enc; VkDescriptorSet s; uint64_t gen, enc_id, buf_serial; __strong id<MTLBuffer> buf; NSUInteger buf_off; __strong NSArray *keep;
+                 __unsafe_unretained id<MTLResource> *ro, *rw; uint32_t nro, nrw, ro_cap, rw_cap; } abuf_t;
 // VK_EXT_extended_dynamic_state: all twelve dynamic states of the extension, applied directly on Metal without pipeline-state variants
 enum {
     EDS_CULL     = 1u << 0,
@@ -702,7 +702,10 @@ static int ab_init(VkPipeline p, int st, id<MTLFunction> fn, const shinfo *si) {
 }
 static void ab_free(VkPipeline p) {
     for (int st = 0; st < ST_COUNT; st++)
-        for (int k = 0; k < 2; k++) { abuf_t *a = &p->ab[st][k]; a->enc = nil; a->buf = nil; a->keep = nil; free(a->ro); free(a->rw); a->ro = a->rw = NULL; }
+        for (int k = 0; k < 2; k++) {
+            abuf_t *a = &p->ab[st][k]; a->enc = nil; a->buf = nil; a->keep = nil;
+            free(a->ro); free(a->rw); a->ro = a->rw = NULL; a->ro_cap = a->rw_cap = a->nro = a->nrw = 0; a->buf_off = 0; a->buf_serial = 0;
+        }
 }
 static int argbuf_ok(const shinfo *si) {
     if (!si) return 1;
@@ -2569,7 +2572,42 @@ typedef struct {
     int dtest, dwrite, db_en, stest; MTLCompareFunction dcmp; VkStencilOpState sop[2];
     int have_cull, have_wind, have_prim, have_dtest, have_dwrite, have_dcmp, have_db_en, have_stest, have_sop[2], eds_dirty;
     uint64_t enc_id;   // the render or compute encoder's number (g_enc_id), for argument-buffer residency
+    // Per-encoder dirty tracking so unchanged state/VBs/descriptors/push-constants are not re-bound on every draw
+    uint32_t vb_dirty, res_dirty, pc_dirty;
+    int enc_cull, enc_wind, enc_fill, enc_clip;
 } rs_t;
+static inline void re_state_reset(rs_t *s) {
+    s->applied = NULL; s->cur_dss = nil; s->vp_dirty = s->sc_dirty = 1; s->db_live = 0;
+    s->vb_dirty = 0x3fffu; s->res_dirty = ~0u; s->pc_dirty = ~0u;
+    s->enc_cull = s->enc_wind = s->enc_fill = s->enc_clip = -1;
+}
+// Reusable ring of shared staging slabs for transient push-descriptor argument buffers and small buffer updates (under g_qmu).
+enum { VK_ARENA_N = 64, VK_ARENA_SLAB = 256u << 10 };
+static struct { __strong id<MTLBuffer> buf; size_t used; uint64_t serial; } g_vk_arena[VK_ARENA_N];
+static int g_vk_arena_cur = -1;
+static id<MTLBuffer> vk_arena_alloc(uint64_t serial, size_t n, NSUInteger *off) {
+    size_t align = (n + 255u) & ~(size_t)255u;
+    if (align < 256u) align = 256u;
+    if (g_vk_arena_cur >= 0) {
+        __typeof__(g_vk_arena[0]) *a = &g_vk_arena[g_vk_arena_cur];
+        if (a->buf && a->used + align <= a->buf.length) {
+            *off = a->used; a->used += align; a->serial = serial; return a->buf;
+        }
+    }
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    int k = -1;
+    for (int i = 0; i < VK_ARENA_N; i++) {
+        if (!g_vk_arena[i].buf || g_vk_arena[i].serial <= done) { k = i; break; }
+    }
+    size_t sz = align > VK_ARENA_SLAB ? align : VK_ARENA_SLAB;
+    if (k >= 0 && g_vk_arena[k].buf && g_vk_arena[k].buf.length >= sz) {
+        g_vk_arena[k].used = align; g_vk_arena[k].serial = serial; g_vk_arena_cur = k; *off = 0; return g_vk_arena[k].buf;
+    }
+    id<MTLBuffer> b = [g_dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    if (!b) return nil;
+    if (k >= 0) { g_vk_arena[k].buf = b; g_vk_arena[k].used = align; g_vk_arena[k].serial = serial; g_vk_arena_cur = k; }
+    *off = 0; return b;
+}
 static uint64_t g_enc_id;   // under g_qmu: numbers the render and compute encoders replay creates (rs_t.enc_id)
 static void end_blit(rs_t *s) { if (s->be) { [s->be endEncoding]; s->be = nil; } }
 static void fan_prepare(rs_t *s, const chdr *h);
@@ -2593,11 +2631,13 @@ static int rect_covers_tex(VkRect2D area, id<MTLTexture> t, NSUInteger level) {
            (int64_t)area.offset.x + area.extent.width >= (int64_t)w &&
            (int64_t)area.offset.y + area.extent.height >= (int64_t)h;
 }
-static void end_rp(rs_t *s, int final) {   // final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes
+// final: the pass's own store actions; otherwise everything is stored, to be loaded again when the pass resumes, and resolved: with no draw after the interruption no
+// other encoder is opened, so this one is the pass's last
+static void end_rp(rs_t *s, int final) {
     MTLRenderPassDescriptor *d = s->rpd;
     if (s->re) {
         for (int i = 0; i < 8; i++) if (d.colorAttachments[i].texture) [s->re setColorStoreAction:final ? s->st_col[i] : keep(s->st_col[i]) atIndex:i];
-        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : MTLStoreActionStore];
+        if (d.depthAttachment.texture) [s->re setDepthStoreAction:final ? s->st_d : keep(s->st_d)];
         if (d.stencilAttachment.texture) [s->re setStencilStoreAction:final ? s->st_s : MTLStoreActionStore];
         [s->re endEncoding]; s->re = nil;
     }
@@ -2666,7 +2706,7 @@ static void load_rp(rs_t *s) {
 static void reopen_rp(rs_t *s) {
     fan_prepare(s, s->cmd);
     s->re = [s->cb renderCommandEncoderWithDescriptor:s->rpd]; s->cut = 0; g_n_resume++; s->enc_id = ++g_enc_id;
-    s->applied = NULL; s->cur_dss = nil; s->vp_dirty = s->sc_dirty = 1; s->db_live = 0;
+    re_state_reset(s);
     occ_start(s);
 }
 static void resume_rp(rs_t *s) { load_rp(s); reopen_rp(s); }
@@ -2751,10 +2791,9 @@ static void begin_rp(rs_t *s, const c_brp *c) {
     }
     fan_prepare(s, (const chdr *)((const uint8_t *)s->cmd + s->cmd->size));
     s->re = [s->cb renderCommandEncoderWithDescriptor:d]; s->enc_id = ++g_enc_id;
-    s->applied = NULL; s->cur_dss = nil; s->db_live = 0;
     // Dynamic viewport and scissor persist across render passes within a command buffer, as in Vulkan; the render target's size stands in only until the game sets them.
     // Resetting them at every pass drew Super Mario Galaxy's handheld UI 1.5x too big: it sets a 1280x720 viewport once and then draws through several passes into its 1920x1080 swapchain
-    s->vp_dirty = s->sc_dirty = 1;
+    re_state_reset(s);
     g_n_pass++;
     occ_start(s);
 }
@@ -2854,8 +2893,7 @@ static void begin_rend(rs_t *s, const c_brend *c) {
     }
     fan_prepare(s, (const chdr *)((const uint8_t *)s->cmd + s->cmd->size));
     s->re = [s->cb renderCommandEncoderWithDescriptor:d]; s->enc_id = ++g_enc_id;
-    s->applied = NULL; s->cur_dss = nil; s->db_live = 0;
-    s->vp_dirty = s->sc_dirty = 1;
+    re_state_reset(s);
     g_n_pass++;
     occ_start(s);
 }
@@ -2936,11 +2974,38 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
     }
 }
-static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
-    a->buf = [g_dev newBufferWithLength:umax(16, (uint32_t)a->enc.encodedLength) options:MTLResourceStorageModeShared];
-    if (!a->buf) { RED1("cannot allocate an argument buffer for shader %s", si->key); return 0; }
-    [a->enc setArgumentBuffer:a->buf offset:0];
-    NSMutableOrderedSet *ro = [NSMutableOrderedSet orderedSet], *rw = [NSMutableOrderedSet orderedSet], *samplers = [NSMutableOrderedSet orderedSet];
+static inline void ab_res_add(__unsafe_unretained id<MTLResource> **arr, uint32_t *n, uint32_t *cap, __unsafe_unretained id<MTLResource> r) {
+    if (!r) return;
+    __unsafe_unretained id<MTLResource> *p = *arr;
+    for (uint32_t i = 0; i < *n; i++) if (p[i] == r) return;
+    if (*n == *cap) {
+        uint32_t nc = *cap ? *cap * 2u : 16u;
+        void *np = realloc(p, nc * sizeof *p);
+        if (!np) die("[vk] out of memory");
+        p = (__unsafe_unretained id<MTLResource> *)np;
+        *arr = p; *cap = nc;
+    }
+    p[(*n)++] = r;
+}
+static int ab_encode_ex(rs_t *s, abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
+    NSUInteger len = umax(16, (uint32_t)a->enc.encodedLength);
+    if (s && !ds->pool) {
+        a->buf = vk_arena_alloc(s->sq->v, len, &a->buf_off);
+        a->buf_serial = s->sq->v;
+    } else {
+        a->buf = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+        a->buf_off = 0;
+        a->buf_serial = 0;
+    }
+    if (!a->buf) {
+        a->s = NULL; a->gen = 0; a->buf_serial = 0; a->nro = a->nrw = 0; a->keep = nil;
+        RED1("cannot allocate an argument buffer for shader %s", si->key); return 0;
+    }
+    [a->enc setArgumentBuffer:a->buf offset:a->buf_off];
+    a->nro = 0; a->nrw = 0;
+    __unsafe_unretained id smp_stack[64];
+    __unsafe_unretained id *smps = smp_stack;
+    uint32_t nsmp = 0, smp_cap = 64;
     const struct VkDescriptorSetLayout_T *L = ds->L;
     for (int i = 0; i < si->nres; i++) {
         const shres *r = &si->res[i]; if (!is_arg(r->kind) || r->slot != a->slot) continue;
@@ -2950,26 +3015,63 @@ static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t g
         for (uint32_t k = 0; k < n; k++) {
             const desc_t *e = &ds->d[lb->base + k]; NSUInteger aid = r->arg_id + k;
             switch (r->kind) {
-                case 'T': [a->enc setTexture:e->tex atIndex:aid]; if (e->tex) [(e->tex.usage & MTLTextureUsageShaderWrite ? rw : ro) addObject:e->tex]; break;
+                case 'T':
+                    [a->enc setTexture:e->tex atIndex:aid];
+                    if (e->tex) {
+                        if (e->tex.usage & MTLTextureUsageShaderWrite) ab_res_add(&a->rw, &a->nrw, &a->rw_cap, e->tex);
+                        else ab_res_add(&a->ro, &a->nro, &a->ro_cap, e->tex);
+                    }
+                    break;
                 case 'S': {
-                    id<MTLSamplerState> state = e->smp ? [e->smp argumentSampler] : nil; if (e->smp && !state) return 0;
-                    [a->enc setSamplerState:state atIndex:aid]; if (e->smp) [samplers addObject:e->smp]; break;
+                    id<MTLSamplerState> state = e->smp ? [e->smp argumentSampler] : nil;
+                    if (e->smp && !state) {
+                        if (smps != smp_stack) free(smps);
+                        a->s = NULL; a->gen = 0; a->buf = nil; a->buf_serial = 0; a->nro = a->nrw = 0; a->keep = nil;
+                        return 0;
+                    }
+                    [a->enc setSamplerState:state atIndex:aid];
+                    if (e->smp) {
+                        int dup = 0;
+                        for (uint32_t j = 0; j < nsmp; j++) if (smps[j] == e->smp) { dup = 1; break; }
+                        if (!dup) {
+                            if (nsmp == smp_cap) {
+                                uint32_t nc = smp_cap * 2u;
+                                __unsafe_unretained id *ns = (__unsafe_unretained id *)malloc(nc * sizeof *ns);
+                                if (!ns) die("[vk] out of memory");
+                                memcpy(ns, smps, nsmp * sizeof *ns);
+                                if (smps != smp_stack) free(smps);
+                                smps = ns; smp_cap = nc;
+                            }
+                            smps[nsmp++] = e->smp;
+                        }
+                    }
+                    break;
                 }
-                default: [a->enc setBuffer:e->buf offset:e->off atIndex:aid]; if (e->buf) [(r->kind == 'B' ? rw : ro) addObject:e->buf]; break;   // U, B: the dynamic offset is added in the shader
+                default:
+                    [a->enc setBuffer:e->buf offset:e->off atIndex:aid];
+                    if (e->buf) {
+                        if (r->kind == 'B') ab_res_add(&a->rw, &a->nrw, &a->rw_cap, e->buf);
+                        else ab_res_add(&a->ro, &a->nro, &a->ro_cap, e->buf);
+                    }
+                    break;   // U, B: the dynamic offset is added in the shader
             }
         }
     }
-    a->keep = [[ro.array arrayByAddingObjectsFromArray:rw.array] arrayByAddingObjectsFromArray:samplers.array];
-    a->nro = (uint32_t)ro.count; a->nrw = (uint32_t)rw.count;
-    __unsafe_unretained id<MTLResource> *ro_ptr = (__unsafe_unretained id<MTLResource> *)realloc(a->ro, umax(1, a->nro) * sizeof *a->ro);
-    if (!ro_ptr) die("[vk] out of memory");
-    a->ro = ro_ptr;
-    __unsafe_unretained id<MTLResource> *rw_ptr = (__unsafe_unretained id<MTLResource> *)realloc(a->rw, umax(1, a->nrw) * sizeof *a->rw);
-    if (!rw_ptr) die("[vk] out of memory");
-    a->rw = rw_ptr;
-    for (uint32_t i = 0; i < a->nro; i++) a->ro[i] = ro[i];
-    for (uint32_t i = 0; i < a->nrw; i++) a->rw[i] = rw[i];
+    uint32_t total = a->nro + a->nrw + nsmp;
+    if (total) {
+        NSMutableArray *keep = [NSMutableArray arrayWithCapacity:total];
+        for (uint32_t i = 0; i < a->nro; i++) [keep addObject:a->ro[i]];
+        for (uint32_t i = 0; i < a->nrw; i++) [keep addObject:a->rw[i]];
+        for (uint32_t i = 0; i < nsmp; i++) [keep addObject:smps[i]];
+        a->keep = keep;
+    } else {
+        a->keep = nil;
+    }
+    if (smps != smp_stack) free(smps);
     a->s = ds; a->gen = gen; a->enc_id = 0; return 1;
+}
+static int ab_encode(abuf_t *a, VkDescriptorSet ds, const shinfo *si, uint64_t gen) {
+    return ab_encode_ex(NULL, a, ds, si, gen);
 }
 static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a stage's argument buffers and the dynamic offsets of the buffers in them
     if (!si || !p->nab[st]) return 1;
@@ -2980,8 +3082,8 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
         // Use the same generation for the cache lookup and re-encoding. A new generation invalidates the cached
         // argument buffer when descriptors change or an allocation reuses a set address.
         uint64_t gen = ds->gen;
-        if ((a->s != ds || a->gen != gen || !a->buf) && !ab_encode(a, ds, si, gen)) return 0;
-        put_buf(s, st, a->buf, 0, a->slot);
+        if ((a->s != ds || a->gen != gen || !a->buf || (a->buf_serial && a->buf_serial != s->sq->v)) && !ab_encode_ex(s, a, ds, si, gen)) return 0;
+        put_buf(s, st, a->buf, a->buf_off, a->slot);
         if (a->enc_id == s->enc_id) continue;
         a->enc_id = s->enc_id;
         if (compute_encoder_stage(st)) {
@@ -3079,7 +3181,8 @@ static int pre_draw(rs_t *s) {
             id<MTLDepthStencilState> dss = p->dss ? p->dss : g_dss_off;
             if (s->cur_dss != dss) { [re setDepthStencilState:dss]; s->cur_dss = dss; }
         }
-        [re setTriangleFillMode:p->fill]; [re setDepthClipMode:p->clip];
+        if (s->enc_fill != (int)p->fill) { [re setTriangleFillMode:p->fill]; s->enc_fill = (int)p->fill; }
+        if (s->enc_clip != (int)p->clip) { [re setDepthClipMode:p->clip]; s->enc_clip = (int)p->clip; }
         [re setDepthBias:p->bias ? p->bias_c : 0 slopeScale:p->bias ? p->bias_s : 0 clamp:p->bias ? p->bias_cl : 0];
         [re setBlendColorRed:p->blend[0] green:p->blend[1] blue:p->blend[2] alpha:p->blend[3]];
         s->d_dirty = 1; s->s_dirty = 1; s->eds_dirty = 1;
@@ -3090,12 +3193,18 @@ static int pre_draw(rs_t *s) {
             if (old->vp != p->vp && (!old->vp || !p->vp || memcmp(old->vp, p->vp, p->nviewport * sizeof *p->vp))) s->vp_dirty = 1;
             if (old->sc || p->sc) s->sc_dirty = 1;
         }
+        s->res_dirty = ~0u; s->pc_dirty = ~0u;
+        if (!old || old->vb_mask != p->vb_mask || ((old->eds ^ p->eds) & EDS_STRIDE) ||
+            memcmp(old->vb_slot, p->vb_slot, sizeof p->vb_slot) ||
+            ((p->eds & EDS_STRIDE) && memcmp(old->vb_stride, p->vb_stride, sizeof p->vb_stride)))
+            s->vb_dirty = 0x3fffu;
         s->applied = p;
     }
     if (s->eds_dirty) {
         MTLCullMode cull = (p->eds & EDS_CULL) && s->have_cull ? cull_mtl(s->cull) : p->cull;
         MTLWinding wind = (p->eds & EDS_WIND) && s->have_wind ? s->wind : p->wind;
-        [re setCullMode:cull]; [re setFrontFacingWinding:wind];
+        if (s->enc_cull != (int)cull) { [re setCullMode:cull]; s->enc_cull = (int)cull; }
+        if (s->enc_wind != (int)wind) { [re setFrontFacingWinding:wind]; s->enc_wind = (int)wind; }
         s->eds_dirty = 0;
     }
     if (s->d_dirty) {   // dynamic blend constants and depth bias, after the pipeline's own (a pipeline's depth bias applies only when it enables depth bias)
@@ -3139,11 +3248,23 @@ static int pre_draw(rs_t *s) {
     if (s->vp_dirty || s->sc_dirty) apply_viewports(s, p);
     const shinfo *vert = p->geom ? p->gs : p->input_points ? p->te : p->vs;
     int vert_stage = p->geom ? ST_GEOM : p->input_points ? ST_TESS_EVAL : ST_VERT;
-    bind_res(s, p, vert, vert_stage); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, vert, vert_stage); bind_push(s, p, p->fs, ST_FRAG);
-    if (!bind_args(s, p, vert, vert_stage) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
+    if (s->res_dirty & (1u << vert_stage)) {
+        bind_res(s, p, vert, vert_stage);
+        if (!bind_args(s, p, vert, vert_stage)) return 0;
+        s->res_dirty &= ~(1u << vert_stage);
+    }
+    if (s->res_dirty & (1u << ST_FRAG)) {
+        bind_res(s, p, p->fs, ST_FRAG);
+        if (!bind_args(s, p, p->fs, ST_FRAG)) return 0;
+        s->res_dirty &= ~(1u << ST_FRAG);
+    }
+    if (s->pc_dirty & (1u << vert_stage)) { bind_push(s, p, vert, vert_stage); s->pc_dirty &= ~(1u << vert_stage); }
+    if (s->pc_dirty & (1u << ST_FRAG)) { bind_push(s, p, p->fs, ST_FRAG); s->pc_dirty &= ~(1u << ST_FRAG); }
     if (p->input_points || p->geom) return 1;
-    for (uint32_t i = 0; i < 14; i++)
-        if (p->vb_mask >> i & 1) {
+    uint32_t vb_need = p->vb_mask & s->vb_dirty;
+    if (vb_need) {
+        for (uint32_t m = vb_need; m; m &= m - 1u) {
+            uint32_t i = (uint32_t)__builtin_ctz(m);
             VkBuffer b = s->vb[i]; if (!b || !b->mem) { RED1("vertex buffer %u not bound", i); return 0; }
             if (p->eds & EDS_STRIDE) {
                 NSUInteger stride = (s->vb_smask >> i & 1) ? (NSUInteger)s->vbs[i] : p->vb_stride[i];
@@ -3152,6 +3273,8 @@ static int pre_draw(rs_t *s) {
                 [re setVertexBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
             }
         }
+        s->vb_dirty &= ~vb_need;
+    }
     return 1;
 }
 // Native Metal tessellation consumes three kinds of records produced by the control kernel: output vertices,
@@ -4025,6 +4148,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                     VkDescriptorSet ds = x->s[i]; sets[si].s = ds; sets[si].compat = x->compat[si];
                     for (uint32_t j = 0; ds && j < ds->L->ndyn; j++, k++) if (j < 16) sets[si].dyn[j] = k < x->ndyn ? x->dyn[k] : 0;
                 }
+                if (!x->compute) s->res_dirty = ~0u;
                 break;
             }
             case C_DISPATCH: {   // Vulkan dispatches are outside render passes; Metal tracks hazards between passes, blits and compute encoders
@@ -4090,13 +4214,15 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 g_n_copy++;
                 break;
             }
-            case C_UPDATE: {   // the recorded bytes, copied in submission order from a buffer of their own
+            case C_UPDATE: {   // the recorded bytes, copied in submission order from a staging slab (or dedicated buffer for huge updates)
                 const c_update *x = c;
                 if (!x->dst->mem) { RED1("an updated buffer has no bound memory"); break; }
                 if (!x->size) break;
-                id<MTLBuffer> t = [g_dev newBufferWithBytes:x->data length:x->size options:MTLResourceStorageModeShared];
+                NSUInteger soff = 0;
+                id<MTLBuffer> t = x->size <= 65536 ? vk_arena_alloc(s->sq->v, x->size, &soff) : [g_dev newBufferWithLength:x->size options:MTLResourceStorageModeShared];
                 if (!t) { RED1("cannot make a buffer for the %u bytes of a buffer update", x->size); break; }
-                [blit(s, h->op) copyFromBuffer:t sourceOffset:0 toBuffer:mem_buf(x->dst->mem) destinationOffset:x->dst->off + x->off size:x->size];
+                memcpy((uint8_t *)t.contents + soff, x->data, x->size);
+                [blit(s, h->op) copyFromBuffer:t sourceOffset:soff toBuffer:mem_buf(x->dst->mem) destinationOffset:x->dst->off + x->off size:x->size];
                 g_n_copy++;
                 break;
             }
@@ -4108,9 +4234,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_EXEC: {   // inside the primary's render pass, if it is in one
                 const c_exec *x = c;
                 clear_replayed_pushes(s->set); clear_replayed_pushes(s->cset);
+                s->res_dirty = ~0u;
                 for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) {
                     replay_ops(s, x->cb[i]);
                     clear_replayed_pushes(s->set); clear_replayed_pushes(s->cset);
+                    s->res_dirty = ~0u;
                 }
                 break;
             }
@@ -4119,8 +4247,13 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 const c_vb *x = c;
                 for (uint32_t i = 0; i < x->n; i++) {
                     uint32_t k = x->first + i;
+                    int changed = s->vb[k] != x->b[i] || s->vbo[k] != x->o[i];
                     s->vb[k] = x->b[i]; s->vbo[k] = x->o[i];
-                    if (x->smask >> i & 1) { s->vbs[k] = x->s[i]; s->vb_smask |= 1u << k; }
+                    if (x->smask >> i & 1) {
+                        if (!(s->vb_smask >> k & 1) || s->vbs[k] != x->s[i]) changed = 1;
+                        s->vbs[k] = x->s[i]; s->vb_smask |= 1u << k;
+                    }
+                    if (changed) s->vb_dirty |= 1u << k;
                 }
                 break;
             }
@@ -4219,7 +4352,10 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 const c_push *x = c;
                 const VkShaderStageFlags stages[ST_COUNT] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
                     VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_GEOMETRY_BIT};
-                for (int st = 0; st < ST_COUNT; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
+                for (int st = 0; st < ST_COUNT; st++) if (x->stages & stages[st]) {
+                    memcpy(s->pc[st] + x->off, x->data, x->size);
+                    s->pc_dirty |= 1u << st;
+                }
                 break;
             }
             case C_COPYI: {
@@ -4336,15 +4472,20 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
     end_blit(s); end_comp(s);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
-// Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
-static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int depth) {
+// Per command buffer, before it is replayed: occlusion queries begun, encoders an active query may span (passes and commands that split a pass's encoder between C_QBEGIN and C_QEND),
+// and timestamp markers, secondary buffers included. A command splits the encoder once at most. A draw may, whatever its pipeline: with a geometry shader or tessellation each does
+// (capture_vertex_dispatch), and an indexed fan does where fan_prepare did not see it (fan_indexed). Splits outside any active query consume no visibility slot.
+static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int *in_q, int depth) {
     for (size_t o = 0; o < c->n; o += ((const chdr *)(c->buf + o))->size) {
         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
-        *cap += op == C_QBEGIN;
+        if (op == C_QBEGIN) { (*cap)++; *in_q = 1; }
+        else if (op == C_QEND) *in_q = 0;
         *nts += op == C_QTS;
-        *nsplit += op == C_BRP || op == C_BREND || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
-                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
-        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
+        if (*in_q)
+            *nsplit += op == C_BRP || op == C_BREND || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
+                       op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_EXEC || op == C_BARRIER || op == C_CLEARA ||
+                       op == C_DRAW || op == C_DRAWI || op == C_DRAWIND;
+        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, in_q, depth + 1); }
     }
 }
 
@@ -4539,7 +4680,7 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
             subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
             for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
-                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
+                for (uint32_t j = 0; j < si[i].commandBufferCount; j++) { int in_q = 0; count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, &in_q, 0); }
             if (sq->cap) {
                 sq->cap += nsplit;
                 sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
@@ -4691,6 +4832,7 @@ static int (*g_vk_ticket_ready)(uint64_t tk) = vk_ticket_ready_default;
 static int (*g_vk_ticket_wait)(uint64_t tk, uint64_t timeout_ns) = vk_ticket_wait_default;
 static void (*g_vk_sleep_ns)(uint64_t ns) = vk_sleep_default;
 static int (*g_vk_link_active)(void) = mtl_link_active;
+static int (*g_vk_link_silent)(void) = mtl_link_silent;
 static int (*g_vk_link_wait_tick)(int vsyncs, uint64_t timeout_ns) = mtl_link_wait_tick;
 
 static uint64_t vk_rem_ns(uint64_t dl) {
@@ -4733,17 +4875,16 @@ static int vk_try_claim(VkSwapchainKHR sc, uint32_t idx, uint64_t expected_tk) {
 static int vk_pace_wait(uint64_t dl, uint64_t *next_acq_out) {
     uint64_t period = 1000000000ull / (uint64_t)mtl_fps_target();
     if (g_vk_link_active()) {
-        uint64_t cap = 2 * period;
-        if (dl != UINT64_MAX) {
-            uint64_t rem = vk_rem_ns(dl);
-            if (!rem) return 0;
+        uint64_t cap = 2 * period, rem = vk_rem_ns(dl);
+        if (dl != UINT64_MAX && !rem) return 0;
+        if (!(rem < cap && g_vk_link_silent())) {
             if (rem < cap) cap = rem;
+            if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
+                *next_acq_out = g_vk_now_ns() + period;
+                return 1;
+            }
+            if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
         }
-        if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
-            *next_acq_out = g_vk_now_ns() + period;
-            return 1;
-        }
-        if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
     }
     uint64_t now = g_vk_now_ns();
     if (g_next_acq > now) {

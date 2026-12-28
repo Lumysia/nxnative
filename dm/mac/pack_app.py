@@ -114,7 +114,7 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
         objs = [Path(t) / f'{src.stem}.o' for src in units]
         for obj, src in zip(objs, units):
             extra = ['-fobjc-arc'] if src.suffix == '.m' else []
-            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
+            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', '-DDM_MAC_LAUNCHER', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
         run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
@@ -395,6 +395,8 @@ def selected_inputs(a):
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
     files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
+    host_profile = Path(a.host).with_name('game_profile.tsv')
+    if host_profile.is_file(): files.append(host_profile)
     files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.control_nacp) if p]
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
@@ -613,6 +615,8 @@ def pack(a):
         step('launcher and host' + ('' if a.data_out else f' ({"clones" if clone["romfs"] else "copies"} of the game files)'))
         build_launcher(mac / EXE, minos, clang, swiftc, sdk)
         shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
+        host_profile = Path(a.host).with_name('game_profile.tsv')
+        if host_profile.is_file(): shutil.copyfile(host_profile, res / 'game_profile.tsv')
         copy(mods, dm, clone['mods'])
         if tables: copy(tables, dm, False)
         if runtime:
@@ -710,14 +714,14 @@ def pack(a):
         try:
             # The large inputs as the keys took them, each with the SHA-256 of its bytes where one is known (as_packed): the app's copy's for a clone (the RomFS image, the pipeline
             # archive's files), the library image's read above, or kept from the last record when its bundle was cloned
-            sealed, sources = seals(out), {}
+            sealed, taken = seals(out), {}
             def note(path, row, sha):
-                if sha: sources[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
+                if sha: taken[str(path)] = {'row': row, 'ctime': moved.get(str(path), row[4]), 'sha256': sha}
             bundled = lambda name, rel: sealed.get(str(data_bundle(Path('Contents'), name) / 'Contents/Resources' / rel))
             if romfs.is_file(): note(romfs, [str(romfs), *romfs_rows[0][1:]], bundled('GameData', rtop))
             for f in pso: note(f, [str(f), *took[str(f)]], bundled('PipelineArchive', f'pso/{f.name}'))
             if image: note(image, [str(image), *took[str(image)]], read.get(str(image)) or (last.get(str(image)) or {}).get('sha256'))
-            write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': sources})
+            write_key(key_file, {'inputs': key, 'data': data, 'app': inventory(out), 'seals': sealed, 'sources': taken})
         except BaseException:
             if had_old: replace_app(tmp, out)
             else: out.rename(tmp)

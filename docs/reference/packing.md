@@ -212,11 +212,11 @@
 
 ### The survey says to locate shaders or check a Unity version the split already reads
 
-- **Symptom:** `survey.md` of an Unreal game says that the shader split reads its paks and, a few lines later, that the shaders "must be located first". That of a Unity 2018.4 game says to check that version first, though registered games use it.
-- **Cause:** the line about locating the shaders is the last branch of the container notes in `survey()` (`scripts/build_ipa_from_nsp.py`). It tested for UnityFS bundles, but not for Unreal paks or for a Unity player with only loose `.assets` files (it shows when `main` holds no GLSLC output). The Unity note held a typed list of versions that was never compared with the version found, and 12 versions with registered games were missing from it.
-- **Fix:** that branch runs only when no Unity or Unreal pak note was written. A run-time GLSLC capture does not count, since it holds only some of a game's shaders (9 of Three Houses' 1,364). The Unity note compares the version in `main` with `UNITY_READ` (`dm/games/profile_guess.py`) and says that it was read before, or to check first that a type tree is available. A listed version means that a game on it was read. A stripped file with [a type hash of its own](shaders.md#unity-shader-layouts-written-out-for-players-without-bundles) still stops the split. Only the survey's text changes.
-- **Check:** `dm/tools/tests/test_nsp_dump.py` (`SurveyShaderNotes`) covers Unreal with and without paks, Unity with and without bundles, versions read, not read and missing, and games with no known container. `dm/tools/tests/test_docs.py` compares `UNITY_READ` with the games table.
-- **Found on:** the surveys of Redeemer: Enhanced Edition (`01000D100DCF8000`, [issue #4179](https://github.com/seedds/nxnative/issues/4179)) and Leisure Suit Larry - Wet Dreams Dry Twice (`010031A0135CA000`, Unity 2018.4.31f1, [issue #4175](https://github.com/seedds/nxnative/issues/4175)). Neither game was surveyed again.
+- **Symptom:** `survey.md` of an Unreal game says that the shader split reads its paks and, a few lines later, that the shaders "must be located first". That of a Unity 2018.4 game says to check that version first, though registered games use it. That of a Telltale game says only that the shaders must be located, though the split reads its `.ttarch2` archives.
+- **Cause:** the line about locating the shaders is the last branch of the container notes in `survey()` (`scripts/build_ipa_from_nsp.py`). It tested for UnityFS bundles, but not for Unreal paks or for a Unity player with only loose `.assets` files (it shows when `main` holds no GLSLC output), and its fallback assumed that anything outside `MAGICS` lacked a reader, even though `shader_split.py` reads many other archive formats by header, footer, name or index. The Unity note held a typed list of versions that was never compared with the version found, and 12 versions with registered games were missing from it.
+- **Fix:** that branch runs only when no Unity or Unreal pak note was written, and states that `shader_split.py` checks its other archive readers and `main` so shaders need locating only if the split finds none. A run-time GLSLC capture does not count, since it holds only some of a game's shaders (9 of Three Houses' 1,364). The Unity note compares the version in `main` with `UNITY_READ` (`dm/games/profile_guess.py`) and says that it was read before, or to check first that a type tree is available. A listed version means that a game on it was read. A stripped file with [a type hash of its own](shaders.md#unity-shader-layouts-written-out-for-players-without-bundles) still stops the split. Only the survey's text changes.
+- **Check:** `dm/tools/tests/test_nsp_dump.py` (`SurveyShaderNotes`) covers Unreal with and without paks, Unity with and without bundles, versions read, not read and missing, and games with no top-level `BNSH`/`BAHS`. `dm/tools/tests/test_docs.py` compares `UNITY_READ` with the games table.
+- **Found on:** the surveys of Redeemer: Enhanced Edition (`01000D100DCF8000`, [issue #4179](https://github.com/seedds/nxnative/issues/4179)), Leisure Suit Larry - Wet Dreams Dry Twice (`010031A0135CA000`, Unity 2018.4.31f1, [issue #4175](https://github.com/seedds/nxnative/issues/4175)), and Poker Night at the Inventory (`01005EA024EBC000`, [issue #4177](https://github.com/seedds/nxnative/issues/4177)). None of them was surveyed again.
 
 ### Extracted Control NCA metadata for dump folders
 
@@ -613,6 +613,15 @@
 - **Fix:** count uncompressed bytes as they are read and compare them with the listed size before completing either streamed method. A mismatch stops the pack and removes the partial archive, preserving the previous IPA and its reuse index. Regression tests cover growth and shrinkage with both deflate and store.
 - **Found on:** synthetic IPA inputs while reviewing [PR #279](https://github.com/seedds/nxnative/pull/279); no game files required.
 
+### Packing the game image into an IPA takes minutes on one core
+
+- **Symptom:** the first pack of an IPA with bundled game files sits in `pack IPA` for minutes with one core busy, also when the game's files hardly shrink.
+- **Cause:** `pack_ipa.py` deflated each file over 256 MB on its writer thread. The RomFS image, the shader library image and the bundled pipeline archive are such files. The profile's `zip_store` suffixes do not reach files inside the RomFS image, so the packer spent the same time on data that was compressed already.
+- **Fix:** `Zip.stream` cuts such a file into 4 MB blocks that the packer's thread pool deflates. Each block is primed with the 32 KB before it and ends with a sync flush, so the entry stays one deflate stream. A block whose sample (16 pieces of 16 KB) does not shrink by 1/64 is written as stored deflate blocks. At most two blocks a core are in memory, input and output (16 MB a core, plus the zlib state). An entry whose whole deflate is not smaller is still stored. `.img` does not belong in `zip_store`: it would also store the shader library, which deflate cuts by 45%.
+- **Measured** on an M5 Pro with 6 workers, two interleaved rounds, load average 15 to 32: Skyward Sword HD's whole image (7.55 GB) 189 and 333 s to 40 and 67 s, 0.002% larger. 4.56 GB of Ocarina of Time's image 74 and 76 s to 4.2 and 5.4 s, 0.15% larger. With the fix only, Ocarina's whole image (26.2 GB) took 48 s and its Mac app's shader library (5.43 GB) 24 s. A repeat pack of unchanged files, a `--romfs separate` build's image and a Mac app never paid this cost.
+- **Check:** `test_pack_ipa.py`. For all four files, `unzip -t` and Python's `zipfile` pass, and what `bsdtar` extracts has the source's SHA-256. Synthetic multi-block streams also pass Apple's `libcompression` (`COMPRESSION_ZLIB`) and `ditto -x -k` (`BOMCopier`). An install on a device has not been run.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) and [Skyward Sword HD](../../dm/games/01002DA013484000/README.md#found-on-this-game). Applies to every IPA with a file over 256 MB.
+
 ### An empty icon file gives the app a blank icon and the log names it as the icon
 
 - **Symptom:** the build logs `app icon: <file>` and succeeds, but the app's home-screen icon is blank.
@@ -910,11 +919,11 @@
 
 ### A generated profile omits the OpenGL library from the app
 
-- **Symptom:** the Mac or iOS build reports that it translated the OpenGL shaders for an NVN game, but the installed app has no supplemental GL library and its OpenGL draws are missing.
-- **Cause:** the packer generates a working profile when the registered profile has no committed NVN shader map. That derivation copied the build and settings but dropped `gl_capture.tsv`. Both packers use the list to decide whether the game needs the GL library alongside its NVN shaders.
-- **Fix:** a shader-only derivation keeps the registered GL capture list. A derivation for another build still starts without it. Refreshing copied files updates or removes the list without discarding the generated NVN shader tables.
-- **Check:** `test_nsp_incremental` covers copying, updating, removing and excluding the list for another build.
-- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md), during app packaging.
+- **Symptom:** the Mac or iOS app lacks the supplemental OpenGL library for an NVN game despite a previous GL capture. Rebuilding a derived profile after a prewarm list update can also repeat the GL capture.
+- **Cause:** both packers look for `gl_capture.tsv`. A shader-only derivation dropped the registered list. For an unregistered build, refreshing copied files discarded the list generated during that build's GLSLC boot. With the NVN capture cached, the missing GL shaders in `logs/glslc_capture.log` usually triggered another boot. Without that log the packer could miss GL altogether. If the list survived but the captured files were gone, the GL boot lost the default button presses.
+- **Fix:** a shader-only derivation follows updates and removals of the registered list. A different build starts without that list and records its own stages. When the split key still matches, `derive_profile` keeps that generated list alongside the NVN tables. A provisional or derived build uses the default presses even when recapturing a listed stage, while registered builds (including shader-only derivations) do not. An explicit `gl_capture_route` still takes precedence.
+- **Check:** `test_nsp_incremental` covers changes to the registered list, its exclusion from another build, keeping a derived build's generated `gl_capture.tsv` across copied-file refreshes (and wiping it when split inputs change), and passing default keys on recapture for derived/provisional builds only (with `gl_capture_route` taking precedence).
+- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md) during app packaging (shader-only derivation). The copied-file refresh and recapture cases were reproduced with packer fixtures.
 
 ### A program of a multi-program game mounts the wrong DLC
 
@@ -983,6 +992,14 @@
 - **Cause:** the window runs in the launcher's process (`dm/mac/Launcher.swift`). `finish` ordered the window out and stopped `NSApp.run`; then `launcher.c` started the host and blocked in `waitpid`, so the main thread never ran another run-loop pass. A window's order-out is committed only at the end of such a pass, and its default fade-out runs over several passes, so the window never left the screen. With the run loop kept running, the same order-out took effect at once.
 - **Fix:** `finish` sets the window's `animationBehavior` to `.none` before the order-out, and `dm_mac_launcher` calls `CATransaction.flush()` after `run()` returns, before it hands back to `launcher.c`. Neither alone was enough. Check: a copy of the window with a timed Play and a `CGWindowListCopyWindowInfo` probe while the thread then blocks; the window was still listed 2 and 4 s after Play before the fix, and gone 3 times in 3 after it. `test_launcher_storage.py` and `test_nsp_mac_app.py` pass.
 - **Found on:** the Mac app of [Breath of the Wild](../../dm/games/01007EF00011E000/README.md); applies to every Mac app.
+
+### The Mac GUI's game page writes old choices over the game's
+
+- **Symptom:** with a game's page left open in `NxNative.app` while the game runs, one click on a cheat there turns the cheats switched on in the game off again (and those switched off on), also in the running game. **Save Preferences**, or Return in a field nobody changed, turns cloud saves off after a folder was chosen in the game's own settings window; LAN peers and the controller and keyboard maps can go back to old values the same way.
+- **Cause:** `GameDetailView` read the choices and the cheat list once, when it opened. A click wrote `<build ID>.enabled` whole from that list, though the host rewrites the file on every toggle in the game, and **Save Preferences** wrote all four fields, changed or not; an old empty field removes its key.
+- **Fix:** `CheatsStore.setCheat` reads the files again and changes the one cheat. A `SavedField` keeps the saved value beside the text, so only text the player changed is written. The page reads everything again when its game ends and when the app comes to the front, and leaves text that is not saved yet alone (**Save env.txt** and **Reset to Tested Defaults** dropped it before).
+- **Check:** `swift test --package-path gui`: `testCheatClickKeepsWhatTheGameChangedSinceThePageLoaded`, `testSavePreferencesKeepsWhatTheGamesSettingsWindowSaved`.
+- **Found on:** reading the code; applies to every game started or set up beside its open page. No player report is known.
 
 ### A reused Mac app reports an earlier source commit
 

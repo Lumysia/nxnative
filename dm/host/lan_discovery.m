@@ -6,8 +6,8 @@
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
 #include "dm_lan_peers.h"
-#if __has_include("game_profile.h")
-#include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
+#if !defined(DM_MAC_LAUNCHER) && __has_include(<game_profile.h>)
+#include <game_profile.h>   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
 #include "hle.h"            // dm_control_read: the game's control data
 #define LAN_END_ON(fn) dm_end_on(DM_END_STOP, "local network discovery", fn)
 #else
