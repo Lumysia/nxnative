@@ -1209,19 +1209,20 @@ static int pull(const char *save, const char *bundle, ss_meta *r, char *kept, si
 // (<save>.sync), or a damaged file (kept first). A cloud save that changed since this device's last sync (another device sent it, or this device never synced) is
 // not replaced: the next start decides between the two (ss_decide: the newer one, or the player's choice when a front end asks).
 // 1 = in step with the cloud, 0 = not: the cloud cannot be read or written now (the next Commit, a flush or the Mac launcher tries again), or it waits for the next start
-static int send_save_user(const char *save, const char *title, const char *cloud, int user) {
+// copy: a clone of one commit of this save (DM_SAVE_SNAPSHOTS) to send in its place, or NULL. It works in a folder of its own, beside the sender of a host that has the save open
+static int send_save_from(const char *save, const char *copy, const char *title, const char *cloud, int user) {
     char tmp[PATH_MAX], snap[PATH_MAX], packed[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], dir[PATH_MAX], kept[PATH_MAX], raw[PATH_MAX + 16], t[32];
     ss_meta mine, other; ss_cloud_id observed = {0}; int ok = 0, got, damaged = 0, sr;
     int nfolders = part_folders(user);
     unsigned bit = 1u << part_index(user);
     kept[0] = 0; raw[0] = 0;
-    snprintf(tmp, sizeof tmp, "%s.sync-tmp/out", save); snprintf(snap, sizeof snap, "%s/s", tmp);
+    snprintf(tmp, sizeof tmp, "%s.sync-tmp/%s", save, copy ? "copy" : "out"); snprintf(snap, sizeof snap, "%s/s", tmp);
     snprintf(packed, sizeof packed, "%s/save.dmsync", tmp); snprintf(theirs, sizeof theirs, "%s/cloud.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d)", tmp, errno); goto done; }
     // One consistent clone of committed folder(s) and capacity record(s), taken under the host's path and mount locks once:
     // locks are released before hashing, packing, cloud I/O, or discarding any partial snapshot on error.
-    if (dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
-    if (ss_pack_n(snap, title, packed, nfolders, &mine)) { SRED("packing %s failed (errno=%d)", save, errno); goto done; }
+    if (!copy && dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
+    if (ss_pack_n(copy ? copy : snap, title, packed, nfolders, &mine)) { SRED("packing %s failed (errno=%d)", copy ? copy : save, errno); goto done; }
     read_base(save, cloud, title, user, base);
     if (!mine.files || !strcmp(mine.hash, base)) { ok = 1; goto done; }   // no save yet, or the one already in step
     if ((got = fetch_timed(cloud, theirs, FETCH_MS, &observed)) < 0) { SLOG("the cloud's save %s cannot be read now; sending later", cloud); goto done; }
@@ -1267,6 +1268,7 @@ done:
     rm_tree(tmp); *strrchr(tmp, '/') = 0; rmdir(tmp);   // <save>.sync-tmp too, once nothing else is in it (a fetch that came too late may still be)
     return ok;
 }
+static int send_save_user(const char *save, const char *title, const char *cloud, int user) { return send_save_from(save, NULL, title, cloud, user); }
 static int send_save(const char *save, const char *title, const char *cloud) { return send_save_user(save, title, cloud, 0); }
 
 // The session's end (hle_dormant.c). This file is also the Mac launcher's, and the tests link it alone: no dm.h, only session_end.h, and a weak fallback for dm_end_on
@@ -1774,12 +1776,12 @@ void save_sync_confirm(void) {
 
 // What this device has committed and not sent goes to the cloud now. `folder` names the cloud folder as DM_SAVE_SYNC would (NULL: DM_SAVE_SYNC itself). Nothing is sent while another
 // process owns the store, a pull did not finish, or a session ended before its first frame (the next start puts its save back); the send itself replaces only what send_save_user may
-static int send_committed(const char *save, const char *title, const char *folder, int user) {
+static int send_committed(const char *save, const char *copy, const char *title, const char *folder, int user) {
     char cloud[PATH_MAX], dd[PATH_MAX], chosen[SS_HASH + 1];
     if (!save || !*save || !part_ok(user)) return 1;
     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
     uint64_t tok = 0;
-    int lr = save_store_acquire_temp(dd, &tok);
+    int lr = copy ? SS_LOCK_OK : save_store_acquire_temp(dd, &tok);   // a copy is read, not the save: the host that has the save open keeps its lock
     if (lr != SS_LOCK_OK) {
         if (lr == SS_LOCK_BUSY) SLOG("save %s is in use by another process: deferring the send", dd);
         else SRED("cannot lock save %s before sending (errno=%d): deferring", dd, errno);
@@ -1792,15 +1794,17 @@ static int send_committed(const char *save, const char *title, const char *folde
     if (read_pending(dd, started)) { SLOG("the session ended before its first frame: its save is not sent, and the next start puts back the one it started from"); goto out; }
     if (!cloud_path_user(folder ? folder : getenv("DM_SAVE_SYNC"), title, user, cloud, sizeof cloud)) { ok = 1; goto out; }
     if (read_choice(user, chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent"); goto out; }
-    ok = send_save_user(dd, title, cloud, user);
+    ok = send_save_from(dd, copy, title, cloud, user);
 out:
-    save_store_release(tok);
+    if (!copy) save_store_release(tok);
     return ok;
 }
 
-int save_sync_after_exit_user(const char *save, const char *title, int user) { return send_committed(save, title, NULL, user); }   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
+int save_sync_after_exit_user(const char *save, const char *title, int user) { return send_committed(save, NULL, title, NULL, user); }   // save: committed save dir for `user`, trailing slashes stripped (the same <save>.sync and <save>-backups)
 
-int save_sync_send_user(const char *save, const char *title, const char *folder, int user) { return send_committed(save, title, folder, user); }
+int save_sync_send_user(const char *save, const char *title, const char *folder, int user) { return send_committed(save, NULL, title, folder, user); }
+
+int save_sync_send_copy(const char *save, const char *copy, const char *title, const char *folder, int user) { return copy && *copy ? send_committed(save, copy, title, folder, user) : 0; }
 
 int save_sync_after_exit(const char *save, const char *title) { return save_sync_after_exit_user(save, title, 0); }
 
