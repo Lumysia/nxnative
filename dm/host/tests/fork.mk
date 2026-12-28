@@ -1,6 +1,6 @@
 # The fork's own host tests, and what its changes add to the dependencies of upstream's. Makefile includes this file last
 # A test here is t_<name>.c with a build rule below; its name in FORK_TESTS makes `make run` run it, and `make run-<name>` runs it alone
-FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid end_sweep launch_screen localplay memscan net_sv net_sv_lan net_tunnels nettrace online save_store_end save_sync_users vlan vlan_net
+FORK_TESTS = account_online audio_sv bcat core_sv device_sv device_uid end_sweep launch_screen localplay memscan menu_fold_mac net_sv net_sv_lan net_tunnels nettrace online save_store_end save_sync_users vlan vlan_net
 run: $(FORK_TESTS:%=run-%)
 .PHONY: $(FORK_TESTS:%=run-%)
 $(filter-out run-net_sv_lan,$(FORK_TESTS:%=run-%)): run-%: $(B)/t_%
@@ -37,6 +37,8 @@ $(B)/t_end_sweep: t_end_sweep.c ../hle_dormant.c ../hle_lifecycle.c ../fork_sess
 	$(FORK_CC) -o $@ t_end_sweep.c ../hle_lifecycle.c $(B)/libend_sweep_app.dylib
 $(B)/t_launch_screen: t_launch_screen.c ../hle_lifecycle.c ../front.h ../front_mac.m ../../ios/Sources/front_ios.m $(FORK_HLE) | $(B)
 	$(FORK_CC) -o $@ t_launch_screen.c ../hle_lifecycle.c -Wl,-undefined,dynamic_lookup
+$(B)/t_menu_fold_mac: t_menu_fold_mac.m ../fork_menu_fold.h | $(B)
+	$(FORK_ASAN) -fobjc-arc -o $@ t_menu_fold_mac.m -framework Cocoa
 $(B)/t_localplay: t_localplay.c ../hle_localplay.c ../localplay.h | $(B)
 	$(FORK_ASAN) -o $@ t_localplay.c ../hle_localplay.c
 $(B)/t_memscan: t_memscan.c ../hle_memscan.c ../hle_control.c $(FORK_HLE) | $(B)

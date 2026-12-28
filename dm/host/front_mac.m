@@ -1514,6 +1514,14 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 - (BOOL)isFlipped { return YES; }
 @end
 
+#include "fork_menu_fold.h"
+// A cheat's key in <build>.enabled and in a front end's menu layout: its name, "Name #2" for the second entry of that name
+static NSString *cheat_menu_key(int i) {
+    const char *name = dm_cheat_name_at(i);
+    int nth = 1;
+    for (int k = 0; k < i; k++) nth += !strcmp(dm_cheat_name_at(k), name);
+    return nth > 1 ? [NSString stringWithFormat:@"%@ #%d", engine_str(name), nth] : engine_str(name);
+}
 // The Cheats menu of the game window (hle_cheats.c's rows, only meaningful with a window): rebuilt on every open, so the
 // loaded file's state, the menu's toggles and the cheats the VM disabled at run time are what the player sees. Rows: this
 // game's build ID with Copy Build ID, Show Cheats Window (⌘⇧C), Cheats On (the master switch) and, in safe mode, Restore
@@ -1540,6 +1548,7 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     ms.target = self; ms.state = dm_cheats_master() ? NSControlStateValueOn : NSControlStateValueOff;
     if (dm_cheats_safe()) [menu addItemWithTitle:@"Restore Saved Cheats (safe mode)" action:@selector(restoreSafe:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
+    NSInteger rows = menu.numberOfItems;
     const char *sec = "";
     for (int i = 0, n = dm_cheats_ncheats(); i < n; i++) {
         if (!cheat_has_row(i)) continue;
@@ -1556,7 +1565,9 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
         it.enabled = kind == 0;
         it.state = cheat_row_state(i);
         it.toolTip = cheat_row_tip(i);
+        it.representedObject = cheat_menu_key(i);
     }
+    menu_fold(menu, rows, [engine_str(dm_cheats_dir_path()) stringByAppendingPathComponent:[engine_str(bid) stringByAppendingString:@".menu.json"]]);
     for (int i = 0, n = dm_cheats_nothers(); i < n; i++)   // .txt files of other builds, lightly disabled (the brief's wording)
         [menu addItemWithTitle:[NSString stringWithFormat:@"Cheats for %@ (another version of the game)", build_label(dm_cheats_other(i), dm_cheats_other_version(i))] action:nil keyEquivalent:@""].enabled = NO;
     if (!dm_cheats_found())
@@ -1619,6 +1630,8 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
         it.target = self; it.representedObject = dump;
         it.state = onReader && [figure isEqualToString:onReader] ? NSControlStateValueOn : NSControlStateValueOff;
     }
+    const char *layout = getenv("DM_AMIIBO_INDEX");
+    if (layout && *layout) menu_fold(menu, 0, @(layout));
     if (collection.count) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *file = [menu addItemWithTitle:@"Scan Amiibo from File…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
     file.target = self; file.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
