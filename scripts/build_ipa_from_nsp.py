@@ -34,7 +34,7 @@
 # another compiler at or above the minimum proceeds with a note; an older compiler stops an NVN game's build before its shader steps, unless ALLOW_OTHER_METAL / --allow-other-metal. Issue #242 reported corruption with another compiler; the cause is still unconfirmed.
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
-import ast, collections, contextlib, ctypes, errno, getpass, gzip, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, zlib
+import ast, collections, contextlib, ctypes, errno, functools, getpass, gzip, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, zlib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
 import game as gamemod   # game profiles and shared iOS PSO GPU selection
@@ -50,6 +50,7 @@ import kt_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
+import kept_boots   # what a check boot showed, kept per game for the next build
 import exefs_patch   # ExeFS code patches of mods (IPS, IPS32, pchtxt) baked into modules before rewriting
 import nso   # the code module loader: nso.Error is a damaged module (its file cut short or not what its header says)
 import tree_tar   # one file in place of a build's folders of many small files
@@ -3314,6 +3315,14 @@ def heap_checked(g):   # the heap check's stamp in the profile ("# heap check: .
     return any(l.startswith('# heap check: ') for l in (g.dir / 'game.tsv').read_text(encoding='utf-8').splitlines())
 
 
+def kept_boot(check, d, patched, env, g, log, table=None):   # the check boot an earlier build of this game code kept, on this memory layout (a stdalloc_cap the region check wrote is its result, not an input)
+    key = fingerprint(kept_boots.FORMAT, *kept_boots.game_code(d / 'ExeFS', patched, exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))[0]),
+                      {k: g.get(k, '') for k in kept_boots.LAYOUT}, '' if checked_cap(g) else g.get('stdalloc_cap', ''))
+    kept = kept_boots.Boot(check, key, g, log, table)
+    if kept.found: say(f'{check} check: the game is not started, its boot of {kept.date} is kept ({kept.file})')
+    return kept
+
+
 def heap_check(repo, d, patched, work, env, logs, g):
     """The heap check of a provisional profile whose game has virtual address memory (an NPDM system resource) and sets a heap (dm/games/profile_guess.py heap_check_needed):
     its heap request decides the alias / heap split of the guest block, and only a run shows it (Wonder asks for 1.44 GB, Tears of the Kingdom for 2.09 GB, which Engage's split
@@ -3326,12 +3335,13 @@ def heap_check(repo, d, patched, work, env, logs, g):
     # check behind it (Pokémon FireRed / LeafGreen 2026 and MIO: Memories in Orbit, GitHub issue #941, were refused there until the host charged the used memory it reports, hle_svc.c used_beside_heap)
     set_all, hows, t0 = {}, [], time.time()
     for rnd in range(HEAP_CHECK_ROUNDS):
-        PROG.set(step='building the Mac host'); build_mac_host(repo, host, env, logs, g)
+        kept = kept_boot('heap', d, patched, env, g, log)
+        if not kept.found: PROG.set(step='building the Mac host'); build_mac_host(repo, host, env, logs, g)
         rmtree(rd)
         for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
         # a fresh save and temporary storage, no shader libraries (only the heap request matters), the profile's shader map, and the profile's alias region: the keys are for that layout, which is the iPhone's, not the Mac's 64 GB
         henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(g.table('shader_map.tsv')), DM_ALIAS_SIZE=g.get('mem_alias'))
-        PROG.set(step='booting the game')
+        if not kept.found: PROG.set(step='booting the game')
         seen = {}
         def done(seen=seen):   # the first heap request answered (or refused for good), or nnMain running for a while without one
             try: text = log.read_text(errors='replace')
@@ -3339,7 +3349,7 @@ def heap_check(repo, d, patched, work, env, logs, g):
             if 'SetHeapSize OOM' in text or '[mem] heap ' in text: return True
             if '>>> nnMain' in text: seen.setdefault('nnmain', time.time())
             return time.time() - seen.get('nnmain', time.time()) > HEAP_CHECK_NNMAIN_SECS
-        rc = boot_mac(host, patched, henv, rd, log, HEAP_CHECK_SECS, done)
+        rc = kept.run(functools.partial(boot_mac, host, patched, henv, rd, log, HEAP_CHECK_SECS, done), done)
         text = log.read_text(errors='replace'); rmtree(rd)
         sig = {k: v for k, v in pg.heap_signals(text, g).items() if g.get(k, '') != v[0]} | pg.depth_signal(text, g)   # the boot often passes the game's depth mode call too
         for k, (v, why) in sig.items(): say(f'heap check: {k} {v}: {why}')
@@ -3391,21 +3401,22 @@ def region_check(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=No
     (Super Smash Bros. Ultimate 13.0.1, GitHub issue #375), so a region those cuts shrank shows here before the IPA aborts on an iPhone. The profile is stamped"""
     PROG.stage('address regions')
     host, rd, log, table = work / 'tools/dmhost', work / 'tmp/region_run', logs / 'region_check.log', logs / 'regions.tsv'
-    PROG.set(step='building the Mac host'); build_mac_host(repo, host, env, logs, g)
+    kept = kept_boot('region', d, patched, env, g, log, table)
+    if not kept.found: PROG.set(step='building the Mac host'); build_mac_host(repo, host, env, logs, g)
     rmtree(rd); table.unlink(missing_ok=True)
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(g.table('shader_map.tsv')),
                 DM_KEEP_ALIAS_CUTS='1', DM_REGIONS=str(table))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     henv.pop('DM_ALIAS_SIZE', None)   # let the Mac host supply its console-sized alias region (64 GB Switch 1, 128 GB Switch 2)
-    PROG.set(step='booting the game')
+    if not kept.found: PROG.set(step='booting the game')
     t0, seen = time.time(), {}
     def done():
         try: text = log.read_text(errors='replace')
         except OSError: return False
         if '>>> nnMain' in text: seen.setdefault('nnmain', time.time())
         return time.time() - seen.get('nnmain', time.time()) > REGION_CHECK_NNMAIN_SECS
-    rc = boot_mac(host, patched, henv, rd, log, HEAP_CHECK_SECS + REGION_CHECK_NNMAIN_SECS, done)
+    rc = kept.run(functools.partial(boot_mac, host, patched, henv, rd, log, HEAP_CHECK_SECS + REGION_CHECK_NNMAIN_SECS, done), done)
     rmtree(rd)
     try: ran = log.read_text(errors='replace')
     except OSError: ran = ''

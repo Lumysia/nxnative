@@ -63,7 +63,7 @@ class Base(unittest.TestCase):
         (self.ex / 'RomFS').mkdir(); (self.ex / 'RomFS/a.bin').write_bytes(b'romfs')
         self.pdir = self.tmp / 'derived' / f'{TID:016X}'
         self.imported = {}   # what main imports from modules the list leaves out (profile_guess.main_modules, with its own tests: these NSOs are headers only)
-        for cm in (mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.tmp / 'games')}), mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None),
+        for cm in (mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.tmp / 'games')}), mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp.kept_boots, 'FOLDER', ''),
                    mock.patch.object(nsp.pg, 'main_modules', lambda exefs, mods: self.imported)):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
