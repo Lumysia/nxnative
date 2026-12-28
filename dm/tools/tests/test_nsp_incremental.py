@@ -2559,7 +2559,7 @@ class CheckFormatsStamp(unittest.TestCase):
         orig_st = img.stat()
         stamp = vdir / 'RomFS.img.formats'
 
-        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+        with mock.patch.object(nsp, 'PROG', mock.Mock()) as progress, mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
             with mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
                 nsp.check_formats({'v0': vdir})
                 self.assertEqual(fm.call_count, 1)
@@ -2567,6 +2567,9 @@ class CheckFormatsStamp(unittest.TestCase):
                 # Unchanged image reuses the stamp without rescanning.
                 nsp.check_formats({'v0': vdir})
                 self.assertEqual(fm.call_count, 1)
+                # Both runs are the one stage the plan counts for the version.
+                self.assertEqual(progress.stage.call_count, 2)
+                progress.add.assert_not_called()
 
             # Replace with damaged image of identical size and identical mtime_ns.
             os.utime(bad, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))

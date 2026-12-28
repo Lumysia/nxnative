@@ -2001,14 +2001,18 @@ def check_formats(dirs):
     the image (RomFS.img.formats) with its file identity, so an unchanged image is not read again (Ocarina of Time: 102,185 .zs files, 16 s from a USB SSD)"""
     for ver, img in ((ver, img) for ver, d in dirs.items() for img in [d / 'RomFS.img', *sorted((d / pack_nup.PROGRAMS).glob('*.img'))]):   # the other programs' RomFS too
         stamp = img.with_name(img.name + '.formats')
-        if img.parent.name == pack_nup.PROGRAMS: ver = f'{ver} program {img.stem}'
+        sibling = img.parent.name == pack_nup.PROGRAMS
+        if sibling: ver = f'{ver} program {img.stem}'
         before = romfs_image.file_identity(img)
         ident = json.dumps(before)
         try: lines = stamp.read_text().splitlines()
         except OSError: lines = []
         bad = _parse_formats_stamp(lines, ident)
-        if bad is None:
-            PROG.add(1); PROG.stage(f'check {ver} files', step='reading file heads', unit='files')
+        if sibling and bad is None: PROG.add(1)   # the plan counts one check a version
+        if not sibling or bad is None: PROG.stage(f'check {ver} files', step='reading file heads', unit='files')
+        if bad is not None:
+            if not sibling: PROG.end((f'{len(bad)} damaged' if bad else 'ok') + ', reused (image unchanged)')
+        else:
             bad = [(p, str(size), head.hex()) for p, size, head in romfs_image.format_mismatches(img, lambda done, total: PROG.set(done=done, total=total))]
             try: after = romfs_image.file_identity(img)
             except OSError: after = None
@@ -5189,7 +5193,8 @@ def _main(args, cleanup):
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
-    PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
+    split_planned = g.get('shaderless', 'off') != 'on' and g.get('graphics', '') in ('', 'nvn')   # the renderer is known only from the extracted files, and nearly every game is NVN
+    PROG.plan((0 if existing else len(versions)) + len(versions) + split_planned + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
     nx = None if (dump or existing) else find_nx_extract(repo, env)
     dirs = {}
     dump_extra = {**({'under': dump_under} if dump_under is not None else {}), **({'siblings': dump_sibs} if dump_sibs else {})}
@@ -5244,7 +5249,7 @@ def _main(args, cleanup):
     if gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
-    PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
+    PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') - split_planned + 2 * nvn_gl)
     aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs, **({'nsz': nsz} if nsz is not None else {}))
     def finish_nsz():
         if nsz is not None and parent_nsz is None:
