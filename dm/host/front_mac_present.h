@@ -76,6 +76,11 @@ static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, i
 //   with FullScreenPrimary, so this mode suppresses startup DM_FULLSCREEN and cannot enter fullscreen.
 enum { FRONT_MAC_TOP_OFF = 0, FRONT_MAC_TOP_FLOAT = 1, FRONT_MAC_TOP_SPACES = 2 };
 
+// Whether the game gets a window (DM_WINDOW, front_mac.m). The app's launcher opens one unless the environment already answers, so 0 is an answer of its own: the game runs without one.
+static inline int front_mac_window(const char *env) {
+    return env && strcmp(env, "0") != 0;
+}
+
 static inline int front_mac_window_top(const char *env) {
     if (!env || !*env) return FRONT_MAC_TOP_OFF;
     if (!strcmp(env, "spaces")) return FRONT_MAC_TOP_SPACES;

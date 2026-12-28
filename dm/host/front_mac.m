@@ -2478,7 +2478,7 @@ void front_run(void (*guest)(void)) {
     static id<NSObject> game_activity;
     if (!game_activity)
         game_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
-    if (!getenv("DM_WINDOW")) {
+    if (!front_mac_window(getenv("DM_WINDOW"))) {
         kern_return_t kr;
         int role_status = front_windowless_role(getenv("DM_WINDOWLESS_ROLE"), &kr);
         if (role_status > 0) LOG("front end: applied the default application task role for windowless play");
