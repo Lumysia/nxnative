@@ -5,6 +5,7 @@
 //   (2) two people on swapped slots on two devices: each one's save follows them, user files carry no device save, the device save goes through device.dmsync
 //   (3) a user the game mounts besides the player, both sides changed, with a front end that asks: replaced on neither, and the report says so for that part
 //   (4) the device save changed on both devices: replaced on neither until DM_SAVE_SYNC_DEVICE_CHOICE picks one, the other kept; DM_SAVE_SYNC_CHOICE=offline turns it off
+//   (4b) the front end's choice where only one side changed since the last sync: this device's kept over a changed cloud, and the cloud's over a changed device
 //   (5) '-' users do not sync: no file, sync=0 and cfile=- in the report
 //   (6) a slot another person now plays: the base synced as the old person's file is not theirs, so the save is this person's first sync, not a cloud save gone missing
 //   (7) a file that carries a device save under a person's name is not taken in part
@@ -207,6 +208,24 @@ static void device_conflict(void) {
     CHECK(saved_is("A", 0, "ana-1"), "Ana's save untouched by the device choice");
 }
 
+static void one_sided_choice(void) {
+    char line[1024], hash[64], arg[80], save[PATH_MAX], path[PATH_MAX];
+    name = "a choice where one side changed";
+    fresh(); choice("ask", "ask"); users("p_ana");
+    const int parts[] = {0};
+    const write_t first[] = {{0, "ana-1"}}, second[] = {{0, "ana-2"}};
+    CHECK(start("A", parts, 1, first, 1) == 0 && start("B", parts, 1, second, 1) == 0, "A sends, B plays on from it");
+    report("A", 0, line, sizeof line); field(line, "chash", hash, sizeof hash);
+    CHECK(has(line, "conflict=0"), "A alone sees only the cloud's change");
+    snprintf(arg, sizeof arg, "local:%s", hash); choice(arg, "ask");
+    CHECK(start("A", parts, 1, NULL, 0) == 0 && saved_is("A", 0, "ana-1") && bundle_is("p_ana.dmsync", "ana-1", NULL), "this device's save chosen: it stays and goes out");
+    report("A", 0, line, sizeof line); field(line, "chash", hash, sizeof hash);
+    folder("A", 0, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "ana-3");
+    snprintf(arg, sizeof arg, "cloud:%s", hash); choice(arg, "ask");
+    CHECK(start("A", parts, 1, NULL, 0) == 0 && saved_is("A", 0, "ana-1") && bundle_is("p_ana.dmsync", "ana-1", NULL), "the cloud's save chosen over play not sent: it comes in");
+    choice("ask", "ask");
+}
+
 static void unsynced(void) {
     char line[1024], path[PATH_MAX];
     name = "'-' users";
@@ -277,6 +296,7 @@ int main(void) {
     swapped();
     bystander();
     device_conflict();
+    one_sided_choice();
     unsynced();
     new_person();
     legacy_under_a_name();

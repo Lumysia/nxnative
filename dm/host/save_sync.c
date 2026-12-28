@@ -1435,8 +1435,9 @@ static int g_ended;       // under g_mu: the session has ended (sync_end): the s
 // a windowless regression run) shows none, so it is off by default
 static int hold_for_frame(void) { const char *e = getenv("DM_SAVE_FIRST_FRAME"); return e && !strcmp(e, "1"); }
 static int confirmed_locked(void) { return g_confirmed || !hold_for_frame(); }
-static _Atomic int g_choice_used;
+static _Atomic int g_choice_used, g_device_choice_used;
 int save_sync_choice_used(void) { return atomic_load(&g_choice_used); }
+int save_sync_device_choice_used(void) { return atomic_load(&g_device_choice_used); }
 static sync_slot_t g_slots[SS_PARTS] = {   // by part_index
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
     {.mount_mu = PTHREAD_MUTEX_INITIALIZER}, {.mount_mu = PTHREAD_MUTEX_INITIALIZER},
@@ -1551,7 +1552,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
         atomic_store(&sl->offline, 1);
         return 0;
     }
-    if (choice == CH_CLOUD || choice == CH_LOCAL) atomic_store(&g_choice_used, 1);
+    if (choice == CH_CLOUD || choice == CH_LOCAL) atomic_store(user == SS_DEVICE ? &g_device_choice_used : &g_choice_used, 1);
     SLOG("on: %s", cloud);
     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); session_start(sl, save, nfolders, NULL); return 0; }   // rm_tree: what an earlier session left
@@ -1565,9 +1566,10 @@ static int mount_once_user(const char *save, const char *title, int user, int al
     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
     ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
     // The player's choice resolves a conflict (way == SS_ASK), and only for the cloud save it was made on (the cloud's may have changed between the check and this mount)
+    // A front end that names the players (DM_SAVE_SYNC_USERS) keeps the saves' history itself, and its choice stands where this device alone sees no conflict
     const char *now = got > 0 && other.files ? other.hash : "none";
     int chose = 0;
-    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way == SS_ASK) {
+    if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && (way == SS_ASK || (by_person() && way != SS_KEEP))) {
         if (strcmp(choice == CH_CLOUD ? chosen : (*chosen ? chosen : "none"), now))   // the way stays ss_decide's: a save that changed on both sides is replaced on neither
             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
         else { way = choice == CH_CLOUD ? SS_PULL : SS_PUSH; chose = 1; }
