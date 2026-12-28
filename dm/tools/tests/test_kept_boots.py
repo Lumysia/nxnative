@@ -3,8 +3,8 @@ import shutil
 import unittest
 from unittest import mock
 
-import test_nsp_incremental as base
-from test_nsp_incremental import BID2, REPO, TID, game, nso, nsp
+from dm.tools.tests import test_nsp_incremental as base
+from dm.tools.tests.test_nsp_incremental import BID2, REPO, TID, game, nso, nsp
 
 NNMAIN = '[dm] >>> nnMain\n'
 TABLE = '# alias region 0x1000000000; offset\tsize\treturns to\tmapped\tfirst opened\tend\tvia\n0x4000000\t0x1000000\tmain+0x10\t0\t-\t-\t0\n'
