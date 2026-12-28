@@ -175,7 +175,7 @@ class Progress:
         with self.lock:
             self.end()
             self.k += 1; now = time.time()
-            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None)
+            self.cur = types.SimpleNamespace(name=name, step=step, unit='', total=None, done=None, reused=0, est=False, note='', t0=now, hist=collections.deque(), beat=now, pstop=None, jlast=None, jstate=None)
             if self.mode == 'json':
                 self._json({'ev': 'stage', 'k': self.k, 'n': self.n, 'name': name, 'step': step, 't': round(now, 3)})
             elif self.mode != 'bar': self._out(f'[{clock()}] [{self.k}/{self.n}] {name}' + (f' · {step}' if step else '') + ' …')
@@ -194,18 +194,19 @@ class Progress:
             st.pstop = stop = threading.Event()
         if poll: threading.Thread(target=self._poll, args=(st, poll, stop), daemon=True).start()
 
-    def set(self, done=None, total=None, step=None, unit=None, est=None, note=None):
-        """done / total: the count of the current step (unit 'B' = bytes); est: total is an estimate (shown with ~); note: shown after the count;
+    def set(self, done=None, total=None, step=None, unit=None, est=None, note=None, reused=None):
+        """done / total: the count of the current step (unit 'B' = bytes); reused: how many of the total a cache holds (they are counted in no time); est: total is an estimate (shown with ~); note: shown after the count;
         step: the step within the stage (a new step starts with no count and restarts the ETA)"""
         with self.lock:
             st = self.cur
             if not st: return
             if step is not None and step != st.step:
-                st.step, st.done, st.total, st.unit, st.est, st.note, st.beat = step, None, None, '', False, '', time.time(); st.hist.clear()
+                st.step, st.done, st.total, st.reused, st.unit, st.est, st.note, st.beat = step, None, None, 0, '', False, '', time.time(); st.hist.clear()
                 if self.mode == 'lines': self._out(f'[{clock()}] [{self.k}/{self.n}] {st.name} · {step} …')
                 if self.mode == 'json': self._json({'ev': 'step', 'k': self.k, 'name': st.name, 'step': step})
             if unit is not None: st.unit = unit
             if total is not None: st.total = total
+            if reused is not None: st.reused = reused
             if est is not None: st.est = est
             if note is not None: st.note = note
             if done is not None:
@@ -214,12 +215,12 @@ class Progress:
             if self.mode == 'json': self._json_progress(st)
 
     def _json_progress(self, st, force=False):   # a progress event when anything changed; a count change alone waits JSON_INTERVAL unless forced (the caller holds the lock)
-        state = (st.step, st.total, st.unit, st.est, st.note, st.done)
+        state = (st.step, st.total, st.reused, st.unit, st.est, st.note, st.done)
         if state == st.jstate: return
         now = time.monotonic()
         if not force and st.jstate is not None and state[:-1] == st.jstate[:-1] and now - st.jlast < self.JSON_INTERVAL: return
         st.jlast, st.jstate = now, state
-        self._json({'ev': 'progress', 'k': self.k, 'name': st.name, 'step': st.step, 'done': st.done, 'total': st.total,
+        self._json({'ev': 'progress', 'k': self.k, 'name': st.name, 'step': st.step, 'done': st.done, 'total': st.total, 'reused': st.reused,
                     'unit': st.unit, 'est': st.est, 'note': st.note,
                     'frac': min(st.done / st.total, 0.99) if st.total and st.done is not None else None,
                     'eta': self._eta(st), 'elapsed': round(time.time() - st.t0, 3)})
@@ -3869,7 +3870,7 @@ class ShaderWatch:
         if step == 'cache check':
             return {'step': step, 'done': p['done'], 'total': p['total'], 'unit': 'shaders', 'note': f'{cached:,} cached'}
         if step == 'compiling':
-            return {'step': step, 'done': p.get('done', 0), 'total': p.get('total', 0), 'unit': 'shaders', 'note': f'{misses:,} not cached' if misses else ''}
+            return {'step': step, 'done': p.get('done', 0), 'total': p.get('total', 0), 'reused': cached, 'unit': 'shaders', 'note': f'{misses:,} not cached' if misses else ''}
         out = {'step': step}
         if 'done' in p: out['done'] = p['done']
         if 'total' in p: out['total'] = p['total']
