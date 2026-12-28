@@ -69,6 +69,39 @@ class GenEmbedTests(unittest.TestCase):
         self.assertIn('.section __TEXT,__dmmainx1', asm)
         self.assertNotIn('__dmmaintr', asm)
 
+    def make_code_plugins(self, rows, pages=0x4000):
+        patched, plugins = self.root / 'patched64', self.root / 'plugins'
+        for folder, name in ((patched, 'main'), (plugins, 'subsdk9')):
+            folder.mkdir()
+            (folder / f'{name}.patched.bin').write_bytes(bytes(0x10000))
+            (folder / f'{name}.fixups.tsv').write_text(
+                '# TEXT_END\t4000\n# PATCH_OFF\tc000\n# KEY_PAGE_OFF\t8000\n# KEY_PAGE_SIZE\t4000\n'
+            )
+        (plugins / 'code_plugins.tsv').write_text('# CODE_PLUGINS 1\nbase\tany\nlen\t20000\n' + rows)
+        (plugins / 'code_plugins.bin').write_bytes(b'\x1f\x20\x03\xd5' * (pages // 4))
+        return patched, plugins
+
+    def test_code_plugins_and_their_code_pages(self):
+        patched, plugins = self.make_code_plugins(
+            'module\tmain\t0\t10000\tAA\tgame\nmodule\tsubsdk9\t10000\t10000\tBB\tplugin\npage\tmain\t0\tany\n')
+        dst = self.root / 'embed_plugins.S'
+        flags = self.run_gen(patched, dst, ['main'], '--plugins', str(plugins)).stdout.strip()
+        asm = dst.read_text()
+        self.assertEqual(flags, '-Wl,-segprot,__DMmainW,rw,rw -Wl,-segprot,__DMsubsdk9W,rw,rw')
+        self.assertIn('.section __TEXT,__dmsubsdk9x0', asm)
+        self.assertIn(str(plugins / 'subsdk9.patched.bin'), asm)
+        self.assertIn(str(patched / 'main.patched.bin'), asm)
+        self.assertIn('.section __TEXT,__dm_exl', asm)
+        self.assertIn(str(plugins / 'code_plugins.bin'), asm)
+
+    def test_code_plugins_that_change_no_code(self):
+        patched, plugins = self.make_code_plugins(
+            'module\tmain\t0\t10000\tAA\tgame\nmodule\tsubsdk9\t10000\t10000\tBB\tplugin\n', pages=0)
+        dst = self.root / 'embed_plugins.S'
+        self.run_gen(patched, dst, ['main'], '--plugins', str(plugins))
+        self.assertIn('__dmsubsdk9x0', dst.read_text())
+        self.assertNotIn('__dm_exl', dst.read_text())
+
     @unittest.skipUnless(CAN_COMPILE, 'needs macOS clang and otool')
     def test_arm32_sections_match_loader_contract_after_linking(self):
         patched = self.root / 'patched'

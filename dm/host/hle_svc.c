@@ -1,6 +1,7 @@
 // Horizon kernel system calls (triggered by the SDK runtime once the SDK is loaded). Only what the P1 boot chain needs is implemented: memory layout + heap + query + debug output + timing.
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
 #include "dm.h"
+#include "hle_exl_pages.h"
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -1674,7 +1675,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t mask = (size_t)getpagesize() - 1, lo = dst & ~mask, hi = (dst + size + mask) & ~mask;
         if (mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE)) die("MapProcessMemory mprotect errno=%d", errno);
         dm_guest_write_prepare((void *)lo, hi - lo);
-        memcpy((void *)dst, (void *)src, size);
+        exl_code_read((void *)dst, src, size);
         if (dm_exl_view_add(dst, src, size)) {
             if (!g_gf_n) {
                 uintptr_t release_lo = (dst + mask) & ~mask, release_hi = (dst + size) & ~mask;

@@ -154,6 +154,7 @@ if [ -n "${PROGRAMS_TSV:-}" ]; then   # each program's modules under its tag (th
     cat "Gen/embed_p$PN.S" >> Gen/embed.S && rm "Gen/embed_p$PN.S"
   done < <(prog_rows); prog_back
 else J=(); [ -f "$(dirname "$ROMFS")/jit/jit.img" ] && J=(--jit "$(dirname "$ROMFS")/jit/jit.img")
+  [ -z "${DM_IOS_CODE_PLUGINS:-}" ] || J+=(--plugins "$DM_IOS_CODE_PLUGINS")   # the mods' code plugins and the code pages their start changes (build_ipa_from_nsp.py --code-plugin)
   F=$("${DM_PYTHON:-python3}" tools/gen_embed.py ${J[@]+"${J[@]}"} "$PATCHED" Gen/embed.S $MODS) || die "gen_embed"; fi
 echo "OTHER_LDFLAGS = \$(inherited) \$(DM_FRAMEWORKS) $F" >> Gen/dm.xcconfig
 # One program's tables into TD: the rewriter's, the shader tables and the launcher's settings
@@ -163,6 +164,7 @@ if grep -qE '^# ARCH[[:space:]]+(0x)?32([[:space:]]|$)' "$PATCHED/main.fixups.ts
   for f in "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv; do [ -f "$f" ] && { cp "$f" $TD/ || die "copy rewriter tables"; }; done
 else cp "$PATCHED"/*.fixups.tsv "$PATCHED"/*.gates.tsv "$PATCHED"/*.cuts.tsv "$PATCHED"/*.obs.tsv $TD/ || die "copy rewriter tables"; fi
 for f in "$PATCHED"/*.exefs.tsv; do [ -f "$f" ] && cp "$f" $TD/; done   # ExeFS code patches baked into the modules (patch_nso.py), present only when mods were baked in
+if [ -n "${DM_IOS_CODE_PLUGINS:-}" ]; then cp "$DM_IOS_CODE_PLUGINS"/*.tsv $TD/ || die "copy the code plugins' tables"; fi
 if [ -f "$PATCHED/nro.tsv" ]; then cp "$PATCHED/nro.tsv" $TD/ || die "copy the NRO table"; fi   # the NRO modules the game loads with nn::ro (hle_ro.c), embedded by gen_embed.py
 if [ "$GFXAPI" = nvn ]; then
   cp "$GD/shader_map.tsv" "$GD/c1_full.tsv" $TD/ || die "copy shader tables"

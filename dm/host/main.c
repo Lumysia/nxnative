@@ -158,7 +158,7 @@ static void host_preload(int argc, char **argv) {
         LOG("game arguments from the game profile: %s", DM_GAME_ARGS);
     }
     if (!n) n = profile_modules(argv[1], names);
-    n = dm_exl_mod_modules(names, n, 8);   // prepared code plugins of enabled mods (DM_ROMFS_OVERLAY, Mac only)
+    n = dm_exl_mod_modules(argv[1], names, n, 8);   // code plugins of enabled mods (DM_ROMFS_OVERLAY; on iOS those built into the app)
     load_modules(argv[1], names, n);
     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now

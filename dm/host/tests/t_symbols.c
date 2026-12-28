@@ -35,7 +35,12 @@ void guest_applet_wait(void) {}
 void hlecount_seal(void) {}
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture
 int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
-void dm_exl_sync_all(void) {}
+void dm_exl_inits_begin(void) {}
+void dm_exl_init_done(const module_t *m) { (void)m; }
+uint8_t *exl_span(size_t *len) { (void)len; return NULL; }
+uint8_t *exl_span_slot(const module_t *m, size_t *len) { (void)m; (void)len; return NULL; }
+int exl_capturing(void) { return 0; }
+uint8_t *exl_capture_reserve(size_t len) { (void)len; return NULL; }
 void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
 void thr_svc_leave(void) {}
 void dm_spin_wait(uint64_t r, uint64_t a) { (void)r; (void)a; }

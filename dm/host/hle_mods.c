@@ -109,7 +109,7 @@ void dm_mods_report(void) {
     romfs = mods_overlay("RomFS overlay", getenv("DM_ROMFS_OVERLAY"));
     aoc = mods_aoc_overlays();
     for (int i = 0; i < g_nmod; i++) {
-        if (g_mod[i].nro || !g_mod[i].dir || (mdir && !strcmp(g_mod[i].dir, mdir))) continue;
+        if (g_mod[i].nro || !g_mod[i].dir || (mdir && !strcmp(g_mod[i].dir, mdir) && !dm_exl_is_plugin(&g_mod[i]))) continue;
         LOG("mods: code plugin %s/%s", g_mod[i].dir, g_mod[i].name);
         plugins++;
     }

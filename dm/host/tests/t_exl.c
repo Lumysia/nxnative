@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../hle_svc.c"
+#include "../hle_exl_pages.c"
 #include "../hle_exl.c"
 
 static module_t test_mods[3];
@@ -48,6 +49,8 @@ int thr_limit_used(void) { return 0; }
 int dm_ue_heap_owns(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 void gate_obs_set(int id, void (*fn)(uint64_t *, int)) { (void)id; (void)fn; }
 void dm_guest_write_prepare(void *addr, size_t size) { (void)addr; (void)size; g_prep_calls++; }
+void dm_fault_hook_register(int (*fn)(void *, int, void *)) { (void)fn; }
+void dm_session_events_code_plugin(const char *name, const char *why) { (void)name; (void)why; }
 module_t *module_of(const void *p) {
     uintptr_t a = (uintptr_t)p;
     for (int i = 0; i < g_nmod; ++i) {
@@ -89,7 +92,7 @@ static void test_mod_discovery(const char *tmp) {
 
     setenv("DM_ROMFS_OVERLAY", romfs, 1);
     const char *names[16] = {"main", "subsdk2", "sdk"};   // subsdk2 clashes with existing module
-    int n = dm_exl_mod_modules(names, 3, 8);
+    int n = dm_exl_mod_modules(tmp, names, 3, 8);
     assert(n == 5);
     assert(!strcmp(names[0], "main"));
     assert(!strcmp(names[1], "subsdk2"));
@@ -101,7 +104,7 @@ static void test_mod_discovery(const char *tmp) {
 
     // When no sdk is listed (n == 1), plugins append after main rather than before it
     const char *only_main[16] = {"main"};
-    int n2 = dm_exl_mod_modules(only_main, 1, 8);
+    int n2 = dm_exl_mod_modules(tmp, only_main, 1, 8);
     assert(n2 == 4);
     assert(!strcmp(only_main[0], "main"));
     assert(strstr(only_main[1], "/subsdk2") != NULL);

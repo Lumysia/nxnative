@@ -111,7 +111,7 @@ typedef struct {
     uint8_t *base;             // Start address of the image (including the patch area) in the host address space
     size_t size;
     size_t guest_size;         // Horizon module span through MOD0's page-aligned bss end, excluding rewriter pages
-    uint8_t *span_slot;        // Mac contiguous startup reservation slot (start of pre-base patch area + image); NULL for JIT-placed or NRO modules
+    uint8_t *span_slot;        // slot in the startup modules' one reservation (start of pre-base patch area + image); NULL for JIT-placed or NRO modules, and on iOS without code plugins
     size_t span_len;
     uint64_t text_end, ro_off, data_off, key_page_off, key_page_size;   // From the rewriter fixups header
     uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3/UE3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
@@ -197,7 +197,7 @@ extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
 
 void load_modules(const char *dir, const char **names, int n);
 const char *dm_module_dir(void);   // the folder load_modules read the modules and the rewriter's tables from (the cheat engine reads main.changed.tsv there)
-uint8_t *dm_mod_rtld_slot(size_t *page_out);   // Mac contiguous startup reservation's 3-page slot below main for a stand-in rtld (loader.c); NULL if none
+uint8_t *dm_mod_rtld_slot(size_t *page_out);   // the startup modules' one reservation: its 3-page slot below main for a stand-in rtld (loader.c); NULL if none
 void run_module_inits(void);
 module_t *nro_find(const uint8_t sha256[32]);   // the mapped NRO with this hash (loader.c)
 int nro_refused(const uint8_t sha256[32]);      // an NRO the pack refused (an online SDK, nro.tsv "refused")
@@ -318,7 +318,10 @@ uint64_t dm_exl_rtld_size(void);
 int dm_exl_view_source_ok(uint64_t src, uint64_t size);
 void dm_exl_code_prepare(uint64_t src);   // prepares writable alias + changed.tsv for src's module outside g_map_lock / g_view_mu
 int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size);   // 0 ok, -1 out of memory or view table full
-int dm_exl_mod_modules(const char **names, int n, int room);   // adds prepared mod code plugins from DM_ROMFS_OVERLAY before sdk (Mac only); returns new count
+int dm_exl_mod_modules(const char *dir, const char **names, int n, int room);   // adds the mods' code plugins before sdk: prepared ones from DM_ROMFS_OVERLAY (Mac), those built into the app (iOS); returns new count
+int dm_exl_is_plugin(const module_t *m);   // a mod's code plugin that is in use
+void dm_exl_inits_begin(void);   // loader.c run_module_inits: before the first DT_INIT
+void dm_exl_init_done(const module_t *m);   // after each: plugin views go into the code, and after the last plugin's its code is final
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size);
 void dm_exl_sync_all(void);
 void dm_mods_report(void);   // once in main after preload joins (main.c): the mods the run starts with, as "mods:" lines (hle_mods.c), which scripts/bug_report.py reads
