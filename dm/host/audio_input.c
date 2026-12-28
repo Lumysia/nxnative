@@ -172,8 +172,10 @@ static int input_start_capture_locked(void) {
 // The session's end (hle_audio.c audio_end): the capture unit stops for good, so no callback of the platform's (dm_audio_input_process) is inside the image
 void dm_audio_input_end(void) {
     pthread_mutex_lock(&input_lock);
+    int started = input_started_count;
     input_started_count = 0;
     input_close_capture_locked();
+    if (started) dm_audio_input_platform_session_release();   // iOS: the app's audio session records no longer
     pthread_mutex_unlock(&input_lock);
 }
 
