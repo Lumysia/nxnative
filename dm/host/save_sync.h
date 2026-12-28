@@ -111,6 +111,9 @@ int save_sync_after_exit_user(const char *save, const char *title, int user);
 // It replaces a cloud save by the rules of the send after the exit: only no save, the one last synced or a damaged file; a cloud save changed since waits for the next start, and so does a
 // session's provisional save. 1 = in step (or the part does not sync), 0 = not: the store is in use, the cloud cannot be read or written now, or it waits for the next start
 int save_sync_send_user(const char *save, const char *title, const char *folder, int part);
+// The same for a front end that does the syncing itself (DM_SAVE_SYNC=0) while the game runs: it sends `copy`, the clone of one commit (<DM_SAVE_SNAPSHOTS>/<dir>/save, a snapshot event names
+// it), and leaves the save the host has open alone. One send of a part at a time
+int save_sync_send_copy(const char *save, const char *copy, const char *title, const char *folder, int part);
 
 // ---- what the platform provides (weak defaults in save_sync.c: plain POSIX; save_sync_apple.m wraps both in NSFileCoordinator on Mac and iOS) ----
 // Identity of the cloud file observed during fetch and checked under per-title write coordination before replacement:
