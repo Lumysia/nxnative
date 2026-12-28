@@ -3194,8 +3194,9 @@ def code_plugin_files(paths):
 def sign_code_plugins(py, repo, plugins, d, patched, work, env, logs, g, overlay=''):
     """The mods' code plugins of an iPhone build. A plugin changes the game's code when it starts, which iOS allows no app: its code pages are signed when the app is built. So the plugins'
     start runs here in the Mac host (headless and silent, on the modules the app gets; it ends before the game's own start) and every code page it changed is kept, twice at different
-    addresses, which tells what in a page is an address (dm/tools/code_plugins.py). Returns the folder build_ipa.sh takes as DM_IOS_CODE_PLUGINS: the rewritten plugins with their tables,
-    those pages, and the tables of code words the rewriter owns, which the host refuses to a plugin on the iPhone as it does here"""
+    addresses, which tells what in a page is an address (dm/tools/code_plugins.py). Two starts that agreed are kept for later builds with the same inputs
+    (kept_boots.py). Returns the folder build_ipa.sh takes as DM_IOS_CODE_PLUGINS: the rewritten plugins with their tables, those pages, and the tables of code words the rewriter owns,
+    which the host refuses to a plugin on the iPhone as it does here"""
     sys.path.insert(0, str(repo / 'dm/tools')); import code_plugins as cp
     PROG.add(1); PROG.stage('code plugins')
     if any(re.match(r'# ARCH\s+(?:0x)?32\b', ln) for ln in (patched / 'main.fixups.tsv').read_text(errors='replace').splitlines()):
@@ -3213,6 +3214,33 @@ def sign_code_plugins(py, repo, plugins, d, patched, work, env, logs, g, overlay
         for x in ('exefs', 'romfs'): (m / x).mkdir(parents=True)
         shutil.copyfile(p, m / 'exefs' / p.name)
         run([py, repo / 'scripts/prepare_mod.py', m], logs / f'code_plugin_{p.name}.log', env=env); mods.append(m)
+    def signed(caps):
+        first, second = caps
+        try: made = cp.make_set(first, second, out)
+        except cp.PluginError as e: raise BuildError(f'code plugins: {e}') from e
+        missing = [p.name for p in plugins if p.name not in made['plugins']]
+        if missing: raise BuildError(f'the Mac host left out {", ".join(missing)}: {logs / "code_plugins_start1.log"}')
+        return made
+    kept = kept_boots.Starts(fingerprint(kept_boots.FORMAT, {k: g.get(k, '') for k in kept_boots.LAYOUT}, [p.name for p in plugins],
+                                         *kept_boots.plugin_start(repo, patched, [m / 'exefs/nxnative' for m in mods], [o for o in overlay.split(':') if o])), g)
+    made = None
+    if caps := kept.restore(stage) if kept.found else None:
+        try: made = signed(caps); say(f'code plugins: the game is not started, its starts of {kept.date} are kept ({kept.file})')
+        except (BuildError, TypeError, ValueError) as e: say(f'[NOTE] code plugins: the kept starts ({kept.file}) are not used: {e}'); rmtree(out)
+    if made is None:
+        caps = start_code_plugins(cp, repo, mods, d, patched, stage, work, env, logs, g, overlay)
+        made = signed(caps); kept.keep(caps)
+    for p, m in zip(plugins, mods):
+        for f in (m / 'exefs/nxnative').iterdir():
+            if f.is_file(): shutil.copy2(f, out / f.name)
+    for f in patched.glob('*.changed.tsv'): shutil.copy2(f, out / f.name)
+    for n, off in made['refused'][:8]: say(f'[RED] code plugins: {n}+{off:#x} is a word the rewriter changed; the plugin\'s change there is left out, on the iPhone as on the Mac')
+    rmtree(stage)
+    PROG.end(f'{" ".join(made["plugins"])}: {made["pages"]} code pages')
+    return out
+
+
+def start_code_plugins(cp, repo, mods, d, patched, stage, work, env, logs, g, overlay):   # the two starts in the Mac host: the folders of their captures
     PROG.set(step='building the Mac host')
     host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     caps = []
@@ -3229,18 +3257,7 @@ def sign_code_plugins(py, repo, plugins, d, patched, work, env, logs, g, overlay
             with open(log, errors='replace') as f: PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(f, maxlen=20)).rstrip('\n'))
             raise BuildError('the code plugins did not finish their start in the Mac host ' + (f'within {CODE_PLUGIN_SECS} s' if rc is None else f'(exit {rc} after {time.time() - t0:.0f} s)') + f': {log}')
         caps.append(cap)
-    try: made = cp.make_set(*caps, out)
-    except cp.PluginError as e: raise BuildError(f'code plugins: {e}') from e
-    missing = [p.name for p in plugins if p.name not in made['plugins']]
-    if missing: raise BuildError(f'the Mac host left out {", ".join(missing)}: {log}')
-    for p, m in zip(plugins, mods):
-        for f in (m / 'exefs/nxnative').iterdir():
-            if f.is_file(): shutil.copy2(f, out / f.name)
-    for f in patched.glob('*.changed.tsv'): shutil.copy2(f, out / f.name)
-    for n, off in made['refused'][:8]: say(f'[RED] code plugins: {n}+{off:#x} is a word the rewriter changed; the plugin\'s change there is left out, on the iPhone as on the Mac')
-    rmtree(stage)
-    PROG.end(f'{" ".join(made["plugins"])}: {made["pages"]} code pages')
-    return out
+    return caps
 
 
 def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):

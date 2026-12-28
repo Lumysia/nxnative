@@ -15,6 +15,7 @@ usage: code_plugins.py <capture A> <capture B> <out>
 import struct
 import sys
 from pathlib import Path
+from typing import Any
 
 PAGE = 0x4000
 # Where a span can go in a 512 GB address space: the 64 GB above the GPU's range (0x1000000000 to 0x7000000000). Below that range iOS 27 keeps all but the first 6 GB for the shared cache, and
@@ -35,7 +36,7 @@ def read_capture(folder):
     lines = path.read_text().splitlines()
     if not lines or lines[0] != '# CODE_PLUGINS 1' or lines[-1] != 'end':
         raise PluginError(f'{path} is incomplete: the plugins\' start did not finish')
-    cap = {'modules': [], 'pages': [], 'refused': []}
+    cap: dict[str, Any] = {'modules': [], 'pages': [], 'refused': []}
     for line in lines[1:-1]:
         kind, *f = line.split('\t')
         if kind in ('base', 'len'):
@@ -106,7 +107,7 @@ def make_set(folder_a, folder_b, out, bases=BASES):
 
 def main():
     if len(sys.argv) != 4:
-        sys.exit(__doc__.strip().splitlines()[-1])
+        sys.exit((__doc__ or '').strip().splitlines()[-1])
     try:
         r = make_set(*sys.argv[1:])
     except PluginError as e:
