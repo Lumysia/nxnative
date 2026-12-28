@@ -1,4 +1,4 @@
-// Face buttons and player lights of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads (by letter with DM_PAD_LETTERS), by label
+// Face buttons, player lights and system gestures of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads (by letter with DM_PAD_LETTERS), by label
 // on a Nintendo pad; no physical controller is needed.
 #import "../pad_apple.h"
 #include <assert.h>
@@ -9,7 +9,18 @@
 @end
 @implementation TestButton
 @end
+@interface TestElement : NSObject
+@property GCSystemGestureState preferredSystemGestureState;
+@end
+@implementation TestElement
+@end
+@interface TestProfile : NSObject
+@property NSDictionary<NSString *, TestElement *> *buttons;
+@end
+@implementation TestProfile
+@end
 @interface TestController : NSObject
+@property TestProfile *physicalInputProfile;
 @property NSString *productCategory;
 @property GCControllerPlayerIndex playerIndex;
 @end
@@ -57,5 +68,15 @@ int main(void) { @autoreleasepool {
     for (int p = 0; p < 4; p++) { assert(dm_pad_lights(gc, p) == 1); assert(c.playerIndex == want[p]); }
     for (int p = 4; p < 8; p++) { c.playerIndex = GCControllerPlayerIndex2; assert(dm_pad_lights(gc, p) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset); }
     c.playerIndex = GCControllerPlayerIndex3; assert(dm_pad_lights(gc, -1) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset);
+    // System gestures: claimed and given back on Home, Share and Options, on a pad without a Share button too; the other buttons keep theirs
+    for (NSArray *names in @[@[GCInputButtonHome, GCInputButtonShare, GCInputButtonOptions, GCInputButtonMenu], @[GCInputButtonHome, GCInputButtonOptions, GCInputButtonMenu]]) {
+        NSMutableDictionary *buttons = [NSMutableDictionary new];
+        for (NSString *n in names) buttons[n] = [TestElement new];
+        c.physicalInputProfile = [TestProfile new]; c.physicalInputProfile.buttons = buttons;
+        dm_pad_system_gestures(gc, GCSystemGestureStateDisabled);
+        for (NSString *n in names) assert([buttons[n] preferredSystemGestureState] == ([n isEqualToString:GCInputButtonMenu] ? GCSystemGestureStateEnabled : GCSystemGestureStateDisabled));
+        dm_pad_system_gestures(gc, GCSystemGestureStateEnabled);
+        for (NSString *n in names) assert([buttons[n] preferredSystemGestureState] == GCSystemGestureStateEnabled);
+    }
     printf("t_pad_apple OK\n");
 } return 0; }

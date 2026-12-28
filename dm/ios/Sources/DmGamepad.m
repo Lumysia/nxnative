@@ -1144,7 +1144,7 @@ static int s2pad_blocked(void);
 static BOOL pad_listen(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (g) {
-        for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
+        dm_pad_system_gestures(c, GCSystemGestureStateDisabled);
         // Capture / Share takes a clean in-game screenshot (front_ios.m front_screenshot_take) in place of the system gesture
         GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
         if (share && !share.pressedChangedHandler) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
@@ -1295,7 +1295,7 @@ static void pads_reread(void) {
     [g_motion stopAccelerometerUpdates]; [g_motion stopDeviceMotionUpdates]; g_motion = nil;
     for (GCController *c in [g_listening copy]) {
         pad_unlisten(c);
-        if (c.extendedGamepad) for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateEnabled;   // pad_listen turned them off
+        if (c.extendedGamepad) dm_pad_system_gestures(c, GCSystemGestureStateEnabled);   // pad_listen turned them off
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) { dm_motion_detach(g_held[p], p); dm_pad_lights(g_held[p], -1); g_held[p] = nil; }
     if (g_merge) for (GCController *c in GCController.controllers) if (pad_usable(c)) { dm_motion_detach(c, 0); dm_pad_lights(c, -1); }   // every controller was player 1
