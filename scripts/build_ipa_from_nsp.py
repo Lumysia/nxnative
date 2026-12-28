@@ -1901,6 +1901,7 @@ def scan_nup(paths, want=None, program=None, packed_with=None):
     programs, the index of the one to pack (default: the highest, or the sibling a Switch 2 program's profile_program_of names unless want asks for this program); the title ID is its program ID.
     want: --title-id, that program's ID or the application's. packed_with: the program whose app this one goes into (in_programs). A sibling packed into the same app as a program of its own
     (the profile's programs, or packed_with) gets no copy of its RomFS beside this one's (DM_PROGRAMS already resolves sibling MountRom)"""
+    n = None
     try:
         n = pack_nup.Game(*paths)
         app, base, vers, dlc = pack_nup.scan(n, program)
@@ -1910,8 +1911,11 @@ def scan_nup(paths, want=None, program=None, packed_with=None):
         own = profile_programs(app) | ({packed_with} if packed_with is not None else set())
         n.apart = {i for i, (pid, _, _) in n.siblings.items() if pid in own}
     except (pack_nup.Error, OSError) as e:
+        if n is not None: n.close()
         raise BuildError(str(e) + ('; the NUPs of a folder are read as one game: keep one game per folder, or give the .nup file to pack in place of the folder' if len(paths) > 1 else '')) from e
-    if want is not None and want not in (app, n.application): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {n.path}, which holds {app:016X}')
+    if want is not None and want not in (app, n.application):
+        n.close()
+        raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {n.path}, which holds {app:016X}')
     return app, {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
 
 
