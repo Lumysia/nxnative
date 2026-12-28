@@ -1560,6 +1560,7 @@ class Programs(Base):
             with self.assertRaises(Stop): nsp.main(args)
         self.assertEqual(calls, [(fam['base'].name, 3 + 400 + 2)])   # combined multi-program size computed once
         self.assertEqual(stages, [('unpack v0', 3 + 400 + 2)])
+        prog.plan.assert_called_once_with(7)   # unpack, check, rewrite, shader split, Mac shaders, Mac host, Mac app
 
     def test_reused_provisional_profile_reconciles_stale_sibling_marker(self):
         # Retrying a multi-program NUP with a provisional profile created before 2cc4cda2 must replace
