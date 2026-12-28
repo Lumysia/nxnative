@@ -1032,6 +1032,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** iOS, physical Xbox/DualSense and physical USB GIP/XUSB hardware were not run with `DM_PAD_LETTERS=1`; the shared `pad_apple.h` adapter and USB decoders are verified by unit tests, and the Steam Controller ran on Ocarina of Time (`0400486024DEC000`) over USB and Bluetooth LE ([PR #3387](https://github.com/seedds/nxnative/pull/3387)).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072), a wired Steam Controller read by the host on an M1 Pro, macOS 27.2.1 (2026-11-24).
 
+### Minus answers late on a pad without a Share button
+
+- **Symptom:** with an Xbox One pad (or another without a Share button) on macOS or iOS, what Minus opens comes a moment after the press, while every other button is immediate and the frame times are steady.
+- **Cause:** the system puts its screenshot and recording gestures on the Share button, and on a pad without one on Options (View), which the host reads as Minus. While an element's gesture is enabled the system runs its recognizer first and passes the press on only once it is no gesture (`GCControllerElement.h`, `GCSystemGestureState`). The host turned the gestures off for Home and Share only.
+- **Fix:** `dm_pad_system_gestures` (`pad_apple.h`, Mac and iOS) turns them off for Options too; iOS gives all three back when the session ends. In a game such a pad's View button no longer takes the system's screenshot.
+- **Check:** `t_pad_apple` (a pad with and one without a Share button).
+- **Open:** the delay before and after was not measured on a physical pad.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), an Xbox Wireless Controller without a Share button, macOS 27.2.1.
+
 ### Raw HID controllers with wrapped unsigned axes, mouse collections or Consumer AC Back
 
 - **Symptom:** on the Mac, a raw HID gamepad such as the NVIDIA SHIELD Controller 2015 (USB `0955:7210`) has sticks pinned to an extreme and analog triggers stuck held, its touchpad/mouse report overwrites the left stick, and its Consumer-page Back button (`0x0C:0x224`) does nothing.

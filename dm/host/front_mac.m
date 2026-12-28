@@ -545,10 +545,10 @@ static GCExtendedGamepadValueChangedHandler const pad_gc_value_changed = ^(GCExt
     hidpad_gc_event(g.controller);
     pad_read(g);
 };
-// Home and Capture: without this macOS takes them as system gestures (Home opens the Games app). Capture takes a screenshot (shot_take), Home quits when it is held (hq_poll).
+// Home, Capture and Options: without this macOS takes them as system gestures (Home opens the Games app) and holds Options, the game's Minus, back (pad_apple.h). Capture takes a screenshot (shot_take), Home quits when it is held (hq_poll).
 // macOS 27 respects the claim when the Home button setting for apps lets the app decide (hq_log_setting names it in the log)
 static void pad_keep_system_buttons(GCController *c) {
-    for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
+    dm_pad_system_gestures(c, GCSystemGestureStateDisabled);
     c.extendedGamepad.buttonHome.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) { (void)b; (void)v; (void)down; if (g_in.pad_on) hq_poll(); };
     GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
     share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {

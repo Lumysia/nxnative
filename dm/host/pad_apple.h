@@ -1,4 +1,4 @@
-// A physical controller's face buttons and player lights, shared by the Mac front end (front_mac.m) and the iOS gamepad (DmGamepad.m). GameController names most pads' face
+// A physical controller's face buttons, player lights and system gestures, shared by the Mac front end (front_mac.m) and the iOS gamepad (DmGamepad.m). GameController names most pads' face
 // buttons by position, as on an Xbox pad (buttonA bottom, buttonB right, buttonX left, buttonY top), but a Nintendo pad's by their printed labels (buttonA is the right
 // button, marked A): a Switch Pro Controller (or a pad that presents itself as one) and Joy-Con (productCategory "Nintendo Switch Joy-Con (L)", "(R)", "(L/R)").
 // The Switch's layout is right A, bottom B, top X, left Y, so a Nintendo pad maps name for name and any other pad by position, or name for name too with DM_PAD_LETTERS (dm_input.h). Checked with a Pro Controller on the Mac
@@ -27,4 +27,9 @@ static inline int dm_pad_lights(GCController *c, int p) {
     int lit = p >= 0 && p < 4;
     c.playerIndex = lit ? (GCControllerPlayerIndex)p : GCControllerPlayerIndexUnset;
     return lit;
+}
+// The buttons the system puts gestures on: Home, Capture / Share, and on a pad without a Share button (an Xbox One pad's View) Options, the game's Minus. While a gesture is
+// enabled the system holds each press back until it knows the press is no gesture, so Minus reached the game late (GCControllerElement.h, GCSystemGestureState)
+static inline void dm_pad_system_gestures(GCController *c, GCSystemGestureState state) {
+    for (NSString *b in @[GCInputButtonHome, GCInputButtonShare, GCInputButtonOptions]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = state;
 }
