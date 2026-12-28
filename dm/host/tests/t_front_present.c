@@ -75,6 +75,10 @@ int main(void) {
     CHECK(front_mac_window_top("1") == FRONT_MAC_TOP_FLOAT, "DM_WINDOW_TOP=1 -> floating level only");
     CHECK(front_mac_window_top("2") == FRONT_MAC_TOP_FLOAT, "DM_WINDOW_TOP nonzero -> floating level only");
     CHECK(front_mac_window_top("spaces") == FRONT_MAC_TOP_SPACES, "DM_WINDOW_TOP=spaces -> on every Space");
+    CHECK(front_mac_window(NULL) == 0, "DM_WINDOW unset -> no window");
+    CHECK(front_mac_window("0") == 0, "DM_WINDOW=0 -> no window");
+    CHECK(front_mac_window("") == 1, "DM_WINDOW empty -> window");
+    CHECK(front_mac_window("1") == 1, "DM_WINDOW=1 -> window");
     CHECK(front_mac_window_background(NULL) == 0, "DM_WINDOW_BACKGROUND unset -> off");
     CHECK(front_mac_window_background("") == 0, "DM_WINDOW_BACKGROUND empty -> off");
     CHECK(front_mac_window_background("0") == 0, "DM_WINDOW_BACKGROUND=0 -> off");
