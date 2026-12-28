@@ -12,9 +12,7 @@ static void modules_unmap(void) {
         uint64_t pre = m->patch_off < 0 ? (uint64_t)-m->patch_off : 0;
         if (!munmap(m->base - pre, pre + m->size)) gone += pre + m->size;
     }
-#if !TARGET_OS_IPHONE
     if (g_mod_span && g_mod_span_len) munmap(g_mod_span, g_mod_span_len);
-#endif
     if (g_jit_base && g_jit_span) munmap(g_jit_base, g_jit_span);
     LOG("the end: %d modules given back (%.1f MB of images)", g_nmod, gone / 1048576.0);
 }

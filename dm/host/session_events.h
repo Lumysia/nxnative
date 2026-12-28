@@ -24,6 +24,9 @@ void dm_session_events_commit(int user, int n);
 // Record that commit n of user has its copy in DM_SAVE_SNAPSHOTS/<name>, with its save's hash (save_sync.c, off the game thread).
 void dm_session_events_snapshot(int user, int n, const char *hash, const char *name);
 
+// Record one mod code plugin once the plugins have started (hle_exl.c): why is empty for one in use, else the reason it is left out.
+void dm_session_events_code_plugin(const char *name, const char *why);
+
 // Record session end at most once per process (all async-signal-safe).
 void dm_session_events_end_quit(void);
 void dm_session_events_end_crash_sig(int sig);

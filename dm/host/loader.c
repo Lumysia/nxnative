@@ -12,6 +12,7 @@
 #include <libkern/OSCacheControl.h>
 #define DM_LOADER
 #include "hle.h"
+#include "hle_exl_pages.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
@@ -1111,6 +1112,23 @@ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
 }
 
 
+// The startup modules' one reservation, and in it the slot of the stand-in rtld an exlaunch plugin looks for below main (hle_exl.c)
+static uint8_t *g_mod_span;
+static size_t g_mod_span_page, g_mod_span_len;
+uint8_t *dm_mod_rtld_slot(size_t *page_out) {
+    if (!g_mod_span) return NULL;
+    if (page_out) *page_out = g_mod_span_page;
+    return g_mod_span;
+}
+// With code plugins whose changes are signed code pages, the reservation is the one those pages were made for (hle_exl_pages.c)
+static int mod_span_signed(int n) {
+    size_t len = 0; uint8_t *span = exl_span(&len);
+    if (!span) return 0;
+    g_mod_span = span; g_mod_span_len = len; g_mod_span_page = EXL_PAGE;
+    for (int i = 0; i < n; i++) if (!(g_mod[i].span_slot = exl_span_slot(&g_mod[i], &g_mod[i].span_len))) die("%s has no place among the signed code pages' modules", g_mod[i].name);
+    return 1;
+}
+
 // The dense ARM index may be followed by sparse Thumb entries. Both platforms
 // consume the same file, including older images with no Thumb entries.
 static void arm32_index(module_t *m, uint32_t gbase, size_t imgsz, uint8_t *code, size_t code_size,
@@ -1239,6 +1257,10 @@ static void map_image(module_t *m, const char *dir) {
     if (front) m->patch_len = z1;
     vm_address_t base = 0; uint8_t *slot = jit_slot(m, m->size, pre);
     if (slot) base = (vm_address_t)slot - pre;   // inside the jit layout's reservation
+    else if (m->span_slot) {
+        if (m->span_len != pre + m->size || mprotect(m->span_slot, m->span_len, PROT_READ | PROT_WRITE)) die("%s is %#llx bytes here, %#zx among the signed code pages' modules", m->name, (unsigned long long)(pre + m->size), m->span_len);
+        base = (vm_address_t)m->span_slot;
+    }
     else if (vm_allocate(mach_task_self(), &base, pre + m->size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("%s failed to reserve %#llx bytes of address space", m->name, (unsigned long long)(pre + m->size));
     base += pre;
     remap_at(m, base, x0, z0, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
@@ -1252,24 +1274,15 @@ static void map_image(module_t *m, const char *dir) {
         dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
     install_key_page(m);
 }
-static void mod_span_init(int n) { (void)n; }
-uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }
+static void mod_span_init(int n) { (void)mod_span_signed(n); }
 #else
-static uint8_t *g_mod_span;
-static size_t g_mod_span_page, g_mod_span_len;
-
-uint8_t *dm_mod_rtld_slot(size_t *page_out) {
-    if (!g_mod_span) return NULL;
-    if (page_out) *page_out = g_mod_span_page;
-    return g_mod_span;
-}
 
 // Reserve one contiguous virtual span for startup NSOs not placed by jit_slot: 3 pages at the bottom for an optional
 // stand-in rtld (hle_exl.c), then each module in load order (main, subsdk*, mod plugins, sdk) separated by a PROT_NONE
 // guard page. Guarantees Horizon's ascending address order (rtld < main < subsdks < sdk) even when small plugins would
 // otherwise land in an mmap gap below main, and keeps FAR modules' front patch areas strictly above the rtld slot.
 static void mod_span_init(int n) {
-    if (n <= 0) return;
+    if (n <= 0 || mod_span_signed(n)) return;
     long pg_raw = sysconf(_SC_PAGESIZE);
     size_t pg = pg_raw >= 0x4000 ? (size_t)pg_raw : 0x4000;
     size_t *offs = calloc((size_t)n, sizeof *offs), *lens = calloc((size_t)n, sizeof *lens);
@@ -1293,7 +1306,7 @@ static void mod_span_init(int n) {
         count++;
     }
     if (count) {
-        uint8_t *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *base = exl_capturing() ? exl_capture_reserve(total) : mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (base != MAP_FAILED) {
             g_mod_span = base; g_mod_span_page = pg; g_mod_span_len = total;
             for (int i = 0; i < n; i++) if (lens[i]) { g_mod[i].span_slot = base + offs[i]; g_mod[i].span_len = lens[i]; }
@@ -1489,6 +1502,7 @@ void load_modules(const char *dir, const char **names, int n) {
 // order crashed Little Busters! Converted Edition at its first log line (std::ostream::write on an unconstructed cout).
 // The timing is decided by nn::init::Start: after nninitStartup and _init_libc2, before nnMain (the 4th argument callback of Start).
 void run_module_inits(void) {
+    dm_exl_inits_begin();
     for (int i = g_nmod - 1; i >= 0; i--) {
         module_t *m = &g_mod[i];
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
@@ -1499,6 +1513,6 @@ void run_module_inits(void) {
         }
         LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
         ((void (*)(void))(m->base + m->init))();
-        dm_exl_sync_all();   // flush any persistent MapProcessMemory views before earlier modules' (e.g. main's) DT_INIT runs
+        dm_exl_init_done(m);   // flush any persistent MapProcessMemory views before earlier modules' (e.g. main's) DT_INIT runs
     }
 }

@@ -115,7 +115,12 @@ static uint64_t missing;
 uint64_t resolve_import(module_t *m, const char *name) { (void)m; (void)name; return (uint64_t)&missing; }
 int hle_implements(const char *name) { return !strcmp(name, "vkGetInstanceProcAddr") || !strcmp(name, "nvnBootstrapLoader"); }
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture
-void dm_exl_sync_all(void) {}
+void dm_exl_inits_begin(void) {}
+void dm_exl_init_done(const module_t *m) { (void)m; }
+uint8_t *exl_span(size_t *len) { (void)len; return NULL; }
+uint8_t *exl_span_slot(const module_t *m, size_t *len) { (void)m; (void)len; return NULL; }
+int exl_capturing(void) { return 0; }
+uint8_t *exl_capture_reserve(size_t len) { (void)len; return NULL; }
 
 typedef struct {
     Elf64_Sym sym[5];

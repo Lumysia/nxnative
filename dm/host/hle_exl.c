@@ -4,9 +4,11 @@
 // svcGetInfo 65001 (Mesosphere's current process, cur_proc_handle.cpp), and writes its hooks through a writable view of the code that svcMapProcessMemory makes (rw_pages.cpp).
 // Apple silicon maps 16 KB pages and exlaunch picks a 4 KB-aligned address for that view, so the same pages cannot appear there: the view is a copy, and the words it changed go
 // back into the code when the view is unmapped and after each module's DT_INIT (loader.c run_module_inits). A word the rewriter changed or moved (<module>.changed.tsv,
-// verified against build_id via code_write.h) is refused with a red line, as a cheat's code write is (hle_cheats.c). Mac only: iOS code pages are signed and cannot be written.
+// verified against build_id via code_write.h) is refused with a red line, as a cheat's code write is (hle_cheats.c). iOS code pages are signed and cannot be written: there the pages a start changes come signed with the app (hle_exl_pages.c).
 #include "hle.h"
 #include "code_write.h"
+#include "hle_exl_pages.h"
+#include "session_events.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <libkern/OSCacheControl.h>
@@ -19,10 +21,21 @@
 
 const uint32_t dm_exl_process_handle = 0xFFFF8001u;   // CUR_PROCESS_HANDLE, what GetInfo 65001 answers: the one process MapProcessMemory takes
 
-#if !TARGET_OS_IPHONE
-// Number of mod code plugins loaded via dm_exl_mod_modules; triggers the stand-in rtld without scanning unmodded games
 static int g_mod_plugins;
-#endif
+
+// The mods' code plugins of this run by name, for the front end (docs/frontends.md, `code_plugin`): why is empty for one that is loaded
+static struct { char name[16], why[200]; } g_plug[32];
+static int g_nplug;
+static void plug_note(const char *name, const char *why) {
+    int i = 0; while (i < g_nplug && strcmp(g_plug[i].name, name)) i++;
+    if (i == (int)(sizeof g_plug / sizeof *g_plug)) return;
+    if (i == g_nplug) { g_nplug++; strlcpy(g_plug[i].name, name, sizeof g_plug[i].name); }
+    strlcpy(g_plug[i].why, why, sizeof g_plug[i].why);
+}
+int dm_exl_is_plugin(const module_t *m) {
+    for (int i = 0; i < g_nplug; i++) if (!*g_plug[i].why && !strcmp(g_plug[i].name, m->name)) return 1;
+    return 0;
+}
 
 // ---------- The fake rtld: exlaunch asserts the first module it finds is rtld, which the host does not load. Three host pages laid out as a module: a text page (b . and the
 // MOD0 offset, as every NSO starts), a read-only page with an empty MOD0 and module path, and a data page. QueryMemory reports them as Code+RX, Code+R and CodeData+RW below main ----------
@@ -30,8 +43,9 @@ static uint8_t *g_rtld;
 static uint64_t g_rtld_page;
 
 #if TARGET_OS_IPHONE
-void dm_exl_fake_rtld(void) {}
+#define RTLD_TEXT_PROT PROT_READ   // only read: nothing runs the stand-in
 #else
+#define RTLD_TEXT_PROT (PROT_READ | PROT_EXEC)
 static int has_exl_sig(const module_t *m) {
     // Fallback detection for a manually loaded subsdk plugin (outside DM_ROMFS_OVERLAY): scan only its .rodata, never .bss
     if (m->nro || !m->loaded || !strcmp(m->name, "main") || !strcmp(m->name, "sdk")) return 0;
@@ -51,11 +65,14 @@ static int span_overlaps_modules(const uint8_t *a, size_t len) {
     }
     return 0;
 }
+#endif
 
 void dm_exl_fake_rtld(void) {
     if (g_rtld || !g_nmod) return;
     int plugin = g_mod_plugins > 0;
+#if !TARGET_OS_IPHONE
     for (int i = 0; i < g_nmod && !plugin; i++) plugin = has_exl_sig(&g_mod[i]);
+#endif
     if (!plugin) return;
 
     size_t pg = 0;
@@ -63,6 +80,7 @@ void dm_exl_fake_rtld(void) {
     if (slot) {
         if (!mprotect(slot, 3 * pg, PROT_READ | PROT_WRITE)) { g_rtld = slot; g_rtld_page = (uint64_t)pg; }
     }
+#if !TARGET_OS_IPHONE
     if (!g_rtld) {
         // Fallback when modules were not placed by the contiguous startup reservation (e.g. DM_JIT_SERVE)
         uint8_t *lowest = NULL;
@@ -81,6 +99,7 @@ void dm_exl_fake_rtld(void) {
             munmap(a, 3 * g_rtld_page);
         }
     }
+#endif
     if (!g_rtld) { LOG("[RED] exl: no room below the modules for a stand-in rtld; an exlaunch plugin will not find main"); return; }
 
     uint32_t *text = (uint32_t *)g_rtld;
@@ -90,7 +109,7 @@ void dm_exl_fake_rtld(void) {
     memcpy(mod0, "MOD0", 4);                         // the other offsets stay 0: no dynamic section, bss, eh_frame_hdr or module object
     uint32_t *path = mod0 + 8;
     path[0] = 0; path[1] = 4; memcpy(path + 2, "rtld", 5);   // nn::ro module path {zero, length, name}, which exlaunch logs
-    if (mprotect(g_rtld, g_rtld_page, PROT_READ | PROT_EXEC) || mprotect(g_rtld + g_rtld_page, g_rtld_page, PROT_READ)) {
+    if (mprotect(g_rtld, g_rtld_page, RTLD_TEXT_PROT) || mprotect(g_rtld + g_rtld_page, g_rtld_page, PROT_READ)) {
         LOG("[RED] exl: mprotect failed for stand-in rtld at %p (errno=%d)", (void *)g_rtld, errno);
         if (g_rtld == slot) (void)mprotect(g_rtld, 3 * g_rtld_page, PROT_NONE);
         else munmap(g_rtld, 3 * g_rtld_page);
@@ -99,7 +118,6 @@ void dm_exl_fake_rtld(void) {
     }
     LOG("exl: stand-in rtld at %p, below the modules for an exlaunch plugin's module walk", (void *)g_rtld);
 }
-#endif
 
 // QueryMemory for an address in the stand-in rtld: 1 with its page's region, 0 elsewhere
 int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
@@ -144,8 +162,8 @@ void dm_exl_code_prepare(uint64_t src) {
 
     dm_changed_t ch = {0};
     dm_changed_load(&ch, m, m->dir ? m->dir : dm_module_dir(), "exl");
-    uint8_t *alias = dm_code_alias_map(m);
-    if (!alias) LOG("[RED] exl: no writable alias of %s: a plugin's hooks into it are not written", m->name);
+    uint8_t *alias = exl_signed() ? NULL : dm_code_alias_map(m);
+    if (!alias && !exl_signed()) LOG("[RED] exl: no writable alias of %s: a plugin's hooks into it are not written", m->name);
 
     pthread_mutex_lock(&g_view_mu);
     if (!code_find_locked(m) && g_ncode < (int)(sizeof g_code / sizeof *g_code)) {
@@ -196,7 +214,7 @@ int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) {
 static void view_sync(view_t *v) {
     const module_t *m = module_of((void *)(uintptr_t)v->src);
     code_t *c = m ? code_find_locked(m) : NULL;
-    if (!c || !c->alias) return;
+    if (!c || (!c->alias && !exl_signed())) return;
     static int trace = -1;
     if (trace < 0) trace = getenv("DM_EXL_TRACE") != NULL;
     long pg = sysconf(_SC_PAGESIZE); if (pg <= 0) pg = 0x4000;
@@ -210,10 +228,16 @@ static void view_sync(view_t *v) {
         uint64_t off = base + i * 4;
         if (off < rx_end && dm_changed_hit(&c->changed, off, 4) != -1) {
             if (refused++ < 8) LOG("[RED] exl: a plugin writes %s+%#llx, which the rewriter changed or moved (or changed.tsv is missing): not written", m->name, (unsigned long long)off);
+            if (exl_capturing()) exl_page_refused(m, off);
             continue;
         }
+        if (off < rx_end && exl_signed()) {
+            if (exl_page_write(m, off, nw[i])) wrote++; else refused++;
+            continue;
+        }
+        if (off < rx_end && exl_capturing()) exl_page_touch(m, off);
         dm_guest_write_prepare((void *)(uintptr_t)(v->src + i * 4), 4);
-        *(volatile uint32_t *)(c->alias + off) = nw[i];
+        *(volatile uint32_t *)((c->alias ? c->alias : m->base) + off) = nw[i];
         if (off < rx_end) sys_icache_invalidate((void *)(uintptr_t)(v->src + i * 4), 4);
         if (old[i] != nw[i]) { if (refused++ < 8) LOG("[RED] exl: %s+%#llx written through the alias but the code still reads %#x", m->name, (unsigned long long)off, old[i]); continue; }
         if (wrote < 4 && trace) LOG("exl: %s+%#llx = %#x", m->name, (unsigned long long)off, nw[i]);
@@ -241,6 +265,37 @@ void dm_exl_sync_all(void) {
     pthread_mutex_unlock(&g_view_mu);
 }
 
+// ---------- The plugins' start ----------
+// run_module_inits: before the first DT_INIT, and after each. Once the last plugin has started, its code is final: the signed pages go in (iOS), or a capture for them is written
+static int g_init_plugins;
+static void plugins_out(const char *why) {
+    LOG("[RED] exl: the mods' code is left out: %s", why);
+    for (int i = 0; i < g_nplug; i++) if (!*g_plug[i].why) strlcpy(g_plug[i].why, why, sizeof g_plug[i].why);
+}
+static void plugins_report(void) {
+    for (int i = 0; i < g_nplug; i++) dm_session_events_code_plugin(g_plug[i].name, g_plug[i].why);
+}
+void dm_exl_inits_begin(void) {
+    for (int i = 0; i < g_nmod; i++) g_init_plugins += !g_mod[i].nro && g_mod[i].init && dm_exl_is_plugin(&g_mod[i]);
+    if (!g_init_plugins) {
+        if (exl_capturing()) die("exl capture: no code plugin is loaded");
+        plugins_report(); return;
+    }
+    exl_start_begin();
+}
+void dm_exl_init_done(const module_t *m) {
+    dm_exl_sync_all();
+    if (!g_init_plugins || !dm_exl_is_plugin(m) || --g_init_plugins) return;
+    if (exl_capturing()) { exl_capture_write(dm_exl_is_plugin); fflush(NULL); _exit(0); }
+    char why[200];
+    pthread_mutex_lock(&g_view_mu);
+    int ok = exl_start_end(why, sizeof why);
+    pthread_mutex_unlock(&g_view_mu);
+    if (!ok) plugins_out(why);
+    else if (exl_signed()) LOG("exl: the mods' code is in place, on the signed pages");
+    plugins_report();
+}
+
 // ---------- Code plugins of the mods switched on ----------
 // A front end switches a mod on by putting its RomFS folder in DM_ROMFS_OVERLAY (e.g. mods/<title ID>/<mod>/romfs). A mod with code has an Atmosphère exefs/ beside that folder
 // (subsdk<N>, main.npdm); the rewriter cannot run at launch, so scripts/prepare_mod.py rewrites the plugins once into <mod>/exefs/nxnative/ (<name>.patched.bin and its tables),
@@ -257,15 +312,64 @@ static int subsdk_cmp(const void *a, const void *b) {
     return na < nb ? -1 : na > nb ? 1 : strcmp(sa, sb);
 }
 
-int dm_exl_mod_modules(const char **names, int n, int room) {
+static const char *base_name(const char *s) { const char *b = strrchr(s, '/'); return b ? b + 1 : s; }
+static int name_index(const char *const *names, int n, const char *name) {
+    for (int k = 0; k < n; k++) if (!strcmp(base_name(names[k]), name)) return k;
+    return -1;
+}
 #if TARGET_OS_IPHONE
-    (void)names; (void)room;
+static int name_index_plug(const char *name) { for (int i = 0; i < g_nplug; i++) if (!strcmp(g_plug[i].name, name)) return 1; return 0; }
+#else
+// A second mod's plugin of a name that is taken: the first one keeps its own line for the front end
+static void plug_clash(const char *name) { for (int i = 0; i < g_nplug; i++) if (!strcmp(g_plug[i].name, name)) return; plug_note(name, "its name is taken by a module already loaded"); }
+#endif
+// Before sdk (if present), so load order stays main, subsdk*, sdk; otherwise at the end
+static void insert_module(const char **names, int n, const char *name) {
+    int pos = name_index(names, n, "sdk"); if (pos < 0) pos = n;
+    memmove(&names[pos + 1], &names[pos], (size_t)(n - pos) * sizeof *names);
+    names[pos] = name;
+}
+
+// The plugins built into the app (iOS): in when the whole set can be used, else the game runs without them
+static int signed_modules(const char *dir, const char **names, int n, int room) {
+#if !TARGET_OS_IPHONE
+    dir = getenv("DM_EXL_SIGNED");
+    if (!dir || !*dir) return n;
+#endif
+    char why[200] = "";
+    const char *plug[8];
+    int have = exl_set_open(dir, why, sizeof why);
+#if !TARGET_OS_IPHONE
+    if (have != 1) die("DM_EXL_SIGNED: %s", have ? why : "no code_plugins.tsv there");
+#endif
+    if (!have) return n;
+    int np = exl_set_plugins(plug, room < 8 ? room : 8), to = n;
+    for (int i = 0; i < np; i++) {
+        plug_note(plug[i], "");
+        if (name_index(names, to, plug[i]) >= 0) continue;
+        const char *file = plug[i];
+#if !TARGET_OS_IPHONE
+        char path[1100]; snprintf(path, sizeof path, "%s/%s", dir, plug[i]);
+        if (!(file = strdup(path))) die("DM_EXL_SIGNED: out of memory");   // the set's folder holds the rewritten plugins too
+#endif
+        insert_module(names, to++, file);
+    }
+    if (have == 1 && exl_set_place(names, to, why, sizeof why)) { g_mod_plugins = np; return to; }
+    plugins_out(why);
+    int kept = 0;
+    for (int k = 0; k < to; k++) if (name_index(plug, np, base_name(names[k])) < 0) names[kept++] = names[k];
+    g_mod_plugins = 0;
+    return kept;
+}
+
+static int overlay_modules(const char **names, int n, int room) {
+#if TARGET_OS_IPHONE
+    (void)room;
 #else
     int added = 0;
 #endif
     const char *ov = getenv("DM_ROMFS_OVERLAY");
-    if (!ov || !*ov || n < 1) return n;
-    char *list = strdup(ov); if (!list) return n;
+    char *list = ov && *ov ? strdup(ov) : NULL; if (!list) return n;
     for (char *save = NULL, *rd = strtok_r(list, ":", &save); rd; rd = strtok_r(NULL, ":", &save)) {
         char root[1024]; strlcpy(root, rd, sizeof root);
         size_t l = strlen(root); while (l > 1 && root[l - 1] == '/') root[--l] = 0;
@@ -297,27 +401,25 @@ int dm_exl_mod_modules(const char **names, int n, int room) {
         if (nf > 1) qsort(found, (size_t)nf, sizeof *found, subsdk_cmp);
         for (int j = 0; j < nf; j++) {
 #if TARGET_OS_IPHONE
-            LOG("[RED] exl: %s/%s left out: mod code plugins are not supported on iOS (signed code pages)", exefs, found[j]);
+            if (name_index(names, n, found[j]) >= 0 || name_index_plug(found[j])) continue;
+            LOG("[RED] exl: %s/%s left out: the app was built without it (build_ipa_from_nsp.py --code-plugin)", exefs, found[j]);
+            plug_note(found[j], "the app was built without it");
 #else
             snprintf(f, sizeof f, "%s/%s.patched.bin", prep, found[j]);
             snprintf(fx, sizeof fx, "%s/%s.fixups.tsv", prep, found[j]);
             if (access(f, R_OK) || access(fx, R_OK)) {
                 LOG("[RED] exl: %s/%s is not prepared (scripts/prepare_mod.py): the mod's code is left out", exefs, found[j]);
+                plug_note(found[j], "it is not prepared");
                 continue;
             }
-            int clash = 0;
-            for (int k = 0; k < n; k++) { const char *b = strrchr(names[k], '/'); clash |= !strcmp(b ? b + 1 : names[k], found[j]); }
-            if (clash) { LOG("[RED] exl: %s/%s has the name of a module already loaded: left out", exefs, found[j]); continue; }
-            if (added == room) { LOG("[RED] exl: more than %d mod code plugins: %s/%s left out", room, exefs, found[j]); continue; }
+            if (name_index(names, n, found[j]) >= 0) { LOG("[RED] exl: %s/%s has the name of a module already loaded: left out", exefs, found[j]); plug_clash(found[j]); continue; }
+            if (added == room) { LOG("[RED] exl: more than %d mod code plugins: %s/%s left out", room, exefs, found[j]); plug_note(found[j], "too many code plugins"); continue; }
             size_t nml = strlen(prep) + strlen(found[j]) + 2;
             char *nm = malloc(nml);
             if (!nm) continue;
             snprintf(nm, nml, "%s/%s", prep, found[j]);
-            // Insert before sdk (if present) so load order stays main, subsdk*, sdk; otherwise append at the end
-            int pos = n;
-            for (int k = 0; k < n; k++) { const char *b = strrchr(names[k], '/'); if (!strcmp(b ? b + 1 : names[k], "sdk")) { pos = k; break; } }
-            memmove(&names[pos + 1], &names[pos], (size_t)(n - pos) * sizeof *names);
-            names[pos] = nm; n++; added++; g_mod_plugins++;
+            insert_module(names, n, nm); n++; added++; g_mod_plugins++;
+            plug_note(found[j], "");
             LOG("exl: mod code plugin %s/%s", exefs, found[j]);
 #endif
         }
@@ -325,4 +427,14 @@ int dm_exl_mod_modules(const char **names, int n, int room) {
     }
     free(list);
     return n;
+}
+
+int dm_exl_mod_modules(const char *dir, const char **names, int n, int room) {
+    const char *on = getenv("DM_CODE_PLUGINS");
+    if (n < 1 || (on && !strcmp(on, "0"))) return n;
+#if TARGET_OS_IPHONE
+    return overlay_modules(names, signed_modules(dir, names, n, room), room);
+#else
+    return signed_modules(dir, names, overlay_modules(names, n, room), room);
+#endif
 }

@@ -38,6 +38,7 @@ int dm_exl_rtld_query(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *s
 uint64_t dm_exl_rtld_base(void) { return 0; }
 uint64_t dm_exl_rtld_size(void) { return 0; }
 int dm_exl_view_source_ok(uint64_t src, uint64_t size) { (void)src; (void)size; return 0; }
+void exl_code_read(void *dst, uint64_t src, uint64_t size) { memcpy(dst, (const void *)(uintptr_t)src, size); }
 void dm_exl_code_prepare(uint64_t src) { (void)src; }
 int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
 int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }

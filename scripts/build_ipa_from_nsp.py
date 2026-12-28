@@ -3175,6 +3175,74 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     return out
 
 
+CODE_PLUGIN_SECS = 120   # the longest start of the code plugins in the Mac host: it ends by itself before the game's own start, a few seconds after the host's
+
+
+def code_plugin_files(paths):
+    """--code-plugin files in load order, checked before the build starts."""
+    out = []
+    for p in map(lambda x: Path(os.path.expanduser(x)).absolute(), paths or ()):
+        if not re.fullmatch(r'subsdk[0-9]{1,3}', p.name): raise BuildError(f'--code-plugin {p}: a code plugin is a file named subsdk<N>')
+        if not p.is_file(): raise BuildError(f'--code-plugin {p}: no such file')
+        with p.open('rb') as f: magic = f.read(4)
+        if magic != b'NSO0': raise BuildError(f'--code-plugin {p}: not an NSO')
+        if any(q.name == p.name for q in out): raise BuildError(f'--code-plugin: two plugins are named {p.name}; a game loads one module of a name')
+        out.append(p)
+    return out
+
+
+def sign_code_plugins(py, repo, plugins, d, patched, work, env, logs, g, overlay=''):
+    """The mods' code plugins of an iPhone build. A plugin changes the game's code when it starts, which iOS allows no app: its code pages are signed when the app is built. So the plugins'
+    start runs here in the Mac host (headless and silent, on the modules the app gets; it ends before the game's own start) and every code page it changed is kept, twice at different
+    addresses, which tells what in a page is an address (dm/tools/code_plugins.py). Returns the folder build_ipa.sh takes as DM_IOS_CODE_PLUGINS: the rewritten plugins with their tables,
+    those pages, and the tables of code words the rewriter owns, which the host refuses to a plugin on the iPhone as it does here"""
+    sys.path.insert(0, str(repo / 'dm/tools')); import code_plugins as cp
+    PROG.add(1); PROG.stage('code plugins')
+    if any(re.match(r'# ARCH\s+(?:0x)?32\b', ln) for ln in (patched / 'main.fixups.tsv').read_text(errors='replace').splitlines()):
+        raise BuildError('--code-plugin: not for a 32-bit game')
+    if uses_jit(d / 'ExeFS'): raise BuildError('--code-plugin: not for a game that makes code through nn::jit')
+    taken = {f.name.split('.')[0] for f in patched.glob('*.fixups.tsv')}
+    for p in plugins:
+        if p.name in taken: raise BuildError(f'--code-plugin {p}: the game has a module of the name {p.name}')
+    PROG.set(step='rewriting the plugins')
+    out, stage = work / 'code_plugins', work / 'tmp/code_plugins'
+    rmtree(out); rmtree(stage)
+    mods = []
+    for i, p in enumerate(plugins):
+        m = stage / f'mod{i}'
+        for x in ('exefs', 'romfs'): (m / x).mkdir(parents=True)
+        shutil.copyfile(p, m / 'exefs' / p.name)
+        run([py, repo / 'scripts/prepare_mod.py', m], logs / f'code_plugin_{p.name}.log', env=env); mods.append(m)
+    PROG.set(step='building the Mac host')
+    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    caps = []
+    for i, base in enumerate(cp.CAPTURE_BASES):
+        cap, rd, log = stage / f'start{i + 1}', stage / f'run{i + 1}', logs / f'code_plugins_start{i + 1}.log'
+        for x in (cap, rd / 'save', rd / 'temp', rd / 'msl'): x.mkdir(parents=True)
+        henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_KEEP_ALIAS_CUTS='1',
+                    DM_ROMFS_OVERLAY=':'.join([str(m / 'romfs') for m in mods] + ([overlay] if overlay else [])), DM_SDCARD=str(rd / 'sdmc'), DM_NETWORK='off', DM_EXL_CAPTURE=str(cap), DM_EXL_BASE=hex(base))
+        for k in ('DM_CODE_PLUGINS', 'DM_EXL_SIGNED', 'DM_EVENTS'): henv.pop(k, None)
+        PROG.set(step=f'starting the plugins ({i + 1} of {len(cp.CAPTURE_BASES)})')
+        t0 = time.time(); rc = boot_mac(host, patched, henv, rd, log, CODE_PLUGIN_SECS)
+        if rc != 0:
+            PROG.end(ok=False)
+            with open(log, errors='replace') as f: PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(f, maxlen=20)).rstrip('\n'))
+            raise BuildError('the code plugins did not finish their start in the Mac host ' + (f'within {CODE_PLUGIN_SECS} s' if rc is None else f'(exit {rc} after {time.time() - t0:.0f} s)') + f': {log}')
+        caps.append(cap)
+    try: made = cp.make_set(*caps, out)
+    except cp.PluginError as e: raise BuildError(f'code plugins: {e}') from e
+    missing = [p.name for p in plugins if p.name not in made['plugins']]
+    if missing: raise BuildError(f'the Mac host left out {", ".join(missing)}: {log}')
+    for p, m in zip(plugins, mods):
+        for f in (m / 'exefs/nxnative').iterdir():
+            if f.is_file(): shutil.copy2(f, out / f.name)
+    for f in patched.glob('*.changed.tsv'): shutil.copy2(f, out / f.name)
+    for n, off in made['refused'][:8]: say(f'[RED] code plugins: {n}+{off:#x} is a word the rewriter changed; the plugin\'s change there is left out, on the iPhone as on the Mac')
+    rmtree(stage)
+    PROG.end(f'{" ".join(made["plugins"])}: {made["pages"]} code pages')
+    return out
+
+
 def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=None):
     """Shaders no game file holds, made at run time: a Vulkan game without SPIR-V files (Super Mario Galaxy: Hagi's GX shaders, from its pipeline database) or an OpenGL game whose GLSL is put
     together at run time (Balatro: LÖVE adds its header and its built-in code to each of the game's shader files, in Lua). The game boots in the Mac host (headless and silent, starting with
@@ -4717,6 +4785,7 @@ def parse_args(argv):
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
     ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) layered over the game\'s RomFS, in priority order: the first wins (repeatable or :-separated; packed into the iPhone or Mac app, or set in the Mac run command); their shaders are built beside the game\'s')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
+    ap.add_argument('--code-plugin', action='append', metavar='FILE', help='a mod\'s code plugin (an exlaunch-style exefs/subsdk<N>) to build into an iPhone app or game framework. May be repeated, in load order. The plugin starts twice in the Mac host (Apple silicon) during the build, and the code it changes is signed with the app. On the Mac plugins load at launch instead (scripts/prepare_mod.py)')
     ap.add_argument('--platform', choices=('ios', 'ios-framework', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); ios-framework = a game framework for an app that hosts the engine: -o names a folder that gets DmGame.framework (unsigned) and, beside it, shaders/, pipelines/ and data/ (dm/ios/tools/build_framework.sh, docs/frontends.md); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
@@ -5044,6 +5113,9 @@ def _main(args, cleanup):
         env.pop('DM_EXEFS_PATCHES', None)
     overlay_spec = resolve_romfs_overlays(romfs_overlay)
     if overlay_spec: say(f'RomFS overlay folders: {overlay_spec}' if mac and not mac_pack else f'mod folders packed into the app: {overlay_spec}')
+    plugins = code_plugin_files(getattr(args, 'code_plugin', None))
+    if plugins and mac: raise BuildError('--code-plugin is for iPhone builds: on the Mac a mod\'s code plugins load at launch, once scripts/prepare_mod.py has prepared them (docs/frontends.md)')
+    if plugins: say(f'code plugins built into the app: {", ".join(p.name for p in plugins)}')
     want = args.title_id or TITLE_ID
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
     expect_raw = (getattr(args, 'expect_title_id', None) or '').strip()
@@ -5486,6 +5558,7 @@ def _main(args, cleanup):
         warn_unmatched_exefs_patches(exefs_spec, [patched] + [r['row'][2] for r in programs.values()], [game / 'ExeFS'])
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
+    if programs and plugins: raise BuildError('--code-plugin: not for a game of several programs')
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')
     if not prepare_xcode and free_gb(out_ipa.parent) < 5: raise BuildError(f'less than 5 GB free on the volume of {out_ipa.parent}')
     say('preparing the Xcode project' if prepare_xcode else f'building the IPA → {out_ipa}')
@@ -5493,6 +5566,8 @@ def _main(args, cleanup):
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
     if ios_variant:
         ipa_env.update(DM_IOS_VARIANT=str(ios_variant), PATCHED=str(ios_variant / 'patched'))
+    ipa_env.pop('DM_IOS_CODE_PLUGINS', None)
+    if plugins: ipa_env['DM_IOS_CODE_PLUGINS'] = str(sign_code_plugins(py, repo, plugins, game, Path(ipa_env['PATCHED']), work, env, logs, g, overlay_spec))
     if overlay_spec: ipa_env['DM_IOS_ROMFS_OVERLAY'] = overlay_spec   # build_ipa.sh packs them as <App>/mods/<NNN>, which main.m layers over the RomFS
     else: ipa_env.pop('DM_IOS_ROMFS_OVERLAY', None)
     ipa_env.pop('FONT_PY', None)

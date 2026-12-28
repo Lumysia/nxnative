@@ -196,7 +196,7 @@ cheats: $(B)/t_cheats
 run: $(B)/t_fs_archive
 $(B)/t_fs_archive: t_fs_archive.c t_fs_stub.c ../hle_fs.c ../arh1.h ../hle_account_users.c ../account_users.h ../romfs_image.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_fs_archive.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
-$(B)/t_exl: t_exl.c memory_profile/game_profile.h ../hle_exl.c ../hle_svc.c ../code_write.h ../hle.h ../dm.h | $(B)
+$(B)/t_exl: t_exl.c memory_profile/game_profile.h ../hle_exl.c ../hle_exl_pages.c ../hle_exl_pages.h ../hle_svc.c ../code_write.h ../hle.h ../dm.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Imemory_profile -I.. -framework CoreFoundation -o $@ t_exl.c
 .PHONY: exl
 exl: $(B)/t_exl

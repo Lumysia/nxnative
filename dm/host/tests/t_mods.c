@@ -25,6 +25,8 @@ int g_nmod;
 struct dm_flags g_flag;
 static char g_dir[1024], g_plugin_dir[1100];
 const char *dm_module_dir(void) { return g_dir; }
+static const module_t *g_signed_plugin;
+int dm_exl_is_plugin(const module_t *m) { return m == g_signed_plugin; }
 
 // The cheat engine as the menu sees it (hle_cheats.c accessors)
 static struct { const char *name; int kind, on; } g_cheats[40];
@@ -123,6 +125,13 @@ int main(void) {
     CHECK(has("[dm] mods: master code on: Master code\n"), "cheats: a master code runs every pass, so it is listed");
     CHECK(!has("Moon jump") && !has("Broken") && !has("credits"), "cheats: off, broken and label rows stay out");
     CHECK(has("[dm] mods: 2 ExeFS patches baked in, 1 RomFS overlay, 4 add-on content overlays, 1 code plugin, 2 cheats on\n"), "the closing count");
+
+    // 2a. iPhone: a plugin signed with the app sits beside the game's modules
+    test_mods[2].dir = g_dir; g_signed_plugin = &test_mods[2];
+    g_log[0] = 0; dm_mods_report();
+    snprintf(p, sizeof p, "[dm] mods: code plugin %s/subsdk9\n", g_dir);
+    CHECK(has(p) && count("code plugin ") == 1 && has(", 1 code plugin,"), "plugin: one signed with the app is listed and counted");
+    g_signed_plugin = NULL; test_mods[2].dir = g_plugin_dir;
 
     // 2b. Safe mode holds the master codes; a plain cheat turned on still counts
     g_safe = 1;
