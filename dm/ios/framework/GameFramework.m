@@ -122,6 +122,7 @@ const char *dm_game_start(void) {
     }
     if (freopen(log.fileSystemRepresentation, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     bundle_switches(dm);
+    dm_game_init(dm.fileSystemRepresentation);   // dm/game_profile.tsv, before the first DM_GAME_* read: it is not beside the executable, which is the app's
     dm_session_events_init(r, dm_save_title(), 1);
     if ([fm fileExistsAtPath:[dm stringByAppendingPathComponent:@"programs.txt"]]) {
         fprintf(stderr, "[RED] boot: a game of several programs is not supported in a game framework\n");

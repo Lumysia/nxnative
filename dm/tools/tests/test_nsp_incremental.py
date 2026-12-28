@@ -274,6 +274,32 @@ class DeriveProfile(Base):
         self.derive()
         self.assertFalse(copied.exists())
 
+    def test_derived_profile_keeps_generated_gl_capture_list_across_copied_file_refresh(self):
+        self.derive()
+        self.later_stages()
+        generated = '# GLSL shader stages captured during GLSLC boot\n5af104ec5292c8b1.vert\nb415201fc53812c3.frag\n'
+        (self.pdir / 'gl_capture.tsv').write_text(generated)
+
+        # Updating or removing a copied file keeps both the NVN split tables and the derived build's own GL capture list.
+        (self.src / 'pso_manifest.tsv').write_text('S\tk3\tpixel\n')
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertEqual((self.pdir / 'pso_manifest.tsv').read_text(), 'S\tk3\tpixel\n')
+
+        (self.src / 'pso_manifest.tsv').unlink()
+        (self.src / 'gl_capture.tsv').write_text('0123456789abcdef.vert\n')   # registered list stays ignored by another build
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertFalse((self.pdir / 'pso_manifest.tsv').exists())
+
+        # Changing a split input still starts fresh without carrying the previous build's capture list.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'pad_layout\tfull\n')
+        self.derive()
+        self.assert_fresh()
+        self.assertFalse((self.pdir / 'gl_capture.tsv').exists())
+
     def test_derived_main_without_frame_step_stubs_keeps_the_games_step(self):
         source = self.src / 'game.tsv'; source.write_text(source.read_text() + 'fps_target\t60\n')
         (self.src / 'patches.py').write_text(f'def frame_step(ctx): pass\nFRAME_STEP = {{"{BID}": frame_step}}\n')   # stubs for the registered main only, never run
@@ -352,6 +378,46 @@ class DeriveProfile(Base):
         self.assertEqual(aliases, ['0x80000000', '0x50000000'])   # the second boot runs on the resized layout, and there is no third
         self.assertEqual((g.get('mem_alias'), g.values('mem_used')), ('0x50000000', []))   # the host charges the used memory it reports: no module size to make up for
         self.assertIn('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', g.table('game.tsv').read_text())
+
+    def test_a_heap_check_whose_boot_stopped_early_runs_again(self):   # its stamp counted as a finished check, so every later build kept the guessed heap (GitHub issues #4157 and #3782: exit 0 before nnMain)
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\nmem_reserve\t0x140000000\nmem_stack\t0x10000000\napp_pool\t0xcd500000\n')
+        logs = self.tmp / 'logs'; logs.mkdir(); patched = self.tmp / 'work/patched_v65536'; patched.parent.mkdir(); patched.with_name(patched.name + '.key').write_text('a' * 64 + '\n')
+        too_big = ('>>> nninitStartup\n[dm] SetHeapSize OOM: req 0xc6600000 > cap 0x8000000\n', 134); fits = ('>>> nninitStartup\n[dm] [mem] heap 3.10 GB (heap region 3.12 GB)\n', None)
+        def build(*boots):   # main's rule: the check runs unless the profile's stamp says it is done. boots: the host log and exit code (None: still running) of each boot to come; (boots taken, mem_alias after them)
+            left, g = list(boots), game.Game(self.pdir)
+            def boot(*args): text, rc = left.pop(0); (logs / 'heap_check.log').write_text(text); return rc
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+                if not nsp.heap_checked(g): g = nsp.heap_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, g)
+            return len(boots) - len(left), g.get('mem_alias')
+        def stamps(): return [l.split(', ', 1)[1] for l in (self.pdir / 'game.tsv').read_text().splitlines() if l.startswith('# heap check: ')]
+        for how, first, sized, then, last in (
+                ('the host stopped before nnMain (exit 0)', [('>>> nninitStartup\n[dm] svcExitProcess\n', 0)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('no nnMain within the time limit', [('>>> nninitStartup\n', None)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('the heap request did not fit, then the host stopped before nnMain (exit 1); set mem_alias', [too_big, ('>>> nninitStartup\n', 1)], '0x58000000', [fits], 'heap 3.10 GB'),
+                ('the host stopped before the end of the check window (exit 134)', [('>>> nnMain\n', 134)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias')):
+            with self.subTest(how):
+                shutil.rmtree(self.pdir, ignore_errors=True); self.derive(); nsp.PROG.reset_mock()
+                self.assertEqual(build(*first), (len(first), sized)); said, end, stamped = nsp.PROG.say.call_args, nsp.PROG.end.call_args, stamps()
+                with (self.pdir / 'game.tsv').open('a') as f: f.write(f'\n# address regions: 2026-12-27, no address regions (rewrite {"a" * 12})\n')   # the region check of the same build
+                self.assertEqual(build(*then), (len(then), '0x58000000'), 'the next build, whose host gets the game to its heap request')
+                self.assertEqual((stamped, stamps()), ([how], [last]))   # one stamp, which says how the last check ended
+                self.assertEqual(nsp.region_checked(game.Game(self.pdir), patched), 'set ' not in last)   # another layout: the region check runs again
+                self.assertEqual(build(fits), (0, '0x58000000'), 'the check is done')
+                self.assertIn('[RED] heap check: ' + how.partition('; ')[0] + ': the next build checks again', said.args[0]); self.assertTrue(end.kwargs['warn'])
+        shutil.rmtree(self.pdir); self.derive()   # a game that sets no heap: still running at the end of its time in nnMain, so the check is done
+        self.assertEqual((build(('>>> nnMain\n', None)), stamps(), build(fits)), ((1, '0x118000000'), ['no heap set'], (0, '0x118000000'))); self.assertFalse(nsp.PROG.end.call_args.kwargs.get('warn'))
+
+    def test_a_finished_heap_check_stays_done(self):   # the stamps of earlier versions too; only one whose last boot stopped early is not
+        for how, done in (('heap 3.10 GB', True), ('no heap set; set stdalloc_cap', True), ('the heap request did not fit, then heap 3.10 GB; set mem_alias, depth_mode', True),
+                          ('the heap request did not fit', True), ('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', True),
+                          ('the host stopped before nnMain (exit 0)', False), ('the host stopped before nnMain (exit 134); set depth_mode', False), ('no nnMain within the time limit', False),
+                          ('the heap request did not fit, then the host stopped before nnMain (exit -6); set mem_alias', False)):
+            with self.subTest(how):
+                self.derive(); p = self.pdir / 'game.tsv'; text = p.read_text()
+                self.assertFalse(nsp.heap_checked(game.Game(self.pdir)))
+                p.write_text(text + f'\n# heap check: 2026-12-17, {how}\n')
+                self.assertEqual(nsp.heap_checked(game.Game(self.pdir)), done)
+                p.write_text(text)
 
     def check_boot(self, name, log):   # a check on the derived profile, whose boot writes this log; the profile after it
         logs = self.tmp / 'logs'; logs.mkdir(exist_ok=True); patched = self.tmp / 'work/patched_v65536'
@@ -687,11 +753,26 @@ class DlcOnlyShaders(Base):
         self.assertTrue(nsp.optional_shader_change(g, tables))
 
     def test_partial_build_includes_new_gameplay_captures(self):
-        known, captured = 'a' * 16, 'b' * 16
+        known, captured, modded = 'a' * 16, 'b' * 16, 'c' * 16
         (self.src / 'shader_map.tsv').write_text(f'vs_other.bin\t0\tvertex\t{known}\t/base.shader\n'
-                                                f'ps_other.bin\t0\tpixel\t{captured}\t/glslc_play/capture.glslc#GLSLC@0x0\n')
+                                                f'ps_other.bin\t0\tpixel\t{captured}\t/glslc_play/capture.glslc#GLSLC@0x0\n'
+                                                f'ps_other.bin\t1\tpixel\t{modded}\t/mods/mod.bin#GLSLC@0x0\n')
         (self.src / 'shader_seen.tsv').write_text(f'{known}\n')
-        self.assertEqual(nsp.seen_keys(game.Game(self.src), self.tmp / 'shader', []), [known, captured])
+        self.assertEqual(nsp.seen_keys(game.Game(self.src), self.tmp / 'shader', []), [known, captured, modded])
+
+    def test_mod_pair_can_change_with_the_same_shader_map(self):
+        tables = self.tmp / 'new-tables'; tables.mkdir()
+        base = 'vs_other.bin\t0\tvertex\tbase\t/base.shader\nps_other.bin\t0\tpixel\tknown\t/known.shader\n'
+        modded = 'vs_other.bin\t1\tvertex\tmodded\t/mods/mod.bin#BNSH@0x0#var0\n'
+        for d in (self.src, tables):
+            (d / 'shader_map.tsv').write_text(base + modded)
+            (d / 'shader_facts.tsv').write_text('')
+        (self.src / 'shader_pairs.tsv').write_text('')
+        (tables / 'shader_pairs.tsv').write_text('modded\tknown\n')
+        g = game.Game(self.src)
+        self.assertTrue(nsp.optional_shader_change(g, tables))
+        (tables / 'shader_pairs.tsv').write_text('base\tknown\n')
+        self.assertFalse(nsp.optional_shader_change(g, tables))
 
 
 class ComputeReaderAdditions(Base):
@@ -768,22 +849,24 @@ class SplitShaders(Base):
             p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
         self.pkg, self.modules, self.logs = self.tmp / 'work/shader/pkg', self.tmp / 'patched', self.tmp / 'logs'; self.logs.mkdir()
         self.splits, self.rows, self.log = 0, 'derived', 'shaders: 3 (3 vertex)\n'
-        self.mod_scans, self.mod_shaders, self.mods_readable, self.unread_mods = 0, [], True, 0
+        self.mod_scans, self.mod_digest, self.mods_readable, self.mod_unread = 0, '', True, 0
+        self.last_mod_env = {}
         cm = mock.patch.object(nsp, 'run', self.split); cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
-    def scan_mods(self, cmd, log):
-        self.mod_scans += 1
-        Path(log).write_text(f'mod shaders: {len(self.mod_shaders)}; unread: {self.unread_mods}\n')
-        if self.mods_readable: Path(cmd[3]).write_text(json.dumps({'shaders': self.mod_shaders, 'pairs': []}))
+    def scan_mods(self, cmd, log, env=None):
+        self.mod_scans += 1; self.last_mod_env = dict(env or {})
+        dig = f'; digest: {self.mod_digest}' if self.mod_digest else ''
+        Path(log).write_text(f'mod shaders: {1 if self.mod_digest else 0}; deferred: 0; unread: {self.mod_unread}{dig}\n')
         return int(not self.mods_readable)
 
     def split(self, cmd, log, env=None, cwd=None, on_line=None, fatal=True):   # shader_split.py: the package and the four tables, deterministic for the same rows
-        if '--write-mod-shaders' in cmd: return self.scan_mods(cmd, log)
+        if '--check-mods' in cmd: return self.scan_mods(cmd, log, env)
         self.splits += 1; self.last_cmd = list(cmd)
-        if '--mod-shaders' in cmd: at = cmd.index('--mod-shaders'); del cmd[at:at + 2]
-        out = Path(cmd[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
-        for n, t in zip(self.NAMES, cmd[6:]): Path(t).write_text(self.table(n))
-        Path(cmd[8]).with_name('geo_pairs.tsv').write_text(self.table('geo_pairs.tsv'))   # written beside shader_pairs.tsv
+        args = list(cmd)
+        if '--mods' in args: at = args.index('--mods'); del args[at:at + 2]
+        out = Path(args[5]); out.mkdir(parents=True); (out / 'main.bin').write_bytes(self.rows.encode())
+        for n, t in zip(self.NAMES, args[6:]): Path(t).write_text(self.table(n))
+        Path(args[8]).with_name('geo_pairs.tsv').write_text(self.table('geo_pairs.tsv'))   # written beside shader_pairs.tsv
         Path(log).write_text(self.log)
 
     def table(self, n):   # tests that set their own tables need not name geo_pairs.tsv
@@ -888,12 +971,35 @@ class SplitShaders(Base):
         promote.assert_not_called()
 
     def test_a_packed_dlc_image_copied_with_its_times_keeps_the_split(self):
-        g = self.own(); image = self.tmp / 'work/aoc/1.img'; image.parent.mkdir(parents=True); image.write_bytes(b'packed')
+        import romfs_image
+        g = self.own()
+        src = self.tmp / 'dlc_src'; src.mkdir(); (src / 'shader.bin').write_bytes(b'packed')
+        image = self.tmp / 'work/aoc/1.img'; image.parent.mkdir(parents=True)
+        romfs_image.pack(src, image)
         self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
         before = image.stat(); copy = image.with_name('copy.img'); shutil.copy2(image, copy); image.unlink(); copy.rename(image)
-        self.assertNotEqual((image.stat().st_ino, image.stat().st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+        after = image.stat()
+        self.assertNotEqual((after.st_ino, after.st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
         self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 1)
         self.redump(image); self.go(g, dlc_roms=[image]); self.assertEqual(self.splits, 2)
+
+    def test_a_split_without_shaders_names_the_unknown_files(self):   # a report of it often holds nothing else (GitHub issue #1088)
+        import romfs_image
+        self.log = 'shaders: 0 ()\n'
+        (self.ex / 'RomFS/a.bin').write_bytes(b'BKHD' + bytes(60)); (self.ex / 'RomFS/a.nro').write_bytes(bytes(64))
+        with self.assertRaises(nsp.BuildError) as media_only: self.go(self.own())
+        self.assertTrue(str(media_only.exception).endswith('and add a reader'), media_only.exception)   # only media / NRO files: nothing to name
+        (self.ex / 'RomFS/b.pak').write_bytes(b'VFS2' + bytes(60))   # an archive the split reads, and found nothing in
+        (self.ex / 'RomFS/d.cpk').write_bytes(b'CPK ' + bytes(92))   # a MAGICS container the split also found nothing in
+        src = self.tmp / 'dlc_src'; src.mkdir(); (src / 'c.bin').write_bytes(b'DLC1' * 32)
+        romfs_image.pack(src, self.tmp / 'dlc.img')
+        with self.assertRaises(nsp.BuildError) as unknown: self.go(self.own(), dlc_roms=[self.tmp / 'dlc.img'])
+        first, *rest = str(unknown.exception).splitlines()
+        self.assertEqual(first, str(media_only.exception))
+        self.assertEqual(rest[3:], ['| 1 | 0.1 KB | `/c.bin` | `444c4331 444c4331 444c4331 444c4331` | `DLC1DLC1DLC1DLC1` |',
+                                    '| 1 | 0.1 KB | `/d.cpk` | `43504b20 00000000 00000000 00000000` | `CPK ............` |',
+                                    '| 1 | 0.1 KB | `/b.pak` | `56465332 00000000 00000000 00000000` | `VFS2............` |'])
 
     def test_dlc_shaders_are_passed_and_invalidate_the_split(self):
         g = self.own(); self.go(g); self.assertEqual(self.splits, 1)
@@ -922,34 +1028,21 @@ class SplitShaders(Base):
 
     def test_only_the_shaders_of_mods_split_again(self):
         g = self.own(); self.go(g); mod = self.mod_folder()
-        self.mod_shaders = [['/mods/a', 'vs', '00', '01']]
+        self.mod_digest = 'a' * 32
         self.go(g, mods=[mod]); self.assertEqual(self.splits, 2)
-        self.assertIn('--mod-shaders', self.last_cmd)
+        self.assertIn('--mods', self.last_cmd)
         (mod / 'texture').write_bytes(b'another texture')
         self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (2, 2))
-        self.mod_shaders = [['/mods/a', 'vs', '00', '02']]
+        self.mod_digest = 'b' * 32
         (mod / 'shader').write_bytes(b'shader')
         self.go(g, mods=[mod]); self.assertEqual((self.splits, self.mod_scans), (3, 3))
         self.go(g); self.assertEqual((self.splits, self.mod_scans), (4, 3))
-        self.assertNotIn('--mod-shaders', self.last_cmd)
+        self.assertNotIn('--mods', self.last_cmd)
 
     def test_unreadable_mods_leave_the_game_building(self):
         g = self.own(); self.go(g); mod = self.mod_folder(); self.mods_readable = False
         self.go(g, mods=[mod]); self.go(g, mods=[mod])
         self.assertEqual((self.splits, self.mod_scans), (1, 2))
-
-    def test_mods_left_out_are_read_again_with_another_host(self):
-        g = self.own(); mod = self.mod_folder(); host, _, oodle = self.decoder(); self.unread_mods = 1
-        def go(): self.go(g, oodle=oodle, mods=[mod]); return self.splits, self.mod_scans
-        self.assertEqual((go(), go()), ((1, 1), (1, 1)))
-        host.write_bytes(b'fixed host'); self.unread_mods = 0
-        self.assertEqual(go(), (1, 2), 'the game has nothing left out: its split does not follow the host')
-        host.write_bytes(b'host of a later commit'); built = oodle.call_count
-        self.assertEqual((go(), oodle.call_count), ((1, 2), built))
-        self.mod_shaders = [['/mods/a', 'vs', '00', '01']]; (mod / 'shader').write_bytes(b'shader')
-        self.assertEqual(go(), (2, 3))
-        tool = self.repo / 'dm/gfx/tools/mod_shaders.py'; tool.write_text(tool.read_text() + '# v2' if tool.is_file() else '# v2')
-        self.assertEqual(go(), (3, 4), 'the split runs this tool too')
 
     def test_gameplay_capture_content_invalidates_the_split(self):
         g = self.own(); self.go(g)
@@ -1086,6 +1179,29 @@ class SplitShaders(Base):
             with self.subTest(what):
                 change(); self.go(g, oodle=oodle); self.assertEqual((self.splits, oodle.call_count), (n, n))
                 self.go(g, oodle=oodle); self.assertEqual((self.splits, oodle.call_count), (n, n))
+
+    def test_oodle_split_requires_modules_dir(self):
+        g = self.own(); _, _, oodle = self.decoder()
+        with self.assertRaises(ValueError):
+            nsp.split_shaders(sys.executable, self.repo, [self.ex / 'RomFS'], [self.ex / 'ExeFS/main'], self.pkg, {}, self.logs, g, True, oodle, modules=None)
+
+    def test_mod_scan_builds_oodle_host_lazily_and_rechecks_unread_on_host_change(self):
+        g = self.own(); host, _, oodle = self.decoder()
+        mod = self.tmp / 'mod'; mod.mkdir(); (mod / 'a.trpfs').write_bytes(b'mod')
+        self.mod_unread = 1
+        self.go(g, oodle=oodle, mods=[mod])
+        self.assertEqual((self.mod_scans, self.splits, oodle.call_count), (1, 1, 1))
+        self.assertEqual(self.last_mod_env.get('DM_OODLE_HOST'), str(host))
+        # While unread > 0, repeat runs check host bytes and reuse both mod scan and split when the host is unchanged.
+        self.go(g, oodle=oodle, mods=[mod])
+        self.assertEqual((self.mod_scans, self.splits, oodle.call_count), (1, 1, 2))
+        # A fixed host re-runs the mod scan that previously had unread files, clears unread, and then stops building the host on reuse.
+        host.write_bytes(b'fixed host'); self.mod_unread = 0; self.mod_digest = 'deadbeef'
+        self.go(g, oodle=oodle, mods=[mod])
+        self.assertEqual((self.mod_scans, self.splits, oodle.call_count), (2, 2, 3))
+        host.write_bytes(b'host of a later commit')
+        self.go(g, oodle=oodle, mods=[mod])
+        self.assertEqual((self.mod_scans, self.splits, oodle.call_count), (2, 2, 3), 'clean mod scan and split reuse without building the host')
 
     def same_stat(self, p, data):
         st = p.stat(); self.assertEqual(st.st_size, len(data)); p.write_bytes(data); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -1843,6 +1959,93 @@ class LayerShaders(Base):
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
 
+    def test_vk_and_gl_mods_only_rebuild_when_mod_shaders_change(self):
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'MTLB')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(list(cmd))
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/mod.frag', b'#version 330\nvoid main(){int a=1;}\n', b'#version 330\nvoid main(){int b=2;}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/mod.spv', b'\x03\x02\x23\x07AAAA', b'\x03\x02\x23\x07BBBB'),
+            )
+            for api, build, rel, first, second in cases:
+                with self.subTest(api=api):
+                    base = self.tmp / f'{api}_mod_base'; (base / 'shaders').mkdir(parents=True)
+                    (base / rel).write_bytes(first)
+                    mod = self.tmp / f'{api}_mod_overlay'; mod.mkdir()
+                    (mod / 'texture.bin').write_bytes(b'tex')
+                    sh = self.tmp / f'{api}_mod_sh'
+                    roots = [base, self.ex / 'ExeFS/main']
+                    def go(mods=(), build=build, roots=roots, sh=sh):
+                        build(sys.executable, REPO, roots, sh, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False, mods=mods)
+                    runs.clear()
+                    go(); self.assertEqual(len(runs), 1)
+                    go([mod]); self.assertEqual(len(runs), 1)   # shaderless mod keeps the cache
+                    (mod / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (mod / rel).write_bytes(first)
+                    go([mod]); self.assertEqual(len(runs), 2)
+                    self.assertIn(mod, runs[-1])
+                    (mod / 'texture.bin').write_bytes(b'edited tex')
+                    go([mod]); self.assertEqual(len(runs), 2)   # non-shader mod edit keeps the cache
+                    (mod / rel).write_bytes(second)
+                    go([mod]); self.assertEqual(len(runs), 3)
+                    go(); self.assertEqual(len(runs), 4)
+                    self.assertNotIn(mod, runs[-1])
+
+    def test_copied_packed_base_and_dlc_images_keep_vk_and_gl_libraries(self):
+        import romfs_image
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'library')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(cmd)
+        def copy_preserving_times(path):
+            before = path.stat()
+            copy = path.with_name(path.name + '.copy')
+            shutil.copy2(path, copy); path.unlink(); copy.rename(path)
+            after = path.stat()
+            self.assertNotEqual((after.st_ino, after.st_ctime_ns), (before.st_ino, before.st_ctime_ns))
+            self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/a.frag', b'#version 330\nvoid main(){}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/a.spv', b'\x03\x02\x23\x07AAAA'),
+            )
+            for api, build, rel, data in cases:
+                with self.subTest(api=api):
+                    base_src = self.tmp / f'{api}_copy_base'; (base_src / 'shaders').mkdir(parents=True)
+                    (base_src / rel).write_bytes(data)
+                    base_img = self.tmp / f'{api}_copy_RomFS.img'
+                    romfs_image.pack(base_src, base_img)
+                    dlc_src = self.tmp / f'{api}_copy_dlc'; (dlc_src / 'shaders').mkdir(parents=True)
+                    (dlc_src / rel).write_bytes(data)
+                    dlc_img = self.tmp / f'{api}_copy_aoc/1.img'; dlc_img.parent.mkdir(parents=True)
+                    romfs_image.pack(dlc_src, dlc_img)
+                    sh = self.tmp / f'{api}-copy-img'
+                    roots = [nsp.rfs.Path(base_img), self.ex / 'ExeFS/main']
+                    go = partial(build, sys.executable, REPO, roots, sh, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False, dlc_roms=[dlc_img])
+                    runs.clear()
+                    go(); self.assertEqual(len(runs), 1)
+                    copy_preserving_times(base_img)
+                    copy_preserving_times(dlc_img)
+                    go(); self.assertEqual(len(runs), 1)
+                    self.redump(base_img); go(); self.assertEqual(len(runs), 2)
+                    self.redump(dlc_img); go(); self.assertEqual(len(runs), 3)
+
     def test_equal_length_registered_base_image_and_loose_capture_rebuild(self):
         import romfs_image
         self.derive(); g = game.Game(self.pdir)
@@ -2117,6 +2320,146 @@ class GlslcCapture(Base):
         with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
             with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
                 nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
+
+    def test_capture_glslc_collects_supplemental_gl_shaders_and_skips_empty_ones(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')
+        seen = {}
+        def boot(host, patched, henv, rd, log, secs, done):
+            seen.update(henv)
+            cap = Path(henv['DM_GLSLC_CAPTURE']); cap.mkdir(parents=True)
+            (cap / 'fe26ff659b48d300.glslc').write_bytes(out)
+            gcap = Path(henv['DM_GL_CAPTURE'])
+            (gcap / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            (gcap / 'b415201fc53812c3.frag').write_text('#version 330\nvoid main() {}\n')
+            (gcap / 'e3b0c44298fc1c14.frag').write_bytes(b'')
+            (gcap / '5af104ec5292c8b1.vert.123.tmp').write_text('partial')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertIn('DM_GL_CAPTURE', seen)
+        self.assertNotIn('DM_GL_CAPTURE_COMPILER', seen)
+        self.assertEqual(sorted(p.name for p in (ex / 'gl_capture').iterdir()), ['5af104ec5292c8b1.vert', 'b415201fc53812c3.frag'])
+        self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert', 'b415201fc53812c3.frag'})
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+
+    def test_capture_glslc_leaves_nvn_only_profile_without_gl_capture(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        out = bytearray(0x48); out[:4] = b'\x91\x68\x86\x19'; out[0x44:0x48] = (0x48).to_bytes(4, 'little')
+        def boot(host, patched, henv, rd, log, secs, done):
+            cap = Path(henv['DM_GLSLC_CAPTURE']); cap.mkdir(parents=True)
+            (cap / '0123456789abcdef.glslc').write_bytes(out)
+            (Path(henv['DM_GL_CAPTURE']) / 'e3b0c44298fc1c14.frag').write_bytes(b'')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertFalse((ex / 'gl_capture').exists())
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+        self.assertFalse((g.dir / 'gl_capture.tsv').exists())
+
+    def test_capture_glslc_cleans_gl_partial_on_failure(self):
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, henv, rd, log, secs, done):
+            (Path(henv['DM_GL_CAPTURE']) / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            log.write_text('stopped\n')
+            return 1
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v0': ex}, 'v0', self.tmp / 'patched', self.tmp / 'work', {}, logs, g, capture_gl=True)
+        self.assertFalse((ex / 'gl_capture').exists())
+        self.assertFalse((ex / 'gl_capture.partial').exists())
+        self.assertFalse((g.dir / 'gl_capture.tsv').exists())
+
+    def test_glslc_log_gl_detection_and_default_keys(self):
+        log = self.tmp / 'glslc_capture.log'
+        self.assertFalse(nsp.glslc_log_saw_gl_shaders(log))
+        log.write_text('[dm] [gl] [RED] fragment shader e3b0c44298fc1c14 (0 bytes of GLSL) is not in the library (DM_GL_CAPTURE collects it)\n')
+        self.assertFalse(nsp.glslc_log_saw_gl_shaders(log))
+        log.write_text('[dm] [gl] [RED] vertex shader 5af104ec5292c8b1 (279 bytes of GLSL) is not in the library (DM_GL_CAPTURE collects it)\n')
+        self.assertTrue(nsp.glslc_log_saw_gl_shaders(log))
+
+        g = game.Game(self.src); ex = self.tmp / 'extract/v0'; (ex / 'RomFS').mkdir(parents=True); logs = self.tmp / 'logs'; logs.mkdir()
+        seen = {}
+        def boot(host, patched, henv, rd, blog, secs, done, *, group=False):
+            seen.update(henv)
+            (Path(henv['DM_GL_CAPTURE']) / '5af104ec5292c8b1.vert').write_text('#version 330\nvoid main() {}\n')
+            return None
+        with (mock.patch.object(nsp, 'require_glslang'), mock.patch.object(nsp, 'build_mac_host'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'),
+              mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr=''))):
+            cap = nsp.capture_shaders(REPO, ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, g, 'gl', default_keys=nsp.GLSLC_KEYS)
+        self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
+        self.assertEqual(nsp.record_gl_capture(g, cap, 'at run time'), ['5af104ec5292c8b1.vert'])
+        self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert'})
+
+        # An explicit gl_capture_route still takes precedence over default_keys.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'gl_capture_route\t24:Down,25:A\n')
+        shutil.rmtree(ex / 'gl_capture')
+        seen.clear()
+        with (mock.patch.object(nsp, 'require_glslang'), mock.patch.object(nsp, 'build_mac_host'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'),
+              mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr=''))):
+            nsp.capture_shaders(REPO, ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src), 'gl', default_keys=nsp.GLSLC_KEYS)
+        self.assertEqual(seen['DM_KEYS'], '24:Down,25:A')
+
+    def test_nvn_gl_recapture_default_keys_follow_own_profile(self):
+        class Stop(Exception): pass
+        dump = self.tmp / 'dump'; (dump / 'base/exefs').mkdir(parents=True); (dump / 'base/romfs').mkdir(parents=True)
+        npdm = bytearray(0xa0); npdm[0:4] = b'META'; npdm[0xc] = 1
+        npdm[0x70:0x78] = (0x80).to_bytes(4, 'little') + (0x20).to_bytes(4, 'little')
+        npdm[0x80:0x84] = b'ACI0'; npdm[0x90:0x98] = TID.to_bytes(8, 'little')
+        (dump / 'base/exefs/main.npdm').write_bytes(bytes(npdm))
+        (dump / 'base/romfs/placeholder').write_bytes(b'x')
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'ipa\tTest.ipa\n')
+        src_stub = {'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
+                    'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),
+                    'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
+
+        def run_to_gl_capture(label, bid, *, preseed_derived=False, trigger_shader_only=False):
+            work = self.tmp / f'work_{label}'
+            nso(dump / 'base/exefs/main', bid)
+            seen = {}
+            def fake_extract(ex, ver, src, app, total=None):
+                d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
+                nso(d / 'ExeFS/main', bid)
+                if preseed_derived:
+                    pdir = work / 'profile' / f'{TID:016X}'
+                    nsp.derive_profile(game.Game(self.src), pdir, ver, d, ['main'])
+                    (pdir / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+                return d
+            def fake_split(*a, **k):
+                if trigger_shader_only:
+                    a[11]()   # derive_dlc -> derive_shader_tables sets derived on a registered shader-only build
+                return 'pkey'
+            def fake_capture(*a, **k):
+                seen['default_keys'] = k.get('default_keys', '')
+                return work / 'extract/v0/gl_capture'
+            args = nsp.parse_args([str(dump), '--platform', 'mac', '--work-dir', str(work), '--title-id', f'{TID:016X}'])
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.tmp / 'games')}), \
+                 mock.patch.multiple(
+                     nsp, find_repo=mock.Mock(return_value=REPO), WORK_DIR='', PROD_KEYS='', PROFILE_OUT='',
+                     apple_silicon=mock.Mock(return_value=True), check_prereqs=mock.Mock(), check_metal=mock.Mock(),
+                     extract_dump=mock.Mock(side_effect=fake_extract), check_formats=mock.Mock(),
+                     check_versions_aarch64=mock.Mock(), build_sources=mock.Mock(return_value=src_stub),
+                     extract_aoc=mock.Mock(return_value=None), rewrite=mock.Mock(side_effect=lambda *a, **k: a[6]),
+                     chain_header=mock.Mock(), split_shaders=mock.Mock(side_effect=fake_split),
+                     build_shaders=mock.Mock(return_value=work / 'shader'),
+                     capture_shaders=mock.Mock(side_effect=fake_capture),
+                     record_gl_capture=mock.Mock(side_effect=AssertionError('should not overwrite existing gl_capture.tsv')),
+                     build_gl_shaders=mock.Mock(side_effect=Stop()),
+                     ask=mock.Mock(side_effect=AssertionError('asked')),
+                 ):
+                with self.assertRaises(Stop): nsp.main(args)
+            return seen
+
+        # Derived build (own=True) whose generated gl_capture.tsv survived a fresh extraction still gets GLSLC_KEYS.
+        got_derived = run_to_gl_capture('derived', BID2, preseed_derived=True)
+        self.assertEqual(got_derived['default_keys'], nsp.GLSLC_KEYS)
+
+        # Registered build (own=False) that derives shader-only tables mid-split keeps empty default_keys.
+        (self.src / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+        got_shader_only = run_to_gl_capture('shader_only', BID, trigger_shader_only=True)
+        self.assertEqual(got_shader_only['default_keys'], '')
 
 
 class GlslcCacheCoverage(Base):

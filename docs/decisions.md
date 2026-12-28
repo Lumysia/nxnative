@@ -22,7 +22,7 @@ A line of ours inside an upstream file is a conflict waiting for the next releas
 
 - Host and graphics code: a `fork_<topic>.h` in the same folder, included by one line where the upstream file's statics are in scope. The folder stays flat, because the build scripts read it without its subfolders.
 - A change to how a file reaches the outside (sockets, files, a clock): a header that wraps the calls, included after the others, as `fork_ldn_transport.h` does for `hle_ldn.c`. The upstream code below it stays as it is.
-- Host tests: their own file and a rule in `dm/host/tests/fork.mk`. Tools: a script of their own that imports upstream's, as `mod_shaders.py` does with `shader_split.py`.
+- Host tests: their own file and a rule in `dm/host/tests/fork.mk`. Tools: a module of their own that upstream's imports, as `dm/games/kept_boots.py` is for the packing script.
 - Nothing the shader chain is made from (the list is in `dmsh_chain.py`): with a change there every game needs a new shader library, and the chain never equals upstream's.
 - A fix upstream would want goes upstream, and leaves here once a release has it.
 

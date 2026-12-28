@@ -18,14 +18,17 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) — Animus Hub and opening Kyoto sequence tested with the Mac development build
 - [Back to the Dawn](dm/games/040055202608A000/README.md) — title, character setup and opening sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
+- [BRIGANDINE ABYSS](dm/games/040010002804A000/README.md) — title, Story Mode opening and first tactical hex battle tested with the Mac development build
 - [Cronos: The New Dawn](dm/games/040023502410A000/README.md) — opening sequence and third-person gameplay tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DAVE THE DIVER – Nintendo Switch 2 Edition](dm/games/040097F018538001/README.md) — title, boat and opening Blue Hole dive tested with the Mac development build
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [Dragon’s Dogma 2: Dark Arisen](dm/games/0400BB80271AE000/README.md) — title, Character Creator, and opening Gaol gameplay tested with the Mac development build
 - [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
+- [EA SPORTS FC 27](dm/games/0400CE0025D42000/README.md) — opening, 3D menus and Kick Off Classic Match tested with the Mac development build
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fallout 4 Anniversary Edition](dm/games/0400B7A02454A000/README.md) — character-creation mirror and opening Sanctuary Hills tested with the Mac development build
@@ -40,7 +43,9 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [HITMAN World of Assassination – Signature Edition](dm/games/04006CC0223D2000/README.md)
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md)
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md)
+- [HOT WHEELS INFINITE RUSH](dm/games/0400DBB02626E000/README.md) — title, 3D Garage, Hot Wheels City flyover and opening driving tested with the Mac development build
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
+- [Indiana Jones and the Great Circle](dm/games/0400C11023B5A000/README.md) — title, 3D main menu, and opening Peru gameplay tested with the Mac development build
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md)
@@ -70,15 +75,19 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
 - [Resident Evil Requiem](dm/games/0400A58024718000/README.md)
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
+- [SnowRunner](dm/games/0400B3E026C64000/README.md) — title, main menu and opening Michigan scene tested with the Mac development build
+- [Sonic Racing: CrossWorlds Nintendo Switch 2 Edition](dm/games/04006E001823C001/README.md) — opening, 3D hub and E-Stadium Grand Prix race tested with the Mac development build
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
 - [Starsand Island](dm/games/0400C3F0272EE000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
+- [STREET FIGHTER 6](dm/games/040078001CCF6000/README.md) — title, Fighting Ground, and 3D Character Select / Versus entry tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)
 - [Super Mario Odyssey](dm/games/0400000000010000/README.md)
 - [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](dm/games/0400965017338001/README.md)
+- [Super Meat Boy 3D](dm/games/040062C02722A000/README.md) — title, World 1 overworld and Level 1 gameplay tested with the Mac development build
 - [The Adventures of Elliot: The Millennium Tales](dm/games/0400B6302227E000/README.md)
 - [The Elder Scrolls IV: Oblivion Remastered](dm/games/0400A71024D16000/README.md)
 - [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md)
@@ -86,6 +95,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md)
 - [The Witcher 3: Wild Hunt – Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
+- [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) — opening movies, character creation and Village of Calamity tested with the Mac development build
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
 - [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](dm/games/040074F013262001/README.md)

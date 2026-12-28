@@ -963,7 +963,8 @@ void dm_haptics_apple_init(void) {
         observers = [NSMutableArray new];
 #if TARGET_OS_IPHONE
         observe(UIApplicationWillResignActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, YES); });
-        observe(UIApplicationDidBecomeActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE, NO); });
+        // Becoming active again also ends an interruption whose "ended" never came (not every one sends it), as for the sound (front_ios_focus_event)
+        observe(UIApplicationDidBecomeActiveNotification, ^(NSNotification *n) { (void)n; suspend(DM_HAPTICS_INACTIVE | DM_HAPTICS_INTERRUPTED, NO); });
         observe(UIApplicationWillTerminateNotification, ^(NSNotification *n) { (void)n; dm_haptics_apple_shutdown(); });
         observe(AVAudioSessionInterruptionNotification, ^(NSNotification *n) {
             suspend(DM_HAPTICS_INTERRUPTED, [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeBegan);
