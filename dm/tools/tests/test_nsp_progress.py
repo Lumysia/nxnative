@@ -41,7 +41,7 @@ class Json(unittest.TestCase):
 
     def test_events(self):
         self.prog.plan(2)
-        self.prog.stage('extract Pokémon', step='reading', done=0, total=10, unit='files', est=True)
+        self.prog.stage('extract Pokémon', step='reading', done=0, total=10, reused=3, unit='files', est=True)
         self.prog.set(step='writing', done=2, total=4)
         self.prog.say('[RED] two\nlines')
         self.prog.end('4 files')
@@ -51,6 +51,7 @@ class Json(unittest.TestCase):
         self.assertEqual([e['ev'] for e in es], ['stage', 'progress', 'step', 'progress', 'say', 'stage_end', 'stage', 'progress', 'stage_end'])
         self.assertEqual([es[0][k] for k in ('k', 'n', 'name', 'step')], [1, 2, 'extract Pokémon', 'reading'])
         self.assertEqual([es[1][k] for k in ('frac', 'est', 'eta')], [0, True, None])
+        self.assertEqual([es[1]['reused'], es[3]['reused']], [3, 0])
         self.assertEqual([es[3][k] for k in ('step', 'frac', 'unit', 'est')], ['writing', 0.5, '', False])   # a new step starts with no count
         self.assertEqual(es[4]['msg'], '[RED] two\nlines')
         self.assertEqual([es[5][k] for k in ('ok', 'summary')], [True, '4 files'])
