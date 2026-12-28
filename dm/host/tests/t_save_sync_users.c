@@ -8,7 +8,8 @@
 //   (5) '-' users do not sync: no file, sync=0 and cfile=- in the report
 //   (6) a slot another person now plays: the base synced as the old person's file is not theirs, so the save is this person's first sync, not a cloud save gone missing
 //   (7) a file that carries a device save under a person's name is not taken in part
-//   (8) without the variable, user 1's save.dmsync still carries the device save, and the device part does not sync on its own
+//   (8) a front end that syncs itself sends one commit's copy while a host has the save open: by the same rules, and the save, its lock and the host's staging folder are left alone
+//   (9) without the variable, user 1's save.dmsync still carries the device save, and the device part does not sync on its own
 #include "../save_sync.c"
 #include <sys/wait.h>
 
@@ -254,6 +255,36 @@ static void legacy_under_a_name(void) {
     dev = 0; CHECK(bundle_is("p_ana.dmsync", "one", &dev) && dev, "the file stays as it was");
 }
 
+static void commit_copy(void) {
+    char save[PATH_MAX], path[PATH_MAX], copy[PATH_MAX], staging[PATH_MAX], pending[PATH_MAX];
+    name = "a commit's copy";
+    fresh(); choice(NULL, NULL); users("p_ana");
+    folder("A", 0, save, sizeof save); snprintf(path, sizeof path, "%s/f", save); put(path, "later");
+    snprintf(copy, sizeof copy, "%s/copies/1-1/save", root); snprintf(path, sizeof path, "%s/f", copy); put(path, "day1");
+    snprintf(staging, sizeof staging, "%s.sync-tmp/out/f", save); put(staging, "the host's");
+    snprintf(pending, sizeof pending, "%s.pending", save);
+    int held[2], done[2]; char c;
+    CHECK(!pipe(held) && !pipe(done), "pipes");
+    pid_t host = fork();
+    if (!host) { c = save_store_acquire(save) == SS_LOCK_OK; (void)!write(held[1], &c, 1); (void)!read(done[0], &c, 1); _exit(0); }
+    CHECK(read(held[0], &c, 1) == 1 && c, "another process holds the save");
+    CHECK(save_sync_send_user(save, TITLE, cloud, 0) == 0, "the save itself waits for that process");
+    put(pending, "");
+    CHECK(save_sync_send_copy(save, copy, TITLE, cloud, 0) == 0 && !bundle_is("p_ana.dmsync", "day1", NULL), "not before the session's first frame");
+    unlink(pending);
+    CHECK(save_sync_send_copy(save, copy, TITLE, cloud, 0) == 1 && bundle_is("p_ana.dmsync", "day1", NULL), "the copy is sent");
+    CHECK(saved_is("A", 0, "later") && is(staging, "the host's"), "the save and the host's staging folder stay");
+    put(path, "day2");
+    CHECK(save_sync_send_copy(save, copy, TITLE, cloud, 0) == 1 && bundle_is("p_ana.dmsync", "day2", NULL), "the next copy replaces it");
+    const int parts[] = {0};
+    const write_t writes[] = {{0, "elsewhere"}};
+    CHECK(start("B", parts, 1, writes, 1) == 0 && bundle_is("p_ana.dmsync", "elsewhere", NULL), "another device sends its own");
+    put(path, "day3");
+    CHECK(save_sync_send_copy(save, copy, TITLE, cloud, 0) == 0 && bundle_is("p_ana.dmsync", "elsewhere", NULL), "a cloud save that changed since is not replaced");
+    CHECK(save_sync_send_copy(save, "", TITLE, cloud, 0) == 0, "no copy, nothing sent");
+    (void)!write(done[1], "x", 1); waitpid(host, NULL, 0);
+}
+
 static void slots_unnamed(void) {
     char line[1024];
     name = "without DM_SAVE_SYNC_USERS";
@@ -280,6 +311,7 @@ int main(void) {
     unsynced();
     new_person();
     legacy_under_a_name();
+    commit_copy();
     slots_unnamed();
     rm_tree(root);
     printf("save-sync users: %d checks, %d failed\n", checks, failures);
