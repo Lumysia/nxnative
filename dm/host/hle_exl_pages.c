@@ -22,6 +22,7 @@
 #endif
 
 enum { PG_OWN, PG_COPY, PG_SIGNED };
+enum { EXL_MAX_PAGES = 65536 };   // 1 GB of code
 typedef struct {
     int mod, by_base, at_image; uint64_t off;
     const module_t *m;
@@ -71,12 +72,15 @@ static uint8_t *alias_of(const void *from, uint64_t size) {
 
 // ---------- The set: <dir>/code_plugins.tsv and its pages (a section of the app on iOS, <dir>/code_plugins.bin on the Mac) ----------
 static page_t *page_add(int mod, const module_t *m, uint64_t off) {
-    if (g_npage == g_page_cap) {
-        int cap = g_page_cap ? g_page_cap * 2 : 64;
+    unsigned n = (unsigned)g_npage;
+    if (n >= EXL_MAX_PAGES) return NULL;
+    if (g_npage >= g_page_cap) {
+        int cap = n ? (int)n * 2 : 64;
         page_t *p = realloc(g_page, (size_t)cap * sizeof *p); if (!p) return NULL;
         g_page = p; g_page_cap = cap;
     }
-    page_t *p = &g_page[g_npage++]; memset(p, 0, sizeof *p);
+    page_t *p = &g_page[n]; memset(p, 0, sizeof *p);
+    g_npage++;
     p->mod = mod; p->m = m; p->off = off;
     return p;
 }
