@@ -264,7 +264,7 @@ static void commit_copy(void) {
     snprintf(staging, sizeof staging, "%s.sync-tmp/out/f", save); put(staging, "the host's");
     snprintf(pending, sizeof pending, "%s.pending", save);
     int held[2], done[2]; char c;
-    CHECK(!pipe(held) && !pipe(done), "pipes");
+    if (pipe(held) || pipe(done)) { CHECK(0, "pipes"); return; }
     pid_t host = fork();
     if (!host) { c = save_store_acquire(save) == SS_LOCK_OK; (void)!write(held[1], &c, 1); (void)!read(done[0], &c, 1); _exit(0); }
     CHECK(read(held[0], &c, 1) == 1 && c, "another process holds the save");
