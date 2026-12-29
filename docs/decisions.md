@@ -40,4 +40,4 @@ A version written into Potoo goes stale with the app, and a build host nobody up
 
 - The commit never changes once it is released: games name the commit they were built with.
 - The pins live here and not in Potoo, because a merge can need a new package or tool, and only this repository knows.
-- `format` goes up only when an older Potoo could not read the file; such a Potoo then takes the newest release it can read.
+- `format` goes up only when an older Potoo could not read the file or build with the engine, as when the build script it calls changes; such a Potoo then takes the newest release it can read.
