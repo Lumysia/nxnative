@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-FORK = 'Lumysia/nxnative'
+FORK = 'potoo-app/nxnative'
 UPSTREAM = 'https://github.com/seedds/nxnative.git'
 RELEASES = 'gui-v1.0.*'
 CHAIN_HEADER = 'dm/gfx/nvn/dmsh_chain.h'

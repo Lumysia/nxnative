@@ -1,6 +1,6 @@
 # Decisions of this fork
 
-What `Lumysia/nxnative` does differently from `seedds/nxnative` in how it is kept, and why. A decision stays until an entry below replaces it.
+What `potoo-app/nxnative` does differently from `seedds/nxnative` in how it is kept, and why. A decision stays until an entry below replaces it.
 
 ## Upstream releases come in as merge commits (2026-12-23)
 

@@ -226,7 +226,7 @@ The app's `Info.plist` needs `NSLocalNetworkUsageDescription` and `NSBonjourServ
 
 ## What this branch adds
 
-This branch of Lumysia/nxnative carries what an app that hosts the engine in its own process, and plays with friends over the internet, needs beyond upstream. Everything above holds; this section is what a front end may rely on in addition, and its commits are the ones `git log upstream/main..` lists.
+This branch of potoo-app/nxnative carries what an app that hosts the engine in its own process, and plays with friends over the internet, needs beyond upstream. Everything above holds; this section is what a front end may rely on in addition, and its commits are the ones `git log upstream/main..` lists.
 
 ### Session events
 
