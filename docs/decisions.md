@@ -33,3 +33,11 @@ A line of ours inside an upstream file is a conflict waiting for the next releas
 The merge of `gui-v1.0.202612250739` had no conflict in `nvn_mtl.m` and did not compile: upstream had made three `pthread_mutex_t` an `os_unfair_lock`, which our session end still took as mutexes. So an upstream merge goes into `main` only after its Mac and iOS builds are green.
 
 `dm/tools/lint_c_baseline.tsv` stays the file upstream has. When `lint-c` says after a merge that many findings are gone, look for a source that does not compile before running `--update`: the static analyzer skips such a source, and its findings only seem fixed.
+
+## Potoo's build hosts take this engine from the releases here (2026-12-29)
+
+A version written into Potoo goes stale with the app, and a build host nobody updates would start with an old engine. So every version Potoo should use is a release of this repository, tagged `engine-<upstream version>-potoo.N`, with an `engine.json` that names the commit and pins the Python packages, programs and libraries by checksum ([potoo/README.md](../potoo/README.md)). `scripts/release_engine.py` makes it, after an upstream merge is on `main` with its builds green.
+
+- The commit never changes once it is released: games name the commit they were built with.
+- The pins live here and not in Potoo, because a merge can need a new package or tool, and only this repository knows.
+- `format` goes up only when an older Potoo could not read the file; such a Potoo then takes the newest release it can read.

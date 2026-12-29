@@ -1,0 +1,64 @@
+{
+  "packages": [
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/glslang-16.7.0-haeab2eb_1.conda",
+      "sha256": "sha256:77272ddc43fa83235b131b15fa45904b21a55db8d6bad033c9c162eabb0273e4"
+    },
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libcxx-23.1.7-hc645fd0_0.conda",
+      "sha256": "sha256:16f8f5fff8f2c67b46309dff79388bcb0967790dca51204cf4e862bad80e0964"
+    },
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda",
+      "sha256": "sha256:0e4f1c06ab6a229b88e87ae0bb0359303cd6ee0d61e26bdeb93fd63e4c321d6e"
+    },
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/lzo-2.10-h74c22ad_1003.conda",
+      "sha256": "sha256:95d5f16bfa62ff50980a5e0329920bb2b5ec66d0e0d6c87954603713c3519ece"
+    },
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/spirv-tools-2026.5-h0f53146_0.conda",
+      "sha256": "sha256:8bdc6e63fb1cdeeafb327717919bf9c5438ca2529f173672c99fb0b008f3f7d1"
+    },
+    {
+      "url": "https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda",
+      "sha256": "sha256:b16003e36dbfc224fc06e0e789e70a8d17e97872d5b0f2dae9092d3a5394a875"
+    }
+  ],
+  "releases": [
+    {
+      "name": "xcodegen",
+      "download": {
+        "url": "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip",
+        "sha256": "sha256:85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+      },
+      "program": "bin/xcodegen",
+      "isInFolder": true
+    }
+  ],
+  "libraries": [
+    {
+      "name": "libzstd",
+      "source": {
+        "name": "zstd-source",
+        "download": {
+          "url": "https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz",
+          "sha256": "sha256:2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8"
+        },
+        "program": "lib/zstd.h",
+        "isInFolder": true
+      },
+      "folders": [
+        "lib/common",
+        "lib/compress",
+        "lib/decompress",
+        "lib/dictBuilder",
+        "lib/legacy"
+      ],
+      "flags": [
+        "-DZSTD_LEGACY_SUPPORT=4",
+        "-DZSTD_DISABLE_ASM"
+      ]
+    }
+  ]
+}
