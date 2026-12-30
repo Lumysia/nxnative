@@ -1,6 +1,6 @@
 // Controllers of people who play along from afar (dm_hid_guest; hle_hid.c includes it where its own statics are in scope)
 // A guest is a player with a controller, on the lowest player from 2 up that no controller here holds. A controller that connects here gets its usual player back: the guest moves on with
-// the next state. Guests press through the scripted path, so a controller here never overwrites them and DM_REC leaves them out. In a one-player game they feed player 1, as every controller does
+// the next state, or stops playing where every player has a controller here. Guests press through the scripted path, so a controller here never overwrites them and DM_REC leaves them out. In a one-player game they feed player 1, as every controller does
 static int g_guest_player[DM_GUESTS];   // the player's index, 0: not playing; under g_guest_mu
 static pthread_mutex_t g_guest_mu = PTHREAD_MUTEX_INITIALIZER;
 static int guest_place(int guest) {
@@ -9,7 +9,7 @@ static int guest_place(int guest) {
     int at = g_guest_player[guest];
     if (at && !(taken >> at & 1)) return at;
     for (int p = 1; p < DM_PLAYERS; p++) if (!(taken >> p & 1)) return p;
-    return at;
+    return 0;
 }
 static void guest_leave(int guest) {
     int p = g_guest_player[guest];

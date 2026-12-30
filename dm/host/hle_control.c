@@ -9,8 +9,8 @@
 //   scan … read … write … hold … release … holds    the value search (hle_memscan.c)
 // DM_CONTROL=<path> (Mac): the host listens on a Unix stream socket at that path, made for this user only, from after the
 // modules are loaded until the process ends (the file stays behind a process that ended without exit(): the front end
-// that named it removes it). One connection is served at a time; each request line is answered by its
-// lines and then an empty line. A path longer than a socket address holds (103 bytes) is refused with a [RED] line.
+// that named it removes it). Every connection has a thread of its own, so a long search holds up nobody's controller; each
+// request line is answered by its lines and then an empty line. A path longer than a socket address holds (103 bytes) is refused with a [RED] line.
 #include "dm.h"
 #include "dm_input.h"
 #include <dispatch/dispatch.h>
@@ -79,7 +79,8 @@ int dm_control(const char *request, char *reply, size_t cap) {
         int n = amiibo_scan(*after == ' ' ? after + 1 : after, reply, cap);
         return n > 0 && (size_t)n < cap ? n : -1;
     }
-    for (char *s = strtok(line, " \r\n"); s; s = strtok(NULL, " \r\n")) {
+    char *rest = NULL;   // requests come on several threads at once
+    for (char *s = strtok_r(line, " \r\n", &rest); s; s = strtok_r(NULL, " \r\n", &rest)) {
         if (argc == WORDS_MAX) return snprintf(reply, cap, "err usage\n");
         argv[argc++] = s;
     }
@@ -116,7 +117,7 @@ static int send_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-// One front end at a time: its request lines are answered in order until it closes the connection
+// The request lines of a connection are answered in order until the front end closes it
 static void serve(int fd, char *reply) {
     char line[512]; size_t have = 0;
     for (;;) {
@@ -136,17 +137,26 @@ static void serve(int fd, char *reply) {
     }
 }
 
-static void *control_thread(void *arg) {
-    int ls = (int)(intptr_t)arg;
+static void *connection_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
     pthread_setname_np("dm.control");
     char *reply = malloc(REPLY_MAX);
-    while (reply) {
+    if (reply) serve(fd, reply);
+    free(reply);
+    close(fd);
+    return NULL;
+}
+
+static void *control_thread(void *arg) {
+    int ls = (int)(intptr_t)arg;
+    pthread_setname_np("dm.control listen");
+    for (;;) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { if (errno == EINTR) continue; break; }
-        serve(fd, reply);
-        close(fd);
+        pthread_t t;
+        if (pthread_create(&t, NULL, connection_thread, (void *)(intptr_t)fd)) { close(fd); continue; }
+        pthread_detach(t);
     }
-    free(reply);
     return NULL;
 }
 
@@ -166,7 +176,7 @@ void dm_control_init(void) {
     unlink(e);   // a socket a run that crashed left behind
     // On the listener, for every connection to inherit: macOS refuses it (EINVAL) on one whose front end already hung up
     int one = 1; setsockopt(ls, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-    int bad = ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || chmod(e, 0600) || listen(ls, 1);
+    int bad = ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || chmod(e, 0600) || listen(ls, 8);
     if (bad) { LOG("[RED] DM_CONTROL: cannot listen at %s: %s", e, strerror(errno)); if (ls >= 0) close(ls); return; }
     strcpy(g_path, e);
     atexit(control_unlink);

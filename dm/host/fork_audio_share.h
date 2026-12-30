@@ -21,7 +21,7 @@ static void share_sound(const aout *a, const AudioTimeStamp *ts, const AudioBuff
     atomic_fetch_add(&g_audio_share_in, 1);
     const audio_share *share = atomic_load(&g_audio_share);
     unsigned channels = a->dev_ch > 0 ? (unsigned)a->dev_ch : 2;
-    if (share && ts) share->sound(a->id, played->mData, played->mDataByteSize / (2 * channels), channels, a->rate ? a->rate : RATE,
+    if (share && ts && ts->mFlags & kAudioTimeStampHostTimeValid) share->sound(a->id, played->mData, played->mDataByteSize / (2 * channels), channels, a->rate ? a->rate : RATE,
                             ts->mHostTime * g_audio_share_tb.numer / g_audio_share_tb.denom, share->ctx);
     atomic_fetch_sub(&g_audio_share_in, 1);
 }

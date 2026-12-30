@@ -155,7 +155,7 @@ The host places what is there and decides nothing: an entry the file doesn't nam
 
 ## Commands to a running game
 
-A front end talks to the game it started in lines of text (`dm/host/hle_control.c`). An app that holds the engine in its own process calls `dm_control(request, reply, cap)` (`dm/host/dm.h`; a game framework exports it), from any thread. A front end in another process, as on the Mac, names a path in `DM_CONTROL`: the host listens there on a Unix stream socket, open to this user only, from when the game's modules are loaded. The path must fit a socket address (103 bytes). One connection is served at a time, and the host removes the file only on an `exit()`, so the front end that named it removes it after the game.
+A front end talks to the game it started in lines of text (`dm/host/hle_control.c`). An app that holds the engine in its own process calls `dm_control(request, reply, cap)` (`dm/host/dm.h`; a game framework exports it), from any thread. A front end in another process, as on the Mac, names a path in `DM_CONTROL`: the host listens there on a Unix stream socket, open to this user only, from when the game's modules are loaded. The path must fit a socket address (103 bytes). Every connection has a thread of its own, so a search of all memory on one holds up no other. The host removes the file only on an `exit()`, so the front end that named it removes it after the game.
 
 A request is one line of words separated by spaces (`amiibo scan` takes the rest of its line as one path). The answer is one or more lines, the first `ok …` or `err <why>`; over the socket an empty line ends it. `dm_control` returns the answer's length, or `-1` when `cap` is too small.
 

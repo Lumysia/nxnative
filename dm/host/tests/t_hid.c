@@ -2874,10 +2874,13 @@ static void t_guests(void) {
     dm_pad_players(3);
     CHECK(dm_hid_guest(0, 1, DM_BTN_B, 0, 0, 0, 0) == 4, "a controller connected here takes its player back");
     CHECK(buttons_of(1, STYLE_FULLKEY) == 0 && buttons_of(3, STYLE_FULLKEY) == DM_BTN_B, "the guest leaves nothing pressed behind");
-    CHECK(dm_hid_guest(3, 1, 0, 0, 0, 0, 0) == 3, "the other guest stays where it is");
+    CHECK(dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) == 3, "the other guest stays where it is");
     CHECK(!dm_hid_guest(0, 0, 0, 0, 0, 0, 0) && !npad_of(3, STYLE_FULLKEY).attributes, "a guest who left has no controller");
     dm_pad_players(0xff);
     CHECK(!dm_hid_guest(5, 1, 0, 0, 0, 0, 0), "no place while every player has a controller here");
+    CHECK(!dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) && buttons_of(2, STYLE_FULLKEY) == 0, "a guest whose player got a controller here, with none left, presses nothing");
+    dm_pad_players(3);
+    CHECK(dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) == 3, "and plays again once there is a place");
     CHECK(!dm_hid_guest(DM_GUESTS, 1, 0, 0, 0, 0, 0), "an unknown guest");
     dm_hid_guest(3, 0, 0, 0, 0, 0, 0); dm_pad_players(1);
 }

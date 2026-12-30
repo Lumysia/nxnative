@@ -46,7 +46,7 @@ static uint32_t get32(uint8_t *base, uint64_t off) { uint32_t v; memcpy(&v, base
 static void putf(uint8_t *base, uint64_t off, float f) { memcpy(base + off, &f, 4); }
 
 static char socket_path[] = "/tmp/t_memscan.XXXXXX";
-static int front_end(void) {   // one connection may wait at a time: a refused one tries again
+static int front_end(void) {   // a refused one tries again
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
     strcpy(sa.sun_path, socket_path);
     struct timeval limit = {.tv_sec = 5};
@@ -206,7 +206,8 @@ int main(void) {
     ask("release all");
     CHECK(dm_control("holds", small, sizeof small) > 0 && dm_control("scan state", small, sizeof small) < 0, "an answer that does not fit its buffer is reported");
     int first = front_end(), served = greeted(first), second = front_end();
-    CHECK(served && send(second, "hello\n", 6, 0) == 6, "one front end is served while a second one waits with its request");
+    CHECK(served && greeted(second) && greeted(first), "front ends are served side by side");
+    CHECK(send(second, "hello\n", 6, 0) == 6, "a request whose answer nobody reads");
     close(second); close(first);
     int third = front_end();
     CHECK(greeted(third), "the second hung up before its answer, and the game still answers the next one");
