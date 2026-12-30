@@ -163,6 +163,8 @@ A request is one line of words separated by spaces (`amiibo scan` takes the rest
 |---|---|
 | `hello` | `ok 1 <build ID>`: the interface's number and the main module's build ID (16 hex digits, as cheat files are named) |
 | `cheats reload` | `ok`; the [cheat file](#cheats) is read again with its toggles, so a cheat the front end added or changed counts without a restart |
+| `guest <n> <buttons> <lx> <ly> <rx> <ry>` | `ok <player>`: guest `n` (1 to 7), someone who plays along from afar, holds these buttons (`DM_BTN_*` bits 0 to 15 of `dm_input.h`, hex) and sticks (-32767 to 32767) until the next such line. A guest is the lowest player from 2 up without a controller here, and moves on when one connects there. `err full` when every player has one |
+| `guest <n> off` | `ok`; the guest's controller is gone and nothing stays pressed |
 | `amiibo scan <path>` | `ok` once the amiibo dump at `path` (a raw `.bin` of 520 to 572 bytes) is on the virtual reader, `err busy` while another amiibo is still active there, `err not-amiibo` for a file that is not a dump. The path is the rest of the line, spaces kept. A game built before this request answers `err unknown` |
 | `scan first <type> <cmp> <value> [<tolerance>]` | a new search of all the game's data for places whose value is `eq`, `ne`, `gt` or `lt` the value: `ok <found> <kept> <bytes read> <bytes skipped>` |
 | `scan next <cmp> [<value> [<tolerance>]]` | narrows the search to the places that still match: the four above against a value, or `increased`, `decreased`, `unchanged`, `changed` against each place's value when it last matched. Same answer |

@@ -4,6 +4,7 @@
 // A request is one line of words separated by spaces; the answer is one or more lines, the first "ok …" or "err <why>".
 //   hello              ok <DM_CONTROL_API> <the main module's build ID, 16 hex digits>
 //   cheats reload      the cheat file is read again (a front end added or changed a cheat while the game runs)
+//   guest <n> …        the controller of someone who plays along from afar (fork_hid_guests.h)
 //   amiibo scan <path> the amiibo dump at path goes on the virtual reader (hle_sdk16.c); the path is the rest of the line, spaces kept
 //   scan … read … write … hold … release … holds    the value search (hle_memscan.c)
 // DM_CONTROL=<path> (Mac): the host listens on a Unix stream socket at that path, made for this user only, from after the
@@ -11,6 +12,7 @@
 // that named it removes it). One connection is served at a time; each request line is answered by its
 // lines and then an empty line. A path longer than a socket address holds (103 bytes) is refused with a [RED] line.
 #include "dm.h"
+#include "dm_input.h"
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <string.h>
@@ -25,6 +27,10 @@
 
 __attribute__((weak)) void dm_cheats_reload(void) {}   // hle_cheats.c; a test links this file without it
 
+__attribute__((weak)) int dm_hid_guest(int guest, int plays, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {   // hle_hid.c
+    (void)guest; (void)plays; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry; return 0;
+}
+
 // The cheat list is rebuilt on the main thread only (hle_cheats.c: the Mac window's menu reads it there without a lock)
 static void cheats_reload(void) {
     if (pthread_main_np()) dm_cheats_reload();
@@ -38,6 +44,25 @@ static int amiibo_scan(char *path, char *reply, size_t cap) {
     if (!n) return snprintf(reply, cap, "err usage\n");
     int rc = dm_amiibo_scan(path);
     return snprintf(reply, cap, rc > 0 ? "ok\n" : rc < 0 ? "err busy\n" : "err not-amiibo\n");
+}
+
+// guest <1..7> <buttons, hex> <lx> <ly> <rx> <ry>, or guest <1..7> off
+static int guest(int argc, char **argv, char *reply, size_t cap) {
+    char *end = NULL;
+    long n = argc > 2 ? strtol(argv[1], &end, 10) : 0;
+    if (n < 1 || n > DM_GUESTS || *end) return snprintf(reply, cap, "err usage\n");
+    if (argc == 3 && !strcmp(argv[2], "off")) { dm_hid_guest((int)n - 1, 0, 0, 0, 0, 0, 0); return snprintf(reply, cap, "ok\n"); }
+    if (argc != 7) return snprintf(reply, cap, "err usage\n");
+    uint64_t buttons = strtoull(argv[2], &end, 16);
+    if (*end) return snprintf(reply, cap, "err value\n");
+    int32_t axes[4];
+    for (int i = 0; i < 4; i++) {
+        long v = strtol(argv[3 + i], &end, 10);
+        if (*end || v < -DM_STICK_MAX || v > DM_STICK_MAX) return snprintf(reply, cap, "err value\n");
+        axes[i] = (int32_t)v;
+    }
+    int player = dm_hid_guest((int)n - 1, 1, buttons, axes[0], axes[1], axes[2], axes[3]);
+    return player ? snprintf(reply, cap, "ok %d\n", player) : snprintf(reply, cap, "err full\n");
 }
 
 // Answer one request line. Returns the answer's length, or -1 when cap is too small for it (reply then holds "err
@@ -66,6 +91,8 @@ int dm_control(const char *request, char *reply, size_t cap) {
     } else if (argc == 2 && !strcmp(argv[0], "cheats") && !strcmp(argv[1], "reload")) {
         cheats_reload();
         n = snprintf(reply, cap, "ok\n");
+    } else if (!strcmp(argv[0], "guest")) {
+        n = guest(argc, argv, reply, cap);
     } else {
         int k = dm_memscan_command(argc, argv, reply, cap);
         if (k > 0) return (int)strlen(reply);

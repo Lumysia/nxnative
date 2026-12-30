@@ -23,4 +23,8 @@ int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK 
 void dm_gfx_share(int side, int fps, void (*picture)(void *pixel_buffer, uint64_t host_ns, void *ctx), void *ctx);
 typedef void (*dm_audio_share_fn)(int output, const int16_t *samples, uint32_t frames, unsigned channels, int rate, uint64_t host_ns, void *ctx);
 void dm_audio_share(dm_audio_share_fn sound, void *ctx);
+// A guest's controller (fork_hid_guests.h; the guest command of hle_control.c): guest 0..DM_GUESTS-1 plays with these buttons (DM_BTN_* bits 0..15) and sticks. The player it is on
+// (2..8), 0 when it does not play (plays 0) or every player is taken. Any thread
+enum { DM_GUESTS = 7 };
+int dm_hid_guest(int guest, int plays, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 void dm_memstat_log(const char *when);   // memstat.m: one line of the process's memory (footprint, Metal, charged memory by class)
