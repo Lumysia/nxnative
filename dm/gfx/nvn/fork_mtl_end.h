@@ -3,6 +3,7 @@
 // (CFRunLoopRun is a wait inside CoreFoundation, which the end's sweep cannot suspend a thread in; the way is link_sync's own, to mode 0). The present, encode and copy threads wait in this file's
 // own conditions and need nothing; compiles and archive writes under way are waited for by the sweep, and none begins (the guards on their blocks)
 static void gfx_end(void) {
+    dm_gfx_share(0, 0, NULL, NULL);   // the pixel buffers of a shared picture; an app's own dm_game_share comes too late once the image is dormant
     if (g_mp_src) dispatch_source_cancel(g_mp_src);
     pthread_mutex_lock(&g_pq_mu);
     CAMetalDisplayLink *link = g_link; CFRunLoopRef rl = g_link_rl; g_link = nil;

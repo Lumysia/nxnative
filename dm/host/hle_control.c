@@ -4,13 +4,15 @@
 // A request is one line of words separated by spaces; the answer is one or more lines, the first "ok …" or "err <why>".
 //   hello              ok <DM_CONTROL_API> <the main module's build ID, 16 hex digits>
 //   cheats reload      the cheat file is read again (a front end added or changed a cheat while the game runs)
+//   guest <n> …        the controller of someone who plays along from afar (fork_hid_guests.h)
 //   amiibo scan <path> the amiibo dump at path goes on the virtual reader (hle_sdk16.c); the path is the rest of the line, spaces kept
 //   scan … read … write … hold … release … holds    the value search (hle_memscan.c)
 // DM_CONTROL=<path> (Mac): the host listens on a Unix stream socket at that path, made for this user only, from after the
 // modules are loaded until the process ends (the file stays behind a process that ended without exit(): the front end
-// that named it removes it). One connection is served at a time; each request line is answered by its
-// lines and then an empty line. A path longer than a socket address holds (103 bytes) is refused with a [RED] line.
+// that named it removes it). Every connection has a thread of its own, so a long search holds up nobody's controller; each
+// request line is answered by its lines and then an empty line. A path longer than a socket address holds (103 bytes) is refused with a [RED] line.
 #include "dm.h"
+#include "dm_input.h"
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <string.h>
@@ -24,6 +26,10 @@
 #define WORDS_MAX 8
 
 __attribute__((weak)) void dm_cheats_reload(void) {}   // hle_cheats.c; a test links this file without it
+
+__attribute__((weak)) int dm_hid_guest(int guest, int plays, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {   // hle_hid.c
+    (void)guest; (void)plays; (void)buttons; (void)lx; (void)ly; (void)rx; (void)ry; return 0;
+}
 
 // The cheat list is rebuilt on the main thread only (hle_cheats.c: the Mac window's menu reads it there without a lock)
 static void cheats_reload(void) {
@@ -40,6 +46,25 @@ static int amiibo_scan(char *path, char *reply, size_t cap) {
     return snprintf(reply, cap, rc > 0 ? "ok\n" : rc < 0 ? "err busy\n" : "err not-amiibo\n");
 }
 
+// guest <1..7> <buttons, hex> <lx> <ly> <rx> <ry>, or guest <1..7> off
+static int guest(int argc, char **argv, char *reply, size_t cap) {
+    char *end = NULL;
+    long n = argc > 2 ? strtol(argv[1], &end, 10) : 0;
+    if (n < 1 || n > DM_GUESTS || *end) return snprintf(reply, cap, "err usage\n");
+    if (argc == 3 && !strcmp(argv[2], "off")) { dm_hid_guest((int)n - 1, 0, 0, 0, 0, 0, 0); return snprintf(reply, cap, "ok\n"); }
+    if (argc != 7) return snprintf(reply, cap, "err usage\n");
+    uint64_t buttons = strtoull(argv[2], &end, 16);
+    if (*end) return snprintf(reply, cap, "err value\n");
+    int32_t axes[4];
+    for (int i = 0; i < 4; i++) {
+        long v = strtol(argv[3 + i], &end, 10);
+        if (*end || v < -DM_STICK_MAX || v > DM_STICK_MAX) return snprintf(reply, cap, "err value\n");
+        axes[i] = (int32_t)v;
+    }
+    int player = dm_hid_guest((int)n - 1, 1, buttons, axes[0], axes[1], axes[2], axes[3]);
+    return player ? snprintf(reply, cap, "ok %d\n", player) : snprintf(reply, cap, "err full\n");
+}
+
 // Answer one request line. Returns the answer's length, or -1 when cap is too small for it (reply then holds "err
 // reply-too-small" when that fits). Any thread; a search of all memory takes as long as reading it does
 int dm_control(const char *request, char *reply, size_t cap) {
@@ -54,7 +79,8 @@ int dm_control(const char *request, char *reply, size_t cap) {
         int n = amiibo_scan(*after == ' ' ? after + 1 : after, reply, cap);
         return n > 0 && (size_t)n < cap ? n : -1;
     }
-    for (char *s = strtok(line, " \r\n"); s; s = strtok(NULL, " \r\n")) {
+    char *rest = NULL;   // requests come on several threads at once
+    for (char *s = strtok_r(line, " \r\n", &rest); s; s = strtok_r(NULL, " \r\n", &rest)) {
         if (argc == WORDS_MAX) return snprintf(reply, cap, "err usage\n");
         argv[argc++] = s;
     }
@@ -66,6 +92,8 @@ int dm_control(const char *request, char *reply, size_t cap) {
     } else if (argc == 2 && !strcmp(argv[0], "cheats") && !strcmp(argv[1], "reload")) {
         cheats_reload();
         n = snprintf(reply, cap, "ok\n");
+    } else if (!strcmp(argv[0], "guest")) {
+        n = guest(argc, argv, reply, cap);
     } else {
         int k = dm_memscan_command(argc, argv, reply, cap);
         if (k > 0) return (int)strlen(reply);
@@ -89,7 +117,7 @@ static int send_all(int fd, const char *p, size_t n) {
     return 0;
 }
 
-// One front end at a time: its request lines are answered in order until it closes the connection
+// The request lines of a connection are answered in order until the front end closes it
 static void serve(int fd, char *reply) {
     char line[512]; size_t have = 0;
     for (;;) {
@@ -109,17 +137,26 @@ static void serve(int fd, char *reply) {
     }
 }
 
-static void *control_thread(void *arg) {
-    int ls = (int)(intptr_t)arg;
+static void *connection_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
     pthread_setname_np("dm.control");
     char *reply = malloc(REPLY_MAX);
-    while (reply) {
+    if (reply) serve(fd, reply);
+    free(reply);
+    close(fd);
+    return NULL;
+}
+
+static void *control_thread(void *arg) {
+    int ls = (int)(intptr_t)arg;
+    pthread_setname_np("dm.control listen");
+    for (;;) {
         int fd = accept(ls, NULL, NULL);
         if (fd < 0) { if (errno == EINTR) continue; break; }
-        serve(fd, reply);
-        close(fd);
+        pthread_t t;
+        if (pthread_create(&t, NULL, connection_thread, (void *)(intptr_t)fd)) { close(fd); continue; }
+        pthread_detach(t);
     }
-    free(reply);
     return NULL;
 }
 
@@ -139,7 +176,7 @@ void dm_control_init(void) {
     unlink(e);   // a socket a run that crashed left behind
     // On the listener, for every connection to inherit: macOS refuses it (EINVAL) on one whose front end already hung up
     int one = 1; setsockopt(ls, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-    int bad = ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || chmod(e, 0600) || listen(ls, 1);
+    int bad = ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) || chmod(e, 0600) || listen(ls, 8);
     if (bad) { LOG("[RED] DM_CONTROL: cannot listen at %s: %s", e, strerror(errno)); if (ls >= 0) close(ls); return; }
     strcpy(g_path, e);
     atexit(control_unlink);

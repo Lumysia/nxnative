@@ -14,7 +14,7 @@ static void route_unlisten(void) {   // no Core Audio notification calls this im
 }
 #endif
 // The session's end (DM_END_STOP, with the guest threads paused): every output stops for good. Its unit is stopped and disposed (a Core Audio thread inside au_render cannot be suspended),
-// its silent sink and its notifier thread end, its dump file closes. The outputs stay allocated: a paused guest thread may still sleep on their semaphores. Nothing here starts again: the
+// its silent sink and its notifier thread end, its dump file closes, and an app that shares the sound gets no more. The outputs stay allocated: a paused guest thread may still sleep on their semaphores. Nothing here starts again: the
 // entry points and the queued workers return at once once the image is dormant, and the watchdog ends
 static void audio_end(void) {
     for (int i = 0; i < 1500 && atomic_load(&g_au_busy); i++) usleep(1000);   // start and stop workers in a HAL call; those not begun skip it
@@ -37,6 +37,7 @@ static void audio_end(void) {
     pthread_mutex_unlock(&g_aos_lock);
     for (int k = 0; k < nu; k++) { AudioOutputUnitStop(units[k]); au_dispose(units[k]); }   // outside the lock, as every stop is: the HAL can take seconds
     for (int k = 0; k < nn; k++) pthread_join(notified[k]->notify_th, NULL);
+    dm_audio_share(NULL, NULL);
     dm_audio_input_end();
 #if !TARGET_OS_IPHONE
     route_unlisten();

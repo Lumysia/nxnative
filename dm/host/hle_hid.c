@@ -773,6 +773,7 @@ void dm_pad_players(uint32_t mask) {
     styles_sync();
     note_merged();
 }
+#include "fork_hid_guests.h"
 
 // DM_REC=<file>: each active player's physical input (player 1: keyboard / touch, its controller and controllers merged into it; players 2..8: each player's own controller path, as fill
 // reads them) written as DM_KEYS steps, so a run plays again with DM_KEYS=@<file> from the same save and build: a bug report's path without the game's data, or a regress route recorded

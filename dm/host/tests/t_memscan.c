@@ -46,7 +46,7 @@ static uint32_t get32(uint8_t *base, uint64_t off) { uint32_t v; memcpy(&v, base
 static void putf(uint8_t *base, uint64_t off, float f) { memcpy(base + off, &f, 4); }
 
 static char socket_path[] = "/tmp/t_memscan.XXXXXX";
-static int front_end(void) {   // one connection may wait at a time: a refused one tries again
+static int front_end(void) {   // a refused one tries again
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
     strcpy(sa.sun_path, socket_path);
     struct timeval limit = {.tv_sec = 5};
@@ -172,6 +172,7 @@ int main(void) {
           says("write u32 main 18000 1", "err place\n") && says("write u32 main 1c010 1", "err place\n") && get32(img, 0x100) == 777,
           "a write to main's code, its key page, its patch area or across the end of its data is refused");
     CHECK(says("write u32 heap 300000 1", "err place\n") && says("write u32 heap 2ffffe 1", "err place\n") && says("write u32 stack 0 1", "err usage\n"), "a write past the opened heap or to no region is refused");
+    CHECK(says("guest 1 1001 -32767 0 0 32767", "err full\n") && says("guest 1 off", "ok\n") && says("guest 0 off", "err usage\n") && says("guest 1 1 40000 0 0 0", "err value\n") && says("guest 1 z 0 0 0 0", "err value\n") && says("guest 1", "err usage\n"), "a guest's controller: its words are read, and without the game's input there is no player");
     CHECK(says("write u16 main 5000 999", "ok\n") && get32(img, 0x5000) == 999 && says("write u32 main 17ffc 4", "ok\n") && get32(img, 0x17FFC) == 4, "a write to main's data, its last bytes included");
     CHECK(says("write i32 heap 204 -2", "ok\n") && get32(heap, 0x204) == 0xFFFFFFFEu && says("read i32 heap 204", "ok -2\n") && says("read u32 main 18000", "err place\n"), "a write to the heap, and reading one place");
     CHECK(says("hold u32 main 6000 50", "ok\n") && get32(img, 0x6000) == 50 && says("hold f32 heap 20c 1.5", "ok\n") && says("holds", "ok 2\nu32 main 6000 50\nf32 heap 20c 1.5\n"), "a hold writes at once and is listed");
@@ -205,7 +206,8 @@ int main(void) {
     ask("release all");
     CHECK(dm_control("holds", small, sizeof small) > 0 && dm_control("scan state", small, sizeof small) < 0, "an answer that does not fit its buffer is reported");
     int first = front_end(), served = greeted(first), second = front_end();
-    CHECK(served && send(second, "hello\n", 6, 0) == 6, "one front end is served while a second one waits with its request");
+    CHECK(served && greeted(second) && greeted(first), "front ends are served side by side");
+    CHECK(send(second, "hello\n", 6, 0) == 6, "a request whose answer nobody reads");
     close(second); close(first);
     int third = front_end();
     CHECK(greeted(third), "the second hung up before its answer, and the game still answers the next one");
