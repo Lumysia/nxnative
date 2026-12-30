@@ -164,6 +164,11 @@ const char *dm_game_start(void) {
 
 void *dm_game_view_controller(void) { return (__bridge void *)g_root; }
 void dm_game_leave_sound(int leave) { if (!dm_dormant()) front_ios_leave_sound(leave); }
+void dm_game_share(int side, int fps, dm_game_picture picture, dm_game_sound sound, void *ctx) {
+    if (dm_dormant()) return;
+    dm_gfx_share(side, fps, picture, ctx);
+    dm_audio_share(sound, ctx);
+}
 void dm_game_focus(int event) { if (!dm_dormant()) front_ios_focus_event(event); }
 void dm_game_hold_input(int hold) { if (!dm_dormant()) dm_input_hold(hold ? 1 : 0); }
 

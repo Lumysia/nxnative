@@ -462,6 +462,16 @@ static void cap_test_cb(void *cgimage, void *ctx) {
     }
     if (b->sem) dispatch_semaphore_signal(b->sem);
 }
+static void share_test_cb(void *pixel_buffer, uint64_t host_ns, void *ctx) {
+    (void)host_ns;
+    cap_box *b = (cap_box *)ctx; CVPixelBufferRef p = pixel_buffer;
+    b->calls++; b->w = (int)CVPixelBufferGetWidth(p); b->h = (int)CVPixelBufferGetHeight(p);
+    CVPixelBufferLockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *px = (const uint8_t *)CVPixelBufferGetBaseAddress(p) + (size_t)(b->h / 2) * CVPixelBufferGetBytesPerRow(p) + (size_t)(b->w / 2) * 4;
+    b->rgb[0] = px[2]; b->rgb[1] = px[1]; b->rgb[2] = px[0];
+    CVPixelBufferUnlockBaseAddress(p, kCVPixelBufferLock_ReadOnly);
+    dispatch_semaphore_signal(b->sem);
+}
 
 int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
@@ -874,6 +884,17 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("native capture completes asynchronously",0,(int)dispatch_semaphore_wait(box3.sem,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
         EXPECT("native capture image width",32,box3.w);
         EXPECT("native capture image height",18,box3.h);
+        cap_box shared = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };   // The same picture for an app that shares the game (dm_gfx_share), at most 8 pixels high
+        dm_gfx_share(8, 1, share_test_cb, &shared);
+        share_present(union_tex, crop_ls); share_present(union_tex, crop_ls);
+        EXPECT("a shared picture completes asynchronously",0,(int)dispatch_semaphore_wait(shared.sem,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+        dm_gfx_share(0, 0, NULL, NULL);
+        share_present(union_tex, crop_ls);
+        dispatch_group_wait(g_present_readbacks, DISPATCH_TIME_FOREVER);
+        EXPECT("one picture a second is shared, and none after the end",1,shared.calls);
+        EXPECT("shared picture width",14,shared.w);
+        EXPECT("shared picture height",8,shared.h);
+        EXPECT("shared picture has the cropped pixels",1,abs((int)shared.rgb[0]-180)<=2 && abs((int)shared.rgb[1]-90)<=2 && abs((int)shared.rgb[2]-45)<=2);
         EXPECT("native capture reads the cropped landscape pixels, not outside",1,abs((int)box3.rgb[0]-180)<=2 && abs((int)box3.rgb[1]-90)<=2 && abs((int)box3.rgb[2]-45)<=2);
         res_remove(union_tex);
     }

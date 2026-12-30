@@ -18,4 +18,9 @@ void dm_memscan_present(void);        // Per presented frame (hle_os.c dm_guest_
 void dm_host_end(const char *why, void (*done)(void *), void *arg);
 #include "session_end.h"   // dm_dormant, DM_END_* and dm_end_on
 int dm_end_check_seconds(void); void dm_end_check(void *arg);   // DM_END_CHECK (hle_dormant.c): a SIGTERM ends the session as dm_game_end does, watches the dormant process, then exits
+// One player's game for others to watch (docs/frontends.md "Sharing the game"): the picture as a CVPixelBufferRef per presented frame (fork_mtl_share.h) and the sound as the device plays it
+// (fork_audio_share.h). NULL ends it; no call runs once that has returned
+void dm_gfx_share(int side, int fps, void (*picture)(void *pixel_buffer, uint64_t host_ns, void *ctx), void *ctx);
+typedef void (*dm_audio_share_fn)(int output, const int16_t *samples, uint32_t frames, unsigned channels, int rate, uint64_t host_ns, void *ctx);
+void dm_audio_share(dm_audio_share_fn sound, void *ctx);
 void dm_memstat_log(const char *when);   // memstat.m: one line of the process's memory (footprint, Metal, charged memory by class)
