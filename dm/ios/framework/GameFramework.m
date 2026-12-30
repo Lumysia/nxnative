@@ -24,6 +24,7 @@ int dm_main(int argc, char **argv);   // dm/host/main.c, compiled in with -Dmain
 UIViewController *front_ios_root(void);
 void front_ios_focus_event(int ev);
 void front_ios_audio_session(void);
+void front_ios_leave_sound(int leave);
 void dm_ldn_leave(const char *why);
 
 static char *g_argv[3]; static int g_boot_ok;
@@ -162,6 +163,7 @@ const char *dm_game_start(void) {
 }
 
 void *dm_game_view_controller(void) { return (__bridge void *)g_root; }
+void dm_game_leave_sound(int leave) { if (!dm_dormant()) front_ios_leave_sound(leave); }
 void dm_game_focus(int event) { if (!dm_dormant()) front_ios_focus_event(event); }
 void dm_game_hold_input(int hold) { if (!dm_dormant()) dm_input_hold(hold ? 1 : 0); }
 

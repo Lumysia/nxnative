@@ -35,6 +35,10 @@ void dm_game_focus(int event);
 // 1: a panel of the app over the game takes the controllers and touches; the game keeps running and keeps its focus. 0: they go back to the game
 void dm_game_hold_input(int hold);
 
+// 1: the app owns the audio session (a call with the microphone open): the game plays on in it and sets neither its category nor whether it is active. 0: the
+// game sets the session up again as at its start. Main thread, also before dm_game_start. An app looks it up first: older frameworks of this API lack it
+void dm_game_leave_sound(int leave);
+
 // Ends the game as a quit does (the saves go out to the cloud, graphics drain, the pipeline archive is written, DM_EVENTS gets its end line with outcome quit,
 // local play is left), then leaves this image dormant: its threads stopped for good, its timers, observers, controllers' handlers, audio unit, files and sockets
 // closed, guest memory given back, and the environment, working directory and stderr as dm_game_start found them. Returns at once; done(ctx) runs on the main
