@@ -3,6 +3,7 @@
 // loaded image: dm_game_end ends it and leaves the image dormant while the app goes on, and another game runs from another copy of the framework (a copy at
 // another path loads as another image). What the app sets before dm_game_start and what it gets back: docs/frontends.md, "A game framework on iOS".
 #pragma once
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,16 @@ void dm_game_hold_input(int hold);
 // 1: the app owns the audio session (a call with the microphone open): the game plays on in it and sets neither its category nor whether it is active. 0: the
 // game sets the session up again as at its start. Main thread, also before dm_game_start. An app looks it up first: older frameworks of this API lack it
 void dm_game_leave_sound(int leave);
+
+// The running game's picture and sound for an app that shows them to others (docs/frontends.md, "Sharing the game"). Both NULL: it ends, and none of the calls runs once this has
+// returned. An app looks it up first: older frameworks of this API lack it. Any thread but the callbacks' own
+// picture: a presented frame without overlay or touch controls, as a CVPixelBufferRef (BGRA, sRGB, IOSurface-backed) that the app retains if it keeps it; at most four are out at once,
+//   and frames are left out while the app holds them. The shorter side is at most `side` pixels, and at most `fps` come in a second. On a thread of the GPU's completion: hand it on
+// sound: what the device plays, interleaved. A game may play through several outputs at once, told apart by `output`. In the audio device's own callback: copy and return
+// host_ns: the time of both, on the clock of CLOCK_UPTIME_RAW
+typedef void (*dm_game_picture)(void *pixel_buffer, uint64_t host_ns, void *ctx);
+typedef void (*dm_game_sound)(int output, const int16_t *samples, uint32_t frames, unsigned channels, int rate, uint64_t host_ns, void *ctx);
+void dm_game_share(int side, int fps, dm_game_picture picture, dm_game_sound sound, void *ctx);
 
 // Ends the game as a quit does (the saves go out to the cloud, graphics drain, the pipeline archive is written, DM_EVENTS gets its end line with outcome quit,
 // local play is left), then leaves this image dormant: its threads stopped for good, its timers, observers, controllers' handlers, audio unit, files and sockets

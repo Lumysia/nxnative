@@ -91,6 +91,33 @@ static int test_surround_output(void) {
     puts("surround callback: all six channels audible, saturation and split-buffer release verified");
     return 0;
 }
+// An app that shares the game's sound (dm_audio_share) gets what the device plays, and nothing once it has ended
+static struct { int calls, output, rate; uint32_t frames; unsigned channels; int16_t last; uint64_t host_ns; } shared;
+static void share_cb(int output, const int16_t *samples, uint32_t frames, unsigned channels, int rate, uint64_t host_ns, void *ctx) {
+    (void)ctx;
+    shared.calls++; shared.output = output; shared.rate = rate; shared.frames = frames; shared.channels = channels; shared.last = samples[frames * channels - 1]; shared.host_ns = host_ns;
+}
+static int test_shared_sound(void) {
+    enum { FRAMES = 48 };
+    int16_t in[FRAMES * 2], out[FRAMES * 2] = {0};
+    for (int i = 0; i < FRAMES * 2; i++) in[i] = (int16_t)(i + 1);
+    aout_buf b = {.ptr = in, .cap = sizeof in, .size = sizeof in};
+    aout a = {.ch = 2, .dev_ch = 2, .id = 7};
+    atomic_init(&a.state, STATE_STARTED); atomic_init(&a.vol, 0x3f800000u);
+    a.q[0] = &b; atomic_init(&a.q_tail, 1);
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof out, out}}};
+    AudioTimeStamp ts = {.mHostTime = mach_absolute_time(), .mFlags = kAudioTimeStampHostTimeValid};
+    dm_audio_share(share_cb, NULL);
+    au_render(&a, NULL, &ts, 0, FRAMES, &bl);
+    dm_audio_share(NULL, NULL);
+    au_render(&a, NULL, &ts, 0, FRAMES, &bl);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (shared.calls != 1 || shared.output != 7 || shared.rate != RATE || shared.frames != FRAMES || shared.channels != 2 || shared.last != FRAMES * 2 || shared.host_ns > now || now - shared.host_ns > NSEC_PER_SEC) {
+        printf("FAIL shared sound: %d calls, output %d, %d Hz, %u frames, %u channels, last %d\n", shared.calls, shared.output, shared.rate, shared.frames, shared.channels, shared.last); return 1;
+    }
+    puts("shared sound: the played samples reach the app, none after the end");
+    return 0;
+}
 // What the sdk's SetAudioOutBufferInfo does (Hades's sdk+0x142ab0, Metro 2033 Redux's sdk+0x80f80, the same in SDK 8 to Switch 2's): the host leaves it and the other descriptor
 // functions to the sdk and reads the guest's AudioOutBuffer itself
 static void set_buf(aout_buf *b, void *p, uint64_t cap, uint64_t size) { b->ptr = p; b->cap = cap; b->size = size; }
@@ -447,7 +474,7 @@ static int test_live_mute(void) {
 }
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
+    if (test_buffer_layout() || test_shared_sound() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
     uint32_t out[16]; char ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;

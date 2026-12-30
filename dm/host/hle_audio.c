@@ -256,8 +256,9 @@ static unsigned queued_pcm_blocks(const aout *a) {
     uint32_t played = atomic_load_explicit(&a->q_played, memory_order_acquire);
     return atomic_load_explicit(&a->q_tail, memory_order_acquire) - played;
 }
+#include "fork_audio_share.h"
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
-    (void)f; (void)ts; (void)bus; (void)frames;
+    (void)f; (void)bus; (void)frames;
     aout *a = ctx;
     atomic_fetch_add_explicit(&g_render_calls, 1, memory_order_relaxed); atomic_fetch_add_explicit(&a->cb_n, 1, memory_order_relaxed);
     {
@@ -283,6 +284,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
         atomic_store_explicit(&a->device_pulling, 0, memory_order_release);
         if (atomic_load_explicit(&g_muted, memory_order_relaxed) > 0) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     }
+    share_sound(a, ts, &bl->mBuffers[0]);
     return noErr;
 }
 // A route check off the calling thread (dm_audio_route_changed): once for a burst of requests, since the flag is cleared before the check reads the route
