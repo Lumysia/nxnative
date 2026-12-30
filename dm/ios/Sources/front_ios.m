@@ -1040,11 +1040,13 @@ static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_session_off;   // under g_session_lock: the last activation failed (another app or a call still held the session): tried again when the app becomes active
 static int g_audio_mic_active;   // under g_session_lock: 1 while live microphone capture needs PlayAndRecord
 static _Atomic int g_audio_bg, g_audio_intr;
+static _Atomic int g_session_left;   // written under g_session_lock: the app that hosts the game owns the session now, for a call (dm_game_leave_sound)
 // Default to stereo (2 channels, clamped to the route's maximum on mono routes): unlike macOS, iOS has no HDMI speaker-layout setting or API
 // (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
 // Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
 // including an explicit 2-channel request when an HDMI route opens at 6 channels on its own (GitHub issue #3826)
 static void front_ios_audio_channels(AVAudioSession *s) {
+    if (atomic_load_explicit(&g_session_left, memory_order_acquire)) return;
     NSError *e = nil;
     NSInteger most = s.maximumOutputNumberOfChannels;
     const char *env = getenv("DM_AUDIO_CHANNELS");
@@ -1067,6 +1069,7 @@ static AVAudioSessionCategoryOptions front_ios_session_options(unsigned mask) {
     return opts;
 }
 static int front_ios_audio_session_locked(void) {
+    if (atomic_load_explicit(&g_session_left, memory_order_acquire)) return 0;
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
     // Stay in Playback whenever mic capture is inactive (default), mixing with other apps only while muted.
     // Under PlayAndRecord, default to the main speaker, preserve Bluetooth A2DP stereo output and AirPlay,
@@ -1128,6 +1131,15 @@ static void front_ios_audio_apply(void) {
 }
 static void front_ios_audio_mute_changed(void) {
     if (!atomic_load_explicit(&g_audio_bg, memory_order_acquire) && !atomic_load_explicit(&g_audio_intr, memory_order_acquire)) front_ios_audio_session();
+}
+void front_ios_leave_sound(int leave) {
+    pthread_mutex_lock(&g_session_lock);
+    if (atomic_exchange_explicit(&g_session_left, leave != 0, memory_order_acq_rel) != (leave != 0)) LOG("audio session: %s", leave ? "left to the app" : "the game's again");
+    // The system ends the session with the call, also one the game never left, and iOS doesn't always tell that the interruption ended: an active session ends it here
+    if (!leave && !atomic_load_explicit(&g_audio_bg, memory_order_acquire) && front_ios_audio_session_locked() == 0)
+        atomic_store_explicit(&g_audio_intr, 0, memory_order_release);
+    pthread_mutex_unlock(&g_session_lock);
+    if (!leave) front_ios_audio_apply();
 }
 static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
     if (previous.count != current.count) return NO;
