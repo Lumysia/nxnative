@@ -1,7 +1,9 @@
 // The game's picture for an app that shares it with others (dm_gfx_share; nvn_mtl.m includes it where its own statics are in scope)
 // Each presented frame is drawn once more, as a clean screenshot is (grab_capture: no overlay, no MetalFX, HDR decoded to SDR), into an IOSurface-backed BGRA pixel buffer that a video
 // encoder takes as it is. Buffers come from a pool of at most SHARE_BUFFERS: while the app still holds them all, frames are left out and the game goes on
+#define bind socket_bind   // CoreVideo brings the socket headers on macOS, and tests that include nvn_mtl.m have a bind of their own
 #include <CoreVideo/CoreVideo.h>
+#undef bind
 enum { SHARE_BUFFERS = 4 };
 static pthread_mutex_t g_share_mu = PTHREAD_MUTEX_INITIALIZER;   // held while the app is called, so none of its calls begins or runs once dm_gfx_share(0, 0, NULL, NULL) has returned
 static struct { void (*picture)(void *, uint64_t, void *); void *ctx; int side; uint64_t every, next, turn; CVPixelBufferPoolRef pool; size_t w, h; } g_share;
@@ -51,7 +53,8 @@ static void share_present(id<MTLTexture> src, const int crop[4]) {
     if (!buffer) return;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:CVPixelBufferGetWidth(buffer) height:CVPixelBufferGetHeight(buffer) mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
-    id<MTLTexture> out = [g_dev newTextureWithDescriptor:d iosurface:CVPixelBufferGetIOSurface(buffer) plane:0];
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+    id<MTLTexture> out = surface ? [g_dev newTextureWithDescriptor:d iosurface:surface plane:0] : nil;
     dispatch_group_enter(g_present_readbacks);
     void (^done)(int) = ^(int ok) {
         pthread_mutex_lock(&g_share_mu);
