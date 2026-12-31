@@ -16,13 +16,13 @@ BUILT = [job(name, 'success') for name in follow.BUILDS]
 
 class FakeGitHub:
     def __init__(self, attempts=()):
-        self.attempts, self.issues, self.calls, self.started, self.said, self.passed = list(attempts), {}, [], False, '', False
+        self.attempts, self.issues, self.calls, self.started, self.said, self.passed, self.state = list(attempts), {}, [], False, '', False, 'queued'
 
     def api(self, path):
         if path.endswith('/jobs?per_page=100'): return {'jobs': self.attempts[0]}
         if path.startswith('actions/runs/'): return {'status': 'completed'}
         if 'status=success' in path and not self.passed: return {'workflow_runs': []}
-        found = [{'id': 7, 'event': 'push', 'status': 'queued', 'html_url': 'https://example.com/run', 'head_commit': {'tree_id': 'tree'}}]
+        found = [{'id': 7, 'event': 'push', 'status': self.state, 'conclusion': 'cancelled', 'html_url': 'https://example.com/run', 'head_commit': {'tree_id': 'tree'}}]
         return {'workflow_runs': found if self.started else []}
 
     def gh(self, *args):
@@ -56,14 +56,14 @@ class FollowTests(unittest.TestCase):
         self.assertIsNone(follow.tested('tree'))
 
     def test_a_run_cancelled_before_it_had_jobs_proves_nothing(self):
-        self.on(FakeGitHub([[]] * 3))
+        self.on(FakeGitHub([[]] * follow.TRIES))
         with self.assertRaises(SystemExit): follow.test('commit', 'branch')
 
     def test_a_job_without_a_runner_is_tried_again_and_is_nobodys_fault(self):
         lost = [job('Build check', 'cancelled'), *BUILT[1:]]
         self.on(FakeGitHub([lost, BUILT]))
         self.assertEqual(follow.test('commit', 'branch'), 'https://example.com/run')
-        self.on(FakeGitHub([lost] * 3))
+        self.on(FakeGitHub([lost] * follow.TRIES))
         with self.assertRaises(SystemExit): follow.test('commit', 'branch')
 
     def test_a_run_that_is_already_there_is_waited_for(self):
@@ -71,6 +71,12 @@ class FollowTests(unittest.TestCase):
         github.started = True
         self.assertEqual(follow.test('commit', 'main'), 'https://example.com/run')
         self.assertNotIn(('workflow', 'run'), github.calls)
+
+    def test_a_run_that_only_lacked_a_runner_goes_on_where_it_stopped(self):
+        github = self.on(FakeGitHub([[job('Build check', 'cancelled'), *BUILT[1:]], BUILT]))
+        github.started, github.state = True, 'completed'
+        self.assertEqual(follow.test('commit', 'branch'), 'https://example.com/run')
+        self.assertEqual(github.calls, [('run', 'rerun')])
 
     def test_a_build_that_fails_twice_stops_the_release(self):
         github = self.on(FakeGitHub([[job('Build check', 'failure', 'success', 'failure'), *BUILT[1:]]] * 3))
@@ -109,6 +115,18 @@ class FollowTests(unittest.TestCase):
         self.assertEqual(github.calls.count(('issue', 'create')), 2)
         follow.attempt(lambda tag: None, 'gui-v1.0.3')
         self.assertEqual(github.issues, {})
+
+    def test_an_older_release_leaves_the_issue_of_a_newer_one_open(self):
+        github = self.on(FakeGitHub())
+        def stops(tag): raise follow.Stopped('It conflicts.')
+        follow.attempt(stops, 'gui-v1.0.3')
+        follow.attempt(lambda tag: None, 'gui-v1.0.2')
+        self.assertEqual(list(github.issues), ['Upstream gui-v1.0.3 is not in the engine'])
+
+    def test_the_newest_merge_that_still_holds_main_is_finished_first(self):
+        branches = '\n'.join(f'commit\trefs/heads/follow/gui-v1.0.{n}' for n in (1, 2, 3))
+        with mock.patch.object(follow, 'run', lambda *args: branches), mock.patch.object(follow, 'pushed_by_hand', lambda tag: tag != 'gui-v1.0.3'):
+            self.assertEqual(follow.left_waiting(), 'gui-v1.0.2')
 
     def test_a_merge_settled_by_hand_is_released_though_its_issue_is_open(self):
         github = self.on(FakeGitHub())

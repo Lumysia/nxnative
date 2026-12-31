@@ -18,7 +18,7 @@ Where upstream has the same feature as this fork, take upstream's and drop ours;
 
 ## Upstream's releases are followed by a workflow (2026-12-31)
 
-`.github/workflows/engine.yml` runs `scripts/follow_upstream.py` every six hours. It merges upstream's newest release as above, has `tests.yml` build and test the result, moves `main` onto it and releases it for Potoo's build hosts. `main` moves only after the builds are green, so a bad release never reaches it.
+`.github/workflows/engine.yml` runs `scripts/follow_upstream.py` every six hours. It merges upstream's newest release as above, has `tests.yml` build and test the result, moves `main` onto it and releases it for Potoo's build hosts. `main` moves only after the builds are green, so a bad release never reaches it. A merge that an earlier run left tested or half tested on its `follow/` branch is finished before a newer release is taken, since upstream can publish faster than the Mac runners come.
 
 - What it can't take (a conflict, a failing build or test, a pin that no longer holds) opens an issue named after the upstream release, and the last good engine stays the newest. While the issue is open that release is tried again only once `main` has moved; a newer one is tried by itself, and its issue replaces the older. A conflict is settled by hand with `scripts/take_upstream.py`, and the next run releases what was merged.
 - An upstream version that is on `main` without a release gets one in the next run, whoever merged it. Our own changes between two upstream releases go out with the next one, or by hand with `scripts/release_engine.py`.

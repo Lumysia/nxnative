@@ -178,6 +178,7 @@ def main():
         if left := conflicts(work): stop_for_a_person(work, left)
         write_files_again(work)
         commit(work, tag)
+    if args.no_push and args.branch_only: return print(f'not pushed: {work}')
     if args.branch_only: return git(work, 'push', '-q', '--force', 'origin', f'HEAD:refs/heads/{FOLLOWING}{tag}')
     regressions = tool_tests(repo, work, tag)
     host = sys.platform != 'darwin' or host_tests(work)
