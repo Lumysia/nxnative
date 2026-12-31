@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Follow upstream's releases: merge the newest one, build and test it, put it on main and release it for Potoo's build hosts (.github/workflows/engine.yml runs this).
+
+  follow_upstream.py             do what is missing; with nothing newer upstream it does nothing
+  follow_upstream.py --rehearse  go the same way for the newest release, whether main has it or not, but leave main alone: the release is a draft, read back and deleted
+  --tag <tag>                    that upstream release instead of the newest
+
+A conflict, a failing test or a pin that no longer holds opens one issue for that upstream release, and the last good engine stays the newest. An open issue keeps its release from being tried
+again; a newer upstream release is tried by itself and takes the issue's place. Exit code 0: main and the releases are up to date, or an issue says why not. 1: something else went wrong, and
+the next run tries again."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import release_engine
+import take_upstream
+
+FORK = take_upstream.FORK
+UPSTREAM = 'seedds/nxnative'
+TESTS = 'tests.yml'
+NOT_THE_ENGINE = ('Coverage', 'macOS GUI')
+ISSUE = re.compile(r'Upstream (gui-v\S+) is not in the engine')
+TRIES = 3
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class Stopped(Exception):
+    """This upstream release needs a person."""
+
+
+def run(*args):
+    done = subprocess.run(args, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    if done.returncode: sys.exit(f'{" ".join(map(str, args[:6]))}: exit code {done.returncode}')
+    return done.stdout.strip()
+
+
+def tool(*args):
+    print(f'+ {" ".join(args)}', flush=True)
+    return subprocess.run([sys.executable, *args], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def gh(*args): return run('gh', *args)
+
+
+def api(path): return json.loads(gh('api', f'repos/{FORK}/{path}'))
+
+
+def contains(commit, tag): return take_upstream.git_ok(ROOT, 'merge-base', '--is-ancestor', tag, commit)
+
+
+def main_commit():
+    run('git', 'fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+    return run('git', 'rev-parse', 'origin/main')
+
+
+def is_released(tag): return any(made.startswith(f'{release_engine.TAG}{tag.removeprefix("gui-v")}-potoo.') for made in release_engine.releases())
+
+
+def open_issues():
+    found = json.loads(gh('issue', 'list', '-R', FORK, '--state', 'open', '--limit', '200', '--json', 'number,title'))
+    return {match[1]: issue['number'] for issue in found if (match := ISSUE.fullmatch(issue['title']))}
+
+
+def merged(tag):
+    """The commit of a branch with this release on top of main."""
+    done = tool('scripts/take_upstream.py', '--tag', tag, '--branch-only')
+    print(done.stdout, flush=True)
+    if done.returncode == 2: raise Stopped(f'It conflicts with our changes.\n\n```\n{conflict_list(done.stdout)}\n```')
+    if done.returncode: raise Stopped(f'`take_upstream.py` failed.\n\n```\n{done.stdout[-3000:]}\n```')
+    return run('git', 'rev-parse', f'refs/heads/merge/{tag}')
+
+
+def conflict_list(said): return '\n'.join(line for line in said.splitlines() if line.startswith('  '))
+
+
+def unfinished(number):
+    """The jobs of a run about the engine that did not pass; one the run skipped did not either."""
+    jobs = api(f'actions/runs/{number}/jobs?per_page=100')['jobs']
+    return [job for job in jobs if not job['name'].startswith(NOT_THE_ENGINE) and job['conclusion'] != 'success']
+
+
+def tested(tree):
+    runs = api(f'actions/workflows/{TESTS}/runs?status=success&per_page=100')['workflow_runs']
+    return next((r['html_url'] for r in runs if r['head_commit']['tree_id'] == tree and not unfinished(r['id'])), None)
+
+
+def test(commit, branch):
+    """The run in which the Mac host, the iOS app and every test passed with this commit's files."""
+    if passed := tested(run('git', 'rev-parse', f'{commit}^{{tree}}')): return passed
+    asked = {r['id'] for r in runs_of(commit)}
+    gh('workflow', 'run', TESTS, '-R', FORK, '--ref', branch)
+    for _ in range(30):
+        time.sleep(10)
+        if new := [r for r in runs_of(commit) if r['id'] not in asked]: break
+    else: sys.exit(f'{TESTS} did not start on {branch}')
+    number, url = new[0]['id'], new[0]['html_url']
+    print(f'tests: {url}', flush=True)
+    for attempt in range(1, TRIES + 1):
+        while api(f'actions/runs/{number}')['status'] != 'completed': time.sleep(60)
+        failed = unfinished(number)
+        if not failed: return url
+        broken = [job for job in failed if any(step['conclusion'] == 'failure' for step in job.get('steps', []))]
+        print(f'attempt {attempt}: ' + ', '.join(f'{job["name"]}: {job["conclusion"]}' for job in failed), flush=True)
+        if broken and attempt > 1: raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in broken))
+        if attempt < TRIES:
+            gh('run', 'rerun', str(number), '-R', FORK, '--failed')
+            time.sleep(60)
+    sys.exit(f'GitHub had no runner for {url}')
+
+
+def runs_of(commit): return api(f'actions/workflows/{TESTS}/runs?event=workflow_dispatch&head_sha={commit}')['workflow_runs']
+
+
+def check_release(commit):
+    done = tool('scripts/release_engine.py', '--check', '--commit', commit)
+    if done.returncode: raise Stopped(f'Its release has a pin that no longer holds (`potoo/README.md`).\n\n```\n{done.stdout[-3000:]}\n```')
+
+
+def put_on_main(commit, branch):
+    if main_commit() != run('git', 'rev-parse', f'{commit}^1'):
+        run('git', 'checkout', '-q', '--detach', 'origin/main')
+        run('git', 'merge', '-q', '--no-ff', '-m', f'merge: {branch.removeprefix(take_upstream.FOLLOWING)} with what main got meanwhile', commit)
+        commit = run('git', 'rev-parse', 'HEAD')
+    run('git', 'push', '-q', 'origin', f'{commit}:refs/heads/main')
+    run('git', 'push', '-q', 'origin', '--delete', branch)
+    return main_commit()
+
+
+def release(commit, *options):
+    done = tool('scripts/release_engine.py', '--commit', commit, *options)
+    print(done.stdout, flush=True)
+    if done.returncode: sys.exit('the release failed')
+
+
+def tell(tag, why):
+    where = f'{os.environ["GITHUB_SERVER_URL"]}/{FORK}/actions/runs/{os.environ["GITHUB_RUN_ID"]}' if 'GITHUB_RUN_ID' in os.environ else 'a run by hand'
+    before = open_issues()
+    if tag in before: return
+    body = f'{why}\n\nBuild hosts keep the last good engine. Seen in {where}.\n\nTo settle it: `scripts/take_upstream.py --tag {tag}` (docs/decisions.md), then merge its pull request; the next run releases it. Closing this issue makes the next run try again.'
+    made = gh('issue', 'create', '-R', FORK, '--title', f'Upstream {tag} is not in the engine', '--body', body)
+    print(made, flush=True)
+    for number in before.values(): gh('issue', 'close', str(number), '-R', FORK, '--reason', 'not planned', '--comment', f'{made} is about a newer release.')
+
+
+def settled(tag):
+    for number in open_issues().values(): gh('issue', 'close', str(number), '-R', FORK, '--comment', f'{tag} is in the engine and released.')
+
+
+def rehearse(tag):
+    main = main_commit()
+    if contains(main, tag): commit, branch = main, 'main'
+    else: commit, branch = merged(tag), f'{take_upstream.FOLLOWING}{tag}'
+    print(f'passed: {test(commit, branch)}', flush=True)
+    check_release(commit)
+    release(commit, '--rehearse')
+    if branch != 'main': run('git', 'push', '-q', 'origin', '--delete', branch)
+
+
+def release_main(tag):
+    print(f'main has {tag}, which has no release yet', flush=True)
+    commit = main_commit()
+    test(commit, 'main')
+    check_release(commit)
+    release(commit)
+
+
+def take(tag):
+    commit, branch = merged(tag), f'{take_upstream.FOLLOWING}{tag}'
+    test(commit, branch)
+    check_release(commit)
+    release(put_on_main(commit, branch))
+
+
+def attempt(step, tag):
+    if tag in open_issues(): return print(f'{tag} waits for its issue')
+    try: step(tag)
+    except Stopped as stopped: tell(tag, str(stopped))
+    else: settled(tag)
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument('--tag')
+    options.add_argument('--rehearse', action='store_true')
+    options = options.parse_args()
+    newest = options.tag or json.loads(gh('release', 'view', '-R', UPSTREAM, '--json', 'tagName'))['tagName']
+    run('git', 'fetch', '-q', '--force', take_upstream.UPSTREAM, 'refs/tags/gui-v1.0.*:refs/tags/gui-v1.0.*')
+    print(f'upstream: {newest}', flush=True)
+    if options.rehearse: return rehearse(newest)
+    held = run('git', 'describe', '--tags', '--abbrev=0', '--match', take_upstream.RELEASES, main_commit())
+    if not is_released(held): attempt(release_main, held)
+    if contains(main_commit(), newest): print(f'nothing newer: main has {newest}')
+    else: attempt(take, newest)
+
+
+if __name__ == '__main__': main()

@@ -16,6 +16,15 @@ Where upstream has the same feature as this fork, take upstream's and drop ours;
 
 `scripts/take_upstream.py` does the mechanical part: it merges the newest release in a worktree, writes the generated files again, runs the tool tests against the bare release, and opens the pull request with what to look at. It stops and lists the files when conflicts need a person.
 
+## Upstream's releases are followed by a workflow (2026-12-31)
+
+`.github/workflows/engine.yml` runs `scripts/follow_upstream.py` every six hours. It merges upstream's newest release as above, has `tests.yml` build and test the result, moves `main` onto it and releases it for Potoo's build hosts. `main` moves only after the builds are green, so a bad release never reaches it.
+
+- What it can't take (a conflict, a failing build or test, a pin that no longer holds) opens an issue named after the upstream release, and the last good engine stays the newest. While the issue is open that release is not tried again; a newer one is, and its issue replaces the older. A conflict is settled by hand with `scripts/take_upstream.py`, and the next run releases what was merged.
+- An upstream version that is on `main` without a release gets one in the next run, whoever merged it. Our own changes between two upstream releases go out with the next one, or by hand with `scripts/release_engine.py`.
+- It pushes with a deploy key of this repository (secret `ENGINE_DEPLOY_KEY`), because the built-in token may not push changes to workflows.
+- To try it without a release, start the workflow by hand with `rehearse`.
+
 ## This fork's code lives in its own files (2026-12-25)
 
 A line of ours inside an upstream file is a conflict waiting for the next release. So upstream's files keep only the hook, and the code goes beside them:
@@ -36,8 +45,9 @@ The merge of `gui-v1.0.202612250739` had no conflict in `nvn_mtl.m` and did not 
 
 ## Potoo's build hosts take this engine from the releases here (2026-12-29)
 
-A version written into Potoo goes stale with the app, and a build host nobody updates would start with an old engine. So every version Potoo should use is a release of this repository, tagged `engine-<upstream version>-potoo.N`, with an `engine.json` that names the commit and pins the Python packages, programs and libraries by checksum ([potoo/README.md](../potoo/README.md)). `scripts/release_engine.py` makes it, after an upstream merge is on `main` with its builds green.
+A version written into Potoo goes stale with the app, and a build host nobody updates would start with an old engine. So every version Potoo should use is a release of this repository, tagged `engine-<upstream version>-potoo.N`, with an `engine.json` that names the commit and pins the Python packages, programs and libraries by checksum ([potoo/README.md](../potoo/README.md)). `scripts/release_engine.py` makes it, after an upstream merge is on `main` with its builds green; the workflow above runs it.
 
 - The commit never changes once it is released: games name the commit they were built with.
 - The pins live here and not in Potoo, because a merge can need a new package or tool, and only this repository knows.
 - `format` goes up only when an older Potoo could not read the file or build with the engine, as when the build script it calls changes; such a Potoo then takes the newest release it can read.
+- `shaders` names the shader chain. A release with another chain makes every player download each game's shaders again, so a host takes such a release at most once a week, and the others at once.
