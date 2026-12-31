@@ -64,3 +64,9 @@ UPSTREAM_TESTS = account account_save audren_sv codec_opus fs language ldn mii n
 $(UPSTREAM_TESTS:%=$(B)/t_%): $(FORK_SF) sf_stubs.h ../session_end.h ../online.h
 $(B)/t_hid $(B)/t_hid_tsan: fork_account_stubs.h sf_stubs.h $(FORK_HLE)
 $(B)/t_sf: ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c
+
+SF_TESTS = audio_sv codec_opus core_sv device_sv net_sv pctl shared_font
+$(SF_TESTS:%=$(B)/t_%): fork_sf_stubs.c
+$(SF_TESTS:%=$(B)/t_%): CLANG += fork_sf_stubs.c
+# Every failing test shows in one run
+MAKEFLAGS += -k
