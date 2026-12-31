@@ -69,8 +69,8 @@ def settle_written_files(work):
 
 def merge(repo, work, tag):
     git(repo, 'worktree', 'add', '-q', '-B', f'merge/{tag}', str(work), 'origin/main')
-    git(work, '-c', 'rerere.enabled=true', '-c', 'rerere.autoupdate=true', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-commit', tag, check=False)
-    if not git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'): sys.exit(f'the merge of {tag} did not start in {work}')
+    merging = subprocess.run(['git', '-C', str(work), '-c', 'rerere.enabled=true', '-c', 'rerere.autoupdate=true', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-commit', tag], capture_output=True, text=True)
+    if not git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'): sys.exit(f'the merge of {tag} did not start in {work}: {(merging.stderr + merging.stdout)[-1500:]}')
 
 
 def stop_for_a_person(work, left):
