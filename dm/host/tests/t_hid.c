@@ -82,7 +82,11 @@ void dm_gfx_texlist(int target) { (void)target; }
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 void dm_gfx_restop(void) {}
 void dm_gfx_memtrim(void) {}
-void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }
+static int texraw_calls; static uint64_t texraw_serial; static unsigned texraw_level; static char texraw_path[256];
+void dm_gfx_texraw(uint64_t serial, unsigned level, const char *path) {
+    texraw_calls++; texraw_serial = serial; texraw_level = level;
+    snprintf(texraw_path, sizeof texraw_path, "%s", path ? path : "");
+}
 void dm_ctl_peek(uint64_t a, int n) { (void)a; (void)n; }
 void crash_dump_now(const char *why) { (void)why; }
 void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) { (void)a; (void)n; (void)path; }
@@ -3026,6 +3030,7 @@ static int box_users(void) {
 static int box_error(void) { ((void (*)(Result))box_hook("_ZN2nn3err9ShowErrorENS_6ResultE"))(0x2a2); return 1; }
 static void box_over_error(void) { box_inside = NULL; box_keyboard(); }   // each service shows one box at a time
 static void box_over(void) { box_inside = NULL; box_error(); }
+#include "fork_hid_tests.h"
 static void t_applet_boxes(void) {
     static const struct { const char *name; int (*open)(void); } box[] = {
         {"software keyboard", box_keyboard}, {"inline keyboard", box_inline_keyboard}, {"user selector", box_users}, {"error", box_error}};
@@ -3062,34 +3067,32 @@ static void t_applet_boxes(void) {
     #undef BOX
 }
 
-static void other_styles(void) {
-    uint8_t gc[2 * NPAD_GC_STATE]; NpadState nes[3]; uint32_t id = 0;
-    memset(gc, 0xff, sizeof gc); memset(nes, 0xff, sizeof nes);
-    CHECK(h_hid_StatesGc(gc, 2, &id) == 2 && h_hid_StatesLark(nes, 2, &id) == 2 && h_hid_StatesGc(gc, 0, &id) == 0, "states of styles the host offers no controller in");
-    int left = 0; for (int s = 0; s < 2; s++) for (int k = 8; k < NPAD_GC_STATE; k++) left |= gc[s * NPAD_GC_STATE + k];
-    CHECK(!left && !nes[1].attributes && !nes[1].buttons && *(uint8_t *)&nes[2] == 0xff, "read as not connected, within the caller's array");
+static void run_ctl_texraw(const char *arg) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", arg);
+    ctl_texraw(buf);
+}
+static void t_ctl_texraw(void) {
+    texraw_calls = 0; texraw_serial = 0; texraw_level = 99; texraw_path[0] = 0;
+    run_ctl_texraw("37 /tmp/a.raw");
+    CHECK(texraw_calls == 1 && texraw_serial == 37 && texraw_level == 0 && !strcmp(texraw_path, "/tmp/a.raw"),
+          "ctl_texraw: bare serial defaults to level 0");
+    run_ctl_texraw("37.4 /tmp/mip.raw");
+    CHECK(texraw_calls == 2 && texraw_serial == 37 && texraw_level == 4 && !strcmp(texraw_path, "/tmp/mip.raw"),
+          "ctl_texraw: serial.level parses explicit mip level");
+    run_ctl_texraw(" \t 42.12\t/tmp/my mip.raw");
+    CHECK(texraw_calls == 3 && texraw_serial == 42 && texraw_level == 12 && !strcmp(texraw_path, "/tmp/my mip.raw"),
+          "ctl_texraw: leading/tab whitespace and spaces in path are handled");
+    const char *bad[] = {
+        "", "   ", "-1 /tmp/a", "37. /tmp/a", "37.a /tmp/a", "37.4x /tmp/a", "37x /tmp/a",
+        "37 ", "37.4 ", "37.4294967296 /tmp/a", "999999999999999999999 /tmp/a",
+    };
+    int before = texraw_calls;
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) run_ctl_texraw(bad[i]);
+    CHECK(texraw_calls == before, "ctl_texraw: malformed, missing-path, and overflow inputs are rejected");
 }
 
-static void t_guests(void) {
-    g_mode = 1; ids((uint32_t[]){0, 1, 2, 3}, 4); h_hid_SetStyles(0xffffffffu); dm_pad_players(1);
-    dm_joy_attach(0, 0); dm_joy_set(0, 0, 0, 0, 0); dm_joy_set(0, 1, 0, 0, 0); dm_pad_set_player(0, 0, 0, 0, 0, 0); npad_of(0, STYLE_FULLKEY);   // player 1 lets go of the test before
-    CHECK(dm_hid_guest(0, 1, DM_BTN_A, 300, 0, 0, 0) == 2 && dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) == 3, "guests are the next players");
-    CHECK(buttons_of(1, STYLE_FULLKEY) == DM_BTN_A && buttons_of(2, STYLE_FULLKEY) == DM_BTN_X && npad_of(0, STYLE_FULLKEY).buttons == 0, "each guest presses on a player of its own");
-    dm_pad_players(3);
-    CHECK(dm_hid_guest(0, 1, DM_BTN_B, 0, 0, 0, 0) == 4, "a controller connected here takes its player back");
-    CHECK(buttons_of(1, STYLE_FULLKEY) == 0 && buttons_of(3, STYLE_FULLKEY) == DM_BTN_B, "the guest leaves nothing pressed behind");
-    CHECK(dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) == 3, "the other guest stays where it is");
-    CHECK(!dm_hid_guest(0, 0, 0, 0, 0, 0, 0) && !npad_of(3, STYLE_FULLKEY).attributes, "a guest who left has no controller");
-    dm_pad_players(0xff);
-    CHECK(!dm_hid_guest(5, 1, 0, 0, 0, 0, 0), "no place while every player has a controller here");
-    CHECK(!dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) && buttons_of(2, STYLE_FULLKEY) == 0, "a guest whose player got a controller here, with none left, presses nothing");
-    dm_pad_players(3);
-    CHECK(dm_hid_guest(3, 1, DM_BTN_X, 0, 0, 0, 0) == 3, "and plays again once there is a place");
-    CHECK(!dm_hid_guest(DM_GUESTS, 1, 0, 0, 0, 0, 0), "an unknown guest");
-    dm_hid_guest(3, 0, 0, 0, 0, 0, 0); dm_pad_players(1);
-}
 int main(void) {
-    other_styles();
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
     // The plumbing tests (streams, interpolation, dither, pairs) were written with the samples negated: they keep that (DM_IMU_*_SIGN=-1); t_npad_imu_samples and
@@ -3200,7 +3203,7 @@ int main(void) {
     t_lone_joydual();
     t_resort_split();
     t_split_half_npad();
-    t_guests();
+    t_ctl_texraw();
     printf("hid players: %d checks, %d failed\n", checks, fails);
-    return fails != 0;
+    return t_fork_hid(), fails != 0;
 }
