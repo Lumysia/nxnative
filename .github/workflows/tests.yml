@@ -3,7 +3,7 @@
 # `profile_guess.py --check` stays local too: it compares the guesses with the extractions of the games (it needs their files).
 name: tests
 
-# One run covers one tree: merging cancels the pull request's run, and a push to main whose tree a pull request run already passed runs nothing. Coverage (report only)
+# One run covers one tree: merging cancels the pull request's run, and a push to main whose tree another run already passed runs nothing. Coverage (report only)
 # runs nightly and by hand, since every macOS job waits for the same few runners.
 on:
   pull_request:
@@ -65,7 +65,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TREE: ${{ github.event.head_commit.tree_id }}
         run: |
-          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?event=pull_request&status=success&per_page=50" --jq '.workflow_runs[].head_commit.tree_id' | grep -x "$TREE" > /dev/null; then
+          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tests.yml/runs?status=success&per_page=50" --jq '.workflow_runs[].head_commit.tree_id' | grep -x "$TREE" > /dev/null; then
             echo "yes=true" >> "$GITHUB_OUTPUT"
           fi
       - id: filter

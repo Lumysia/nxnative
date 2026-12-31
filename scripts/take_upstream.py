@@ -5,6 +5,7 @@
   take_upstream.py --continue <dir>   the same from the check on, after conflicts were settled by hand in that worktree
   --tag <tag>                         that release instead of the newest
   --no-push                           stop before the push
+  --branch-only                       push the merge as follow/<tag> and stop there: scripts/follow_upstream.py tests it and puts it on main
 
 Exit code 0: main already has the release, or the pull request is open. 2: conflicts need a person; the worktree is left with them and every one is listed. 1: a check failed or a command did.
 Files a tool writes are not merged but written again. The host tests, the sanitizers, the graphics tests and the iOS build run in the pull request's CI; on a Mac the host tests run here too.
@@ -19,6 +20,7 @@ from pathlib import Path
 FORK = 'potoo-app/nxnative'
 UPSTREAM = 'https://github.com/seedds/nxnative.git'
 RELEASES = 'gui-v1.0.*'
+FOLLOWING = 'follow/'
 CHAIN_HEADER = 'dm/gfx/nvn/dmsh_chain.h'
 UPSTREAMS_OWN = ('dm/tools/lint_c_baseline.tsv',)
 UNION_THEN_WRITTEN = ('docs/env_switches.tsv',)
@@ -41,7 +43,16 @@ def git_ok(where, *args):
 
 def newest_release(repo):
     names = re.findall(r'refs/tags/(\S+)$', git(repo, 'ls-remote', '--tags', '--refs', UPSTREAM, RELEASES), re.M)
-    return max(names, key=lambda name: [int(n) for n in re.findall(r'\d+', name)])
+    return max(names, key=release_number)
+
+
+def held_release(repo, commit):
+    """The newest upstream release a commit holds. Upstream deletes tags of older releases, so the merges name it as well."""
+    merges = re.findall(r'^merge: upstream (gui-v[\d.]+)', git(repo, 'log', '--format=%s', '--grep=^merge: upstream gui-v', commit), re.M)
+    return max(merges + git(repo, 'tag', '--merged', commit, '--list', RELEASES).splitlines(), key=release_number)
+
+
+def release_number(name): return [int(n) for n in re.findall(r'\d+', name)]
 
 
 def conflicts(work):
@@ -58,8 +69,8 @@ def settle_written_files(work):
 
 def merge(repo, work, tag):
     git(repo, 'worktree', 'add', '-q', '-B', f'merge/{tag}', str(work), 'origin/main')
-    git(work, '-c', 'rerere.enabled=true', '-c', 'rerere.autoupdate=true', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-commit', tag, check=False)
-    if not git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'): sys.exit(f'the merge of {tag} did not start in {work}')
+    merging = subprocess.run(['git', '-C', str(work), '-c', 'rerere.enabled=true', '-c', 'rerere.autoupdate=true', '-c', 'merge.conflictStyle=diff3', 'merge', '--no-ff', '--no-commit', tag], capture_output=True, text=True)
+    if not git_ok(work, 'rev-parse', '-q', '--verify', 'MERGE_HEAD'): sys.exit(f'the merge of {tag} did not start in {work}: {(merging.stderr + merging.stdout)[-1500:]}')
 
 
 def stop_for_a_person(work, left):
@@ -149,6 +160,7 @@ def main():
     ap.add_argument('--tag')
     ap.add_argument('--continue', dest='work', type=Path)
     ap.add_argument('--no-push', action='store_true')
+    ap.add_argument('--branch-only', action='store_true')
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[1]
     if args.work:
@@ -166,6 +178,7 @@ def main():
         if left := conflicts(work): stop_for_a_person(work, left)
         write_files_again(work)
         commit(work, tag)
+    if args.branch_only: return git(work, 'push', '-q', '--force', 'origin', f'HEAD:refs/heads/{FOLLOWING}{tag}')
     regressions = tool_tests(repo, work, tag)
     host = sys.platform != 'darwin' or host_tests(work)
     text = report(repo, work, tag, regressions)
