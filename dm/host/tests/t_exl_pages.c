@@ -23,6 +23,7 @@ static uint8_t *g_test_span;
 static int (*g_hook)(void *, int, void *);
 
 int dm_sdk_ounce(void) { return 0; }
+int dm_sdk_major(void) { return 16; }
 const char *dm_module_dir(void) { return g_dir; }
 uint8_t *dm_mod_rtld_slot(size_t *page_out) { if (page_out) *page_out = EXL_PAGE; return g_test_span; }
 void hlecount_svc(int num) { (void)num; }

@@ -141,6 +141,20 @@ class BudgetExport(unittest.TestCase):
         self.assertEqual((rows[1]['load_bytes'], rows[1]['store_bytes']), ('1280', '1360'))
         self.assertEqual(rows[1]['target_pixels'], '16')
 
+    def test_indexed_texture_array_reads_do_not_enter_sampling_estimate(self):
+        rows = self.export('''[pass] F700 P 1 c0 ser=1 fmt=70 8x4 ms1 lv0 sl0 clear
+[pass] F700 B 1 st1 tex reg0 tid=1 real ser=10 fmt=70 8x4x1
+[pass] F700 R 1 st1 ser=10
+[pass] F700 B 1 st1 texu [0] tid=2 real ser=20
+[pass] F700 R 1 st1 texu [0] ser=20
+[pass] F700 R 1 st1 texd [1] ser=21
+[pass] F700 R 1 st1 texa [2] ser=22
+[pass] F700 d 1 fs=unknown_b vc=3
+''')
+        self.assertEqual(rows[0]['sampled_serials'], '10')
+        self.assertEqual(rows[0]['unknown_textures'], '0')
+        self.assertEqual(rows[0]['texture_est_bytes'], '128')
+
 
 class TbdrAnalysisTools(unittest.TestCase):
     def _run_tool(self, name, text):
@@ -301,6 +315,92 @@ class TbdrAnalysisTools(unittest.TestCase):
 '''
         out = self._run_tool('tbdr_store_dead.py', log)
         self.assertIn('frame 70: attachment stores 4, 17.0 MB; provably unneeded 1, 4.0 MB (24%) for the reads in this dump only', out)
+
+    def test_texture_alias_copies_count_as_reads_and_skip_zero_and_dst_only(self):
+        # Store-dead: ser 1 (compressed alias copy), ser 2 (compressed alias fill source), and
+        # ser 3 (uncompressed alias copy) are read; ser 4 (zero-fill), ser 5 (dst-only alias copy),
+        # and ser 6 (compressed alias fill destination) are not read.
+        store_log = '''[pass] F80 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 P 1 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F80 t compressed alias: ser=1 → ser=10 level 0 blocks 0,0 size 250x250
+[pass] F80 t compressed alias fill: ser=6 from ser=2
+[pass] F80 t uncompressed alias (0): ser=3 → ser=12 1000x1000
+[pass] F80 t uncompressed alias (0,z): ser=4 → ser=13 1000x1000
+[pass] F80 t compressed alias: dst=5 lv0 → ser=14 at blocks 0,0 size 250x250x1
+[pass] F81 P 2 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F81 P 2 c5 ser=6 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', store_log)
+        self.assertIn('frame 80: attachment stores 6, 24.0 MB; provably unneeded 3, 12.0 MB (50%) for the reads in this dump only', out)
+
+        # Pass-merge: alias copy/fill reads block 1→2, 2→3, and 3→4; zero-fill and dst-only rows do not block 4→5 and 5→6.
+        merge_log = '''[pass] F80 P 1 c0 ser=5 fmt=70 1000x1000 lv0 sl0 clear
+[pass] F80 t compressed alias: ser=5 → ser=20 level 0 blocks 0,0 size 250x250
+[pass] F80 P 2 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t compressed alias fill: ser=21 from ser=5
+[pass] F80 P 3 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t uncompressed alias (2): ser=5 → ser=22 1000x1000
+[pass] F80 P 4 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t uncompressed alias (0,z): ser=5 → ser=23 1000x1000
+[pass] F80 P 5 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F80 t compressed alias: dst=5 lv0 → ser=24 at blocks 0,0 size 250x250x1
+[pass] F80 P 6 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+'''
+        out = self._run_tool('tbdr_pass_merge.py', merge_log)
+        self.assertIn('6 passes with attachments', out)
+        self.assertIn(': 2; merging saves 16.0 MB/frame', out)
+        self.assertIn('4→5: c0:ser5  4.0 MB', out)
+        self.assertIn('5→6: c0:ser5  4.0 MB', out)
+
+    def test_indexed_texture_array_reads_block_merge_and_keep_stores(self):
+        # Pass-merge: indexed graphics reads (texa, texu, texd) and intervening compute texu reads block merges;
+        # a disjoint indexed read leaves 5→6 mergeable.
+        merge_log = '''[pass] F90 P 1 c0 ser=5 fmt=70 1000x1000 lv0 sl0 clear
+[pass] F90 P 2 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F90 R 2 st1 texa [1] ser=5
+[pass] F90 P 3 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F90 R 3 st1 texu [0] ser=5
+[pass] F90 P 4 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F90 R 4 st0 texd [3] ser=5
+[pass] F90 R 4 st5 texu [2] ser=5
+[pass] F90 P 5 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F90 P 6 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F90 R 6 st1 texa [0] ser=99
+'''
+        out = self._run_tool('tbdr_pass_merge.py', merge_log)
+        self.assertIn('6 passes with attachments', out)
+        self.assertIn(': 1; merging saves 8.0 MB/frame', out)
+        self.assertIn('5→6: c0:ser5  4.0 MB', out)
+
+        # Store-dead: ser 1 (texu), ser 2 (texd), ser 3 (texa), and ser 4 (compute texa) are kept;
+        # ser 5 has no read before its next clear and stays provably unneeded.
+        store_log = '''[pass] F90 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 P 1 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 P 1 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 P 1 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 P 1 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 P 2 c0 ser=10 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F90 R 2 st1 texu [0] ser=1
+[pass] F90 R 2 st0 texd [4] ser=2
+[pass] F90 R 2 st1 texa [1] ser=3
+[pass] F90 R 2 st5 texa [0] ser=4
+[pass] F91 P 3 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F91 P 3 c1 ser=2 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F91 P 3 c2 ser=3 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F91 P 3 c3 ser=4 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F91 P 3 c4 ser=5 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F91 P 3 c5 ser=10 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', store_log)
+        self.assertIn('frame 90: attachment stores 6, 24.0 MB; provably unneeded 2, 8.0 MB (33%) for the reads in this dump only', out)
 
 
 if __name__ == '__main__':
