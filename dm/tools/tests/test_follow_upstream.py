@@ -84,6 +84,23 @@ class FollowTests(unittest.TestCase):
             with self.assertRaises(SystemExit): follow.release_engine.next_name('main', {'engine-1.0.202612310139-potoo.1': 'later'})
             self.assertEqual(follow.release_engine.next_name('main', {'engine-1.0.202612281123-potoo.2': 'before'}), ('1.0.202612281123', 3))
 
+    def test_a_refused_push_is_left_to_a_person_and_any_other_is_an_error(self):
+        said = "! [remote rejected] main -> main (refusing to allow a GitHub App to create or update workflow `.github/workflows/tests.yml` without `workflows` permission)"
+        with mock.patch.object(follow.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout=said)): self.assertFalse(follow.push('main'))
+        with mock.patch.object(follow.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='could not resolve host')), self.assertRaises(SystemExit): follow.push('main')
+
+    def test_a_merge_pushed_by_hand_is_taken_though_its_issue_is_open(self):
+        github = self.on(FakeGitHub())
+        done = []
+        def take(tag):
+            if not done: raise follow.needs_a_push('git push')
+        with mock.patch.object(follow, 'take', take), mock.patch.object(follow, 'pushed_by_hand', lambda tag: 'commit' if done else None):
+            follow.attempt(take, 'gui-v1.0.1'); follow.attempt(take, 'gui-v1.0.1')
+            self.assertEqual(len(github.issues), 1)
+            done.append(True)
+            follow.attempt(take, 'gui-v1.0.1')
+        self.assertEqual(github.issues, {})
+
     def test_one_issue_for_a_release_and_only_the_newest_stays_open(self):
         github = self.on(FakeGitHub())
         def stops(tag): raise follow.Stopped('It conflicts.')
