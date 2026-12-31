@@ -24,6 +24,7 @@ FORK = take_upstream.FORK
 UPSTREAM = 'seedds/nxnative'
 TESTS = 'tests.yml'
 NOT_THE_ENGINE = ('Coverage', 'macOS GUI')
+BUILDS = ('Build check', 'Unsigned iOS app', 'Host unit tests')
 ISSUE = re.compile(r'Upstream (gui-v\S+) is not in the engine')
 TRIES = 3
 ROOT = Path(__file__).resolve().parent.parent
@@ -79,9 +80,10 @@ def conflict_list(said): return '\n'.join(line for line in said.splitlines() if 
 
 
 def unfinished(number):
-    """The jobs of a run about the engine that did not pass; one the run skipped did not either."""
+    """The jobs of a run about the engine that did not pass; one the run skipped or never made did not either."""
     jobs = api(f'actions/runs/{number}/jobs?per_page=100')['jobs']
-    return [job for job in jobs if not job['name'].startswith(NOT_THE_ENGINE) and job['conclusion'] != 'success']
+    missing: list[dict] = [{'name': name, 'conclusion': 'missing'} for name in BUILDS if not any(job['name'].startswith(name) for job in jobs)]
+    return missing + [job for job in jobs if not job['name'].startswith(NOT_THE_ENGINE) and job['conclusion'] != 'success']
 
 
 def tested(tree):
@@ -137,11 +139,16 @@ def release(commit, *options):
     if done.returncode: sys.exit('the release failed')
 
 
-def tell(tag, why):
+def was_tried(issue, commit): return f'main was {commit}' in gh('issue', 'view', str(issue), '-R', FORK, '--json', 'body,comments')
+
+
+def tell(tag, why, commit):
     where = f'{os.environ["GITHUB_SERVER_URL"]}/{FORK}/actions/runs/{os.environ["GITHUB_RUN_ID"]}' if 'GITHUB_RUN_ID' in os.environ else 'a run by hand'
     before = open_issues()
-    if tag in before: return
-    body = f'{why}\n\nBuild hosts keep the last good engine. Seen in {where}.\n\nTo settle it: `scripts/take_upstream.py --tag {tag}` (docs/decisions.md), then merge its pull request; the next run releases it. Closing this issue makes the next run try again.'
+    if tag in before:
+        gh('issue', 'comment', str(before[tag]), '-R', FORK, '--body', f'{why}\n\nmain was {commit}. Seen in {where}.')
+        return
+    body = f'{why}\n\nBuild hosts keep the last good engine. main was {commit}. Seen in {where}.\n\nTo settle it: `scripts/take_upstream.py --tag {tag}` (docs/decisions.md), then merge its pull request; the next run releases it. Closing this issue makes the next run try again.'
     made = gh('issue', 'create', '-R', FORK, '--title', f'Upstream {tag} is not in the engine', '--body', body)
     print(made, flush=True)
     for number in before.values(): gh('issue', 'close', str(number), '-R', FORK, '--reason', 'not planned', '--comment', f'{made} is about a newer release.')
@@ -177,9 +184,10 @@ def take(tag):
 
 
 def attempt(step, tag):
-    if tag in open_issues(): return print(f'{tag} waits for its issue')
+    commit, issue = main_commit(), open_issues().get(tag)
+    if issue and (step is take or was_tried(issue, commit)): return print(f'{tag} waits for its issue')
     try: step(tag)
-    except Stopped as stopped: tell(tag, str(stopped))
+    except Stopped as stopped: tell(tag, str(stopped), commit)
     else: settled(tag)
 
 
@@ -192,7 +200,7 @@ def main():
     run('git', 'fetch', '-q', '--force', take_upstream.UPSTREAM, 'refs/tags/gui-v1.0.*:refs/tags/gui-v1.0.*')
     print(f'upstream: {newest}', flush=True)
     if options.rehearse: return rehearse(newest)
-    held = run('git', 'describe', '--tags', '--abbrev=0', '--match', take_upstream.RELEASES, main_commit())
+    held = take_upstream.held_release(ROOT, main_commit())
     if not is_released(held): attempt(release_main, held)
     if contains(main_commit(), newest): print(f'nothing newer: main has {newest}')
     else: attempt(take, newest)

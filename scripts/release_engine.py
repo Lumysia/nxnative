@@ -51,8 +51,10 @@ def releases():
 
 
 def next_name(commit, made):
-    upstream = run('git', 'describe', '--tags', '--abbrev=0', '--match', 'gui-v1.0.*', commit).removeprefix('gui-v')
+    upstream = take_upstream.held_release(ROOT, commit).removeprefix('gui-v')
     ours = [int(n) for tag in made if (n := tag.removeprefix(f'{TAG}{upstream}-potoo.')) != tag]
+    newest = max((tag.removeprefix(TAG).rpartition('-potoo.')[0] for tag in made), key=take_upstream.release_number, default=upstream)
+    if take_upstream.release_number(newest) > take_upstream.release_number(upstream): sys.exit(f'{commit} holds upstream {upstream}, older than the released {newest}')
     return upstream, max(ours, default=0) + 1
 
 
