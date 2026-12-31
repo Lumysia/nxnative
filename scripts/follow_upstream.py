@@ -26,6 +26,7 @@ TESTS = 'tests.yml'
 NOT_THE_ENGINE = ('Coverage', 'macOS GUI')
 BUILDS = ('Build check', 'Unsigned iOS app', 'Host unit tests')
 ISSUE = re.compile(r'Upstream (gui-v\S+) is not in the engine')
+REFUSED = re.compile(r'refusing to allow .* workflow')
 TRIES = 3
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -67,11 +68,33 @@ def open_issues():
     return {match[1]: issue['number'] for issue in found if (match := ISSUE.fullmatch(issue['title']))}
 
 
+def pushed_by_hand(tag):
+    """The merge of this release that somebody with the right to change workflows pushed for us, if it holds all of main."""
+    branch = f'refs/heads/{take_upstream.FOLLOWING}{tag}'
+    if not run('git', 'ls-remote', 'origin', branch): return None
+    run('git', 'fetch', '-q', 'origin', branch)
+    commit = run('git', 'rev-parse', 'FETCH_HEAD')
+    return commit if contains(commit, tag) and contains(commit, main_commit()) else None
+
+
+def needs_a_push(command):
+    return Stopped(f'Needs a push by hand. It has no conflict, but changes a workflow, which GitHub lets only a person\'s login push. Run this in a clone, then start this workflow again:\n\n```\n{command}\n```')
+
+
+def push(*what):
+    """GitHub refuses the workflow's own token when the commits change a workflow, as some of upstream's do."""
+    done = subprocess.run(['git', 'push', '-q', 'origin', *what], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if done.returncode and not REFUSED.search(done.stdout): sys.exit(f'git push {" ".join(what)}: {done.stdout.strip()}')
+    return not done.returncode
+
+
 def merged(tag):
     """The commit of a branch with this release on top of main."""
+    if commit := pushed_by_hand(tag): return commit
     done = tool('scripts/take_upstream.py', '--tag', tag, '--branch-only')
     print(done.stdout, flush=True)
     if done.returncode == 2: raise Stopped(f'It conflicts with our changes.\n\n```\n{conflict_list(done.stdout)}\n```')
+    if done.returncode and REFUSED.search(done.stdout): raise needs_a_push(f'scripts/take_upstream.py --tag {tag} --branch-only')
     if done.returncode: raise Stopped(f'`take_upstream.py` failed.\n\n```\n{done.stdout[-3000:]}\n```')
     return run('git', 'rev-parse', f'refs/heads/merge/{tag}')
 
@@ -128,11 +151,13 @@ def check_release(commit):
 
 
 def put_on_main(commit, branch):
-    if main_commit() != run('git', 'rev-parse', f'{commit}^1'):
+    tested = commit
+    if not contains(commit, main_commit()):
         run('git', 'checkout', '-q', '--detach', 'origin/main')
         run('git', 'merge', '-q', '--no-ff', '-m', f'merge: {branch.removeprefix(take_upstream.FOLLOWING)} with what main got meanwhile', commit)
         commit = run('git', 'rev-parse', 'HEAD')
-    run('git', 'push', '-q', 'origin', f'{commit}:refs/heads/main')
+    if not push(f'{commit}:refs/heads/main'):
+        raise needs_a_push(f'git push origin {commit}:refs/heads/main :{branch}' if commit == tested else f'scripts/take_upstream.py --tag {branch.removeprefix(take_upstream.FOLLOWING)} --branch-only')
     run('git', 'push', '-q', 'origin', '--delete', branch)
     return main_commit()
 
@@ -180,14 +205,18 @@ def release_main(tag):
 
 def take(tag):
     commit, branch = merged(tag), f'{take_upstream.FOLLOWING}{tag}'
-    test(commit, branch)
-    check_release(commit)
+    try:
+        test(commit, branch)
+        check_release(commit)
+    except Stopped:
+        run('git', 'push', '-q', 'origin', '--delete', branch)
+        raise
     release(put_on_main(commit, branch))
 
 
 def attempt(step, tag):
     commit, issue = main_commit(), open_issues().get(tag)
-    if issue and was_tried(issue, commit): return print(f'{tag} waits for its issue')
+    if issue and was_tried(issue, commit) and not (step is take and pushed_by_hand(tag)): return print(f'{tag} waits for its issue')
     try: step(tag)
     except Stopped as stopped: tell(tag, str(stopped), commit)
     else: settled(tag)
