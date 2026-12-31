@@ -83,6 +83,11 @@ class FollowTests(unittest.TestCase):
         with self.assertRaises(follow.Stopped): follow.test('commit', 'branch')
         self.assertEqual(github.calls.count(('run', 'rerun')), 1)
 
+    def test_an_attempt_without_a_runner_is_not_the_first_failure(self):
+        lost, fell = ([job('Build check', *how), *BUILT[1:]] for how in (('cancelled',), ('failure', 'success', 'failure')))
+        self.on(FakeGitHub([lost, fell, BUILT]))
+        self.assertEqual(follow.test('commit', 'branch'), 'https://example.com/run')
+
     def test_the_held_release_is_known_after_upstream_deleted_its_tag(self):
         said = {'log': 'merge: upstream gui-v1.0.202612281123\nmerge: upstream gui-v1.0.202612250739', 'tag': 'gui-v1.0.202612251021'}
         with mock.patch.object(follow.take_upstream, 'git', lambda repo, command, *args: said[command]):

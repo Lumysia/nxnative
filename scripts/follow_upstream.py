@@ -142,13 +142,15 @@ def test(commit, branch):
     else: sys.exit(f'{TESTS} did not start on {branch}')
     number, url = new[0]['id'], new[0]['html_url']
     print(f'tests: {url}', flush=True)
+    fell = False
     for attempt in range(1, TRIES + 1):
         while api(f'actions/runs/{number}')['status'] != 'completed': time.sleep(60)
         failed = unfinished(number)
         if not failed: return url
         if passed := tested(tree): return passed   # another run of the same files was faster, and this one skipped them
         print(f'attempt {attempt}: ' + ', '.join(f'{job["name"]}: {job["conclusion"]}' for job in failed), flush=True)
-        if attempt > 1 and (faults := broken(failed)): raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in faults))
+        if (faults := broken(failed)) and fell: raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in faults))
+        fell = fell or bool(faults)
         if attempt < TRIES:
             gh('run', 'rerun', str(number), '-R', FORK, '--failed')
             time.sleep(60)
