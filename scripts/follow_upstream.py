@@ -93,12 +93,15 @@ def tested(tree):
 
 def test(commit, branch):
     """The run in which the Mac host, the iOS app and every test passed with this commit's files."""
-    if passed := tested(run('git', 'rev-parse', f'{commit}^{{tree}}')): return passed
-    asked = {r['id'] for r in runs_of(commit)}
-    gh('workflow', 'run', TESTS, '-R', FORK, '--ref', branch)
+    tree = run('git', 'rev-parse', f'{commit}^{{tree}}')
+    if passed := tested(tree): return passed
+    before = runs_of(commit)
+    new = [r for r in before if r['status'] != 'completed']   # a push to main starts one by itself
+    if not new: gh('workflow', 'run', TESTS, '-R', FORK, '--ref', branch)
     for _ in range(30):
+        if new: break
         time.sleep(10)
-        if new := [r for r in runs_of(commit) if r['id'] not in asked]: break
+        new = [r for r in runs_of(commit) if r['id'] not in {r['id'] for r in before}]
     else: sys.exit(f'{TESTS} did not start on {branch}')
     number, url = new[0]['id'], new[0]['html_url']
     print(f'tests: {url}', flush=True)
@@ -106,6 +109,7 @@ def test(commit, branch):
         while api(f'actions/runs/{number}')['status'] != 'completed': time.sleep(60)
         failed = unfinished(number)
         if not failed: return url
+        if passed := tested(tree): return passed   # another run of the same files was faster, and this one skipped them
         broken = [job for job in failed if any(step['conclusion'] == 'failure' for step in job.get('steps', []))]
         print(f'attempt {attempt}: ' + ', '.join(f'{job["name"]}: {job["conclusion"]}' for job in failed), flush=True)
         if broken and attempt > 1: raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in broken))
@@ -115,7 +119,7 @@ def test(commit, branch):
     sys.exit(f'GitHub had no runner for {url}')
 
 
-def runs_of(commit): return api(f'actions/workflows/{TESTS}/runs?event=workflow_dispatch&head_sha={commit}')['workflow_runs']
+def runs_of(commit): return [r for r in api(f'actions/workflows/{TESTS}/runs?head_sha={commit}')['workflow_runs'] if r['event'] != 'pull_request']
 
 
 def check_release(commit):
