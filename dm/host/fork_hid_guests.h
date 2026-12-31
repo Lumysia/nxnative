@@ -13,7 +13,7 @@ static int guest_place(int guest) {
 }
 static void guest_leave(int guest) {
     int p = g_guest_player[guest];
-    if (!p) return;
+    if (p <= 0 || p >= DM_PLAYERS) return;
     g_guest_player[guest] = 0;
     script_set_player(p, 0, 0, 0, 0, 0);
     atomic_fetch_and(&g_script_players, ~(1u << p));

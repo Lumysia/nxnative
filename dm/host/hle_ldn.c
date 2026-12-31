@@ -1376,7 +1376,7 @@ static Result ldn_disconnect(ldn_ctx *ctx) {
 }
 
 static Result ldn_get_netinfo(ldn_ctx *ctx, ldn_netinfo *out, ldn_node_update *updates, int update_count) {
-    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
+    if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;   // NOLINT(clang-analyzer-core.uninitialized.Branch): contexts are static, or zeroed by the tests, so the flag always has a value
     if (!out || (updates && update_count < 0)) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_AP_CREATED && ctx->state != LDN_STA_CONNECTED) {
