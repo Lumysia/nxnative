@@ -119,6 +119,7 @@ static thr_t *g_all;
 extern __thread _Atomic int dm_host_work;   // declared in hle.h too; defined in hle_nvn.c
 static _Atomic uint64_t g_preempt_n, g_preempt_ns;   // same-core handoffs: count and total wait (svc_thread)
 static int g_core_preempt;   // also check already-runnable peers after every thread SVC (profile / DM_PREEMPT)
+static int g_clock_poll;     // a loop that only reads the clock sleeps between its reads (dm_clock_poll; profile / DM_CLOCK_POLL)
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 // G is taken, let go and waited on only through g_lock, g_unlock and g_cond_wait. A wake is signalled with G let go: signalled while the waker held G, the woken thread woke
@@ -696,7 +697,7 @@ static void hitch_log(const hitch_t *h) {
 }
 // Host threads (queue replay, encode, present, display link, movie, audio, active GCD/UI threads): enumerated with task_threads outside G (so we never hold G across a host
 // thread's suspension) and excluding active guest ports and this thread. Between thread_suspend and thread_resume only Mach calls and vm_read_overwrite run, as in hitch_grab
-typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t pc[56]; } hitch_host_t;
+typedef struct { char name[MAXTHREADNAMESIZE]; mach_port_t port; int rs, np; uint64_t tid, pc[56]; } hitch_host_t;
 static int hitch_host_grab(hitch_host_t *hh, int max) {
     mach_port_t gp[256]; int ng = 0;
     g_lock(); for (thr_t *t = g_all; t && ng < 256; t = t->all) if (t->mport && !t->exited) gp[ng++] = t->mport; g_unlock();
@@ -710,6 +711,9 @@ static int hitch_host_grab(hitch_host_t *hh, int max) {
             thread_extended_info_data_t ei; mach_msg_type_number_t c = THREAD_EXTENDED_INFO_COUNT;
             int have_ei = thread_info(p, THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c) == KERN_SUCCESS;
             hitch_host_t *h = &hh[k]; memset(h, 0, sizeof *h); h->port = p; h->rs = have_ei ? ei.pth_run_state : -1;
+            // DM_THRCPU keys its samples by thread ID. The port name can be reused after the thread exits.
+            thread_identifier_info_data_t ii; c = THREAD_IDENTIFIER_INFO_COUNT;
+            if (thread_info(p, THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c) == KERN_SUCCESS) h->tid = ii.thread_id;
             if (have_ei && ei.pth_name[0]) {
                 size_t nl = strnlen(ei.pth_name, sizeof ei.pth_name);
                 if (nl >= sizeof h->name) nl = sizeof h->name - 1;
@@ -742,8 +746,10 @@ static int hitch_host_grab(hitch_host_t *hh, int max) {
 static int hitch_host_format(const hitch_host_t *h, char *out, size_t out_n) {
     if (!out_n) return 0;
     size_t q = 0;
-    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d at:", h->name, h->rs)
-                         : snprintf(out, out_n, "  host %#x state %d at:", h->port, h->rs);
+    char id[32] = "";
+    if (h->tid) snprintf(id, sizeof id, " tid=%llu", (unsigned long long)h->tid);
+    int hdr = h->name[0] ? snprintf(out, out_n, "  host '%s' state %d%s at:", h->name, h->rs, id)
+                         : snprintf(out, out_n, "  host %#x state %d%s at:", h->port, h->rs, id);
     if (hdr > 0) q = (size_t)hdr < out_n ? (size_t)hdr : out_n - 1;
     for (int k = 0; k < h->np && q + 100 < out_n; k++) {
         uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di = {0}; int n = 0;
@@ -797,6 +803,7 @@ uint32_t svc_thread_main_init(void) {
     yield_spin_init();
     lock_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }
+    { const char *e = getenv("DM_CLOCK_POLL"); g_clock_poll = e && *e ? atoi(e) != 0 : DM_GAME_CLOCK_POLL; }
     pause_install();
     hitch_init();
     thr_t *t = calloc(1, sizeof *t);
@@ -1378,10 +1385,14 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
 // Fast path: checking site, nsvc and gap <= CLK_POLL_GAP_NS keeps ordinary clock reads off any register hashing or sleep.
 // Once CLK_POLL_MIN consecutive polls at the same site keep identical x19-x29 (with live dm_clock_ticks masked), the thread
 // backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
+// Only in a game whose profile has clock_poll on (DM_CLOCK_POLL overrides it): the registers say that the loop keeps its pointers, not that a pass does nothing. The rewriter proves that
+// of a spin wait; nothing proves it of a clock poll. Unity's main thread loads a level in a share of each frame: it puts an object in place, reads the clock, and goes on with the next one
+// until the share is over. How far it is stays in memory and an object takes a few microseconds or less, so every test here passes and each object cost a sleep: 200,000 objects that
+// load in 0.5 s took 42 s (t_clockwait's sliced_load, 50 ms of each frame). A shorter CLK_POLL_GAP_NS does not tell the two apart: many objects take no longer than a poll's pass.
 #define CLK_POLL_GAP_NS 10000
 #define CLK_POLL_MIN 16
 void dm_clock_poll(uint64_t site, const uint64_t *regs) {
-    if (!g_yield_clock || !g_bo_cap) return;
+    if (!g_clock_poll || !g_yield_clock || !g_bo_cap) return;
     thr_t *me = pthread_getspecific(g_keythr);
     if (!me) return;
     uint64_t now = now_ns();

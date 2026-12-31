@@ -408,6 +408,132 @@ static void test_teximage3d_mipmaps(void) {
     h_glDeleteTextures(1, &name);
 }
 
+// What a texture and a pixel buffer hold after GPU copies and level changes. Copies only, no draws, so it also runs with --cpu
+enum { UP_RED = 0xff0000ffu, UP_GREEN = 0xff00ff00u, UP_BLUE = 0xffff0000u, UP_YELLOW = 0xff00ffffu };
+static unsigned g_up_n, g_up_bad;
+static void up_case(const char *what, int n, const uint32_t *got, const uint32_t *want) {
+    g_up_n++;
+    if (!memcmp(got, want, (size_t)n * 4)) return;
+    g_up_bad++; fprintf(stderr, "%s:", what);
+    for (int i = 0; i < n; i++) fprintf(stderr, " %08x", got[i]);
+    fprintf(stderr, "; expected"); for (int i = 0; i < n; i++) fprintf(stderr, " %08x", want[i]);
+    fputc('\n', stderr);
+}
+static void up_fill(uint32_t *p, int n, uint32_t v) { for (int i = 0; i < n; i++) p[i] = v; }
+static GLuint up_tex(GLenum target) { GLuint t; h_glGenTextures(1, &t); h_glBindTexture(target, t); return t; }
+// The last texel of an image (slice: a cube face, an array layer or a 3D slice) after everything recorded so far; 0 for a level the texture lacks
+static uint32_t up_texel(GLuint name, int slice, int level) {
+    tex_t *t = tex_of(name); assert(tex_make(t, 0)); h_glFinish();
+    if (level >= (int)t->tex.mipmapLevelCount) return 0;
+    const int volume = t->target == GL_TEXTURE_3D, x = (int)umax(1, t->w >> level) - 1, y = (int)umax(1, t->h >> level) - 1;
+    id<MTLBuffer> out = [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared]; assert(out);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:t->tex sourceSlice:volume ? 0 : slice sourceLevel:level sourceOrigin:MTLOriginMake(x, y, volume ? slice : 0) sourceSize:MTLSizeMake(1, 1, 1)
+              toBuffer:out destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    return *(const uint32_t *)out.contents;
+}
+// glGenerateMipmap gives a texture of one level its full chain: every layer is kept, and the game may still give the texture again
+static void test_mipmap_layers(void) {
+    static const uint32_t want[] = {UP_RED, UP_GREEN, UP_BLUE, UP_RED, UP_GREEN, UP_BLUE}, yellow[] = {GL_NO_ERROR, UP_YELLOW};
+    uint32_t px[3 * 16], got[6]; GLuint t;
+    for (int cube = 0; cube < 2; cube++) {
+        const GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D_ARRAY; t = up_tex(target);
+        for (int i = 0; i < 3; i++) up_fill(px + 16 * i, 16, want[i]);
+        if (!cube) h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        else for (GLenum f = 0; f < 6; f++) h_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px + 16 * (f % 3));
+        h_glGenerateMipmap(target);
+        for (int i = 0; i < 6; i++) got[i] = up_texel(t, i % 3, i / 3);
+        up_case(cube ? "glGenerateMipmap of a cube, 3 faces of levels 0 and 1" : "glGenerateMipmap of an array, 3 layers of levels 0 and 1", 6, got, want);
+        if (!cube) {
+            up_fill(px, 3 * 16, UP_YELLOW); h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            got[0] = h_glGetError(); got[1] = up_texel(t, 0, 0); up_case("glTexImage3D after glGenerateMipmap (error, texel)", 2, got, yellow);
+        }
+        h_glBindTexture(target, 0); h_glDeleteTextures(1, &t);
+    }
+    t = up_tex(GL_TEXTURE_3D); up_fill(px, 32, UP_GREEN);   // a volume is one slice with all its depth
+    h_glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 4, 4, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px); h_glGenerateMipmap(GL_TEXTURE_3D);
+    for (int i = 0; i < 3; i++) got[i] = up_texel(t, i == 1, i == 2);
+    up_case("glGenerateMipmap of a volume, 2 slices of level 0 and level 1", 3, got, (const uint32_t[]){UP_GREEN, UP_GREEN, UP_GREEN});
+    h_glBindTexture(GL_TEXTURE_3D, 0); h_glDeleteTextures(1, &t);
+
+    t = up_tex(GL_TEXTURE_2D); up_fill(px, 16, UP_RED); up_fill(px + 16, 16, UP_YELLOW);
+    h_glTextureImage2DEXT(t, GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px); h_glGenerateTextureMipmap(t);
+    assert(ff_texture_complete(tex_of(t), GL_NEAREST_MIPMAP_LINEAR) && h_glGetError() == GL_NO_ERROR);
+    h_glTextureImage2DEXT(t, GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px + 16);
+    got[0] = h_glGetError(); got[1] = up_texel(t, 0, 0); up_case("glTextureImage2DEXT after glGenerateTextureMipmap (error, texel)", 2, got, yellow);
+    h_glGenerateMipmap(GL_TEXTURE_2D); got[0] = up_texel(t, 0, 2); up_case("glGenerateMipmap again, level 2", 1, got, yellow + 1);
+    h_glBindTexture(GL_TEXTURE_2D, 0); h_glDeleteTextures(1, &t);
+
+    t = up_tex(GL_TEXTURE_2D); up_fill(px, 16, UP_RED);
+    h_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+    h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    h_glGenerateMipmap(GL_TEXTURE_2D);
+    got[0] = (uint32_t)tex_of(t)->tex.mipmapLevelCount; got[1] = up_texel(t, 0, 0); got[2] = up_texel(t, 0, 1);
+    up_case("glGenerateMipmap on 1-level immutable storage (levels, lv0, lv1)", 3, got, (const uint32_t[]){1, UP_RED, 0});
+    assert(tex_of(t)->slevels == 1 && tex_of(t)->levels == 1);
+    h_glBindTexture(GL_TEXTURE_2D, 0); h_glDeleteTextures(1, &t);
+}
+// Every level of every face allocated without data and then filled, as FNA and id Tech 4 make a cube map: all levels are there
+static void test_cube_levels(void) {
+    static const uint32_t want[] = {GL_NO_ERROR, 3, UP_RED, UP_GREEN, UP_BLUE};   // the error flag, the level count, a texel of each level
+    for (int empty = 0; empty < 2; empty++) {
+        GLuint name = up_tex(GL_TEXTURE_CUBE_MAP); uint32_t px[16];
+        for (int fill = 0; fill < 2; fill++) for (GLenum f = 0; f < 6; f++) for (int lv = 0; lv < 3; lv++) {
+            const GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + f; const int w = 4 >> lv; up_fill(px, 16, want[2 + lv]);
+            if (!fill) h_glTexImage2D(face, lv, GL_RGBA8, w, w, 0, GL_RGBA, GL_UNSIGNED_BYTE, empty ? NULL : px);
+            else h_glTexSubImage2D(face, lv, 0, 0, w, w, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        }
+        uint32_t got[5] = {h_glGetError()}; for (int lv = 0; lv < 3; lv++) got[2 + lv] = up_texel(name, 5, lv);
+        got[1] = (uint32_t)tex_of(name)->tex.mipmapLevelCount; up_case(empty ? "a cube map, all levels allocated empty and then filled" : "a cube map, all levels given with data", 5, got, want);
+        h_glBindTexture(GL_TEXTURE_CUBE_MAP, 0); h_glDeleteTextures(1, &name);
+    }
+}
+// glReadPixels and glGetTexImage into a pixel buffer are GPU copies in the frame being recorded: an upload from that buffer sees the pixels read, and an upload into the texture read comes after
+static void test_pixel_buffer_order(void) {
+    static const char *const names[] = {"glTexSubImage2D", "glTexImage2D", "glTexSubImage3D", "glTexImage3D"};
+    uint32_t blue[16], green[16]; up_fill(blue, 16, UP_BLUE); up_fill(green, 16, UP_GREEN); const uint32_t red = UP_RED;
+    GLuint fb, buf, src = up_tex(GL_TEXTURE_2D); char what[96];
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb); h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+    h_glClearColor(1, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT); h_glGenBuffers(1, &buf);
+    for (int how = 0; how < 4; how++) for (int finish = 1; finish >= 0; finish--) {
+        const GLenum target = how < 2 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY; GLuint t = up_tex(target);
+        if (how == 0) h_glTexImage2D(target, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 2) h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        h_glBindBuffer(GL_PIXEL_PACK_BUFFER, buf); h_glBufferData(GL_PIXEL_PACK_BUFFER, sizeof blue, blue, 0x88e2 /* STREAM_COPY */);
+        h_glReadPixels(0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL); h_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        if (finish) h_glFinish();
+        h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
+        if (how == 0) h_glTexSubImage2D(target, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 1) h_glTexImage2D(target, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 2) h_glTexSubImage3D(target, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (how == 3) h_glTexImage3D(target, 0, GL_RGBA8, 4, 4, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        const uint32_t got = up_texel(t, 0, 0); snprintf(what, sizeof what, "%s from the buffer glReadPixels fills%s", names[how], finish ? ", after glFinish" : "");
+        up_case(what, 1, &got, &red);
+        // An upload from a buffer the frame only reads submits nothing and waits for nothing
+        buf_of(buf)->use = g_serial; const uint64_t serial = g_serial;
+        if (how < 2) h_glTexSubImage2D(target, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, NULL); else h_glTexSubImage3D(target, 0, 0, 0, 0, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        assert(g_serial == serial && buf_of(buf)->use == serial);
+        h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); h_glBindTexture(target, 0); h_glDeleteTextures(1, &t);
+    }
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glDeleteFramebuffers(1, &fb);
+    h_glBindTexture(GL_TEXTURE_2D, src); h_glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+    for (int finish = 1; finish >= 0; finish--) {
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, blue); h_glFinish();
+        h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); if (finish) h_glFinish();
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, green);
+        uint32_t got[16]; h_glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+        up_case(finish ? "the buffer glGetTexImage fills, with an upload after glFinish" : "the buffer glGetTexImage fills, with an upload after it", 1, got, blue);
+    }
+    h_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); h_glDeleteBuffers(1, &buf); h_glBindTexture(GL_TEXTURE_2D, 0); h_glDeleteTextures(1, &src); h_glClearColor(0, 0, 0, 0);
+}
+static int test_texture_contents(void) {
+    dev_init(); assert(h_glGetError() == GL_NO_ERROR);
+    test_mipmap_layers(); test_cube_levels(); test_pixel_buffer_order(); assert(h_glGetError() == GL_NO_ERROR);
+    printf("GL texture layers, levels and pixel buffers: %u of %u right\n", g_up_n - g_up_bad, g_up_n); return g_up_bad != 0;
+}
+
 static void test_packed_uploads(void) {
     static const struct { GLenum internal, format, type; MTLPixelFormat metal; } cases[] = {
         {GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, MTLPixelFormatRGB10A2Unorm},
@@ -2731,6 +2857,57 @@ static int test_framebuffer_attachment_change(void) {
     printf("GL framebuffer attachment changes: %u of %u right\n", n - bad, n); return bad != 0;
 }
 
+// glClipControl: an upper-left origin turns what is drawn over within the viewport, and nothing else. The viewport and scissor rectangles stay on their rows, and a triangle keeps its
+// face, since GL changes the sign of its area with the origin (ARB_clip_control, issue 4). Every draw covers the upper half of clip space, in a viewport over rows 1 and 2 of four
+static void test_clip_control(int gpu) {
+    void (*clip)(GLenum, GLenum) = import("glClipControl");
+    assert(h_eglGetProcAddress("glClipControlEXT") == (void *)clip);
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx) && g_ctx_fixed);
+#define CLIP_IS(O, D) do { GLint o_ = 0, d_ = 0; h_glGetIntegerv(GL_CLIP_ORIGIN, &o_); h_glGetIntegerv(GL_CLIP_DEPTH_MODE, &d_); assert(o_ == (O) && d_ == (D)); } while (0)
+    CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    clip(GL_UPPER_LEFT, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_NO_ERROR); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_ZERO_TO_ONE, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_INVALID_ENUM);
+    clip(GL_LOWER_LEFT, GL_UPPER_LEFT); assert(h_glGetError() == GL_INVALID_ENUM); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+#undef CLIP_IS
+    if (gpu) {
+        GLuint tex, fb, vao; uint8_t px[16];
+        h_glGenTextures(1, &tex); h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glEnableClientState(GL_VERTEX_ARRAY);
+        const GLfloat ccw[] = {-1, 0, 3, 0, -1, 2}, cw[] = {-1, 0, -1, 2, 3, 0};
+        h_glClearColor(0, 0, 0, 1); h_glViewport(0, 1, 1, 2);
+#define DRAW(V, R, G) do { h_glVertexPointer(2, GL_FLOAT, 0, V); h_glColor4f(R, G, 0, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3); } while (0)
+#define ROWS(C, R0, R1, R2, R3) do { h_glReadPixels(0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, px); \
+        assert(px[C] == (R0) && px[4 + C] == (R1) && px[8 + C] == (R2) && px[12 + C] == (R3)); } while (0)
+        // both origins in one pass: red above, then green below
+        h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); clip(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 0, 255, 0); ROWS(1, 0, 255, 0, 0);
+        // the scissor rectangle is in window coordinates: row 1 takes the red draw, row 2 nothing of the green one
+        h_glClear(GL_COLOR_BUFFER_BIT); h_glEnable(GL_SCISSOR_TEST);
+        h_glScissor(0, 1, 1, 1); DRAW(ccw, 1, 0); h_glScissor(0, 2, 1, 1); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 255, 0, 0); ROWS(1, 0, 0, 0, 0);
+        h_glDisable(GL_SCISSOR_TEST);
+        // back faces culled: the same triangle is drawn with either origin
+        h_glEnable(GL_CULL_FACE); h_glCullFace(GL_BACK);
+        for (int up = 0; up < 2; up++) for (int front_cw = 0; front_cw < 2; front_cw++) {
+            clip(up ? GL_UPPER_LEFT : GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); h_glFrontFace(front_cw ? GL_CW : GL_CCW);
+            int row1 = up ? 255 : 0, row2 = up ? 0 : 255;
+            h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); DRAW(cw, 0, 1);
+            ROWS(front_cw, 0, row1, row2, 0); ROWS(!front_cw, 0, 0, 0, 0);
+        }
+#undef DRAW
+#undef ROWS
+        h_glDeleteVertexArrays(1, &vao); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &tex); assert(h_glGetError() == GL_NO_ERROR);
+    }
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+}
+
 static void test_image_copies(void) {
     const uint8_t block[16] = {255, 255, 0, 0, 0, 0, 0, 0, 0, 0xf8};   // one red BC3 block
     GLuint tex[3]; h_glGenTextures(3, tex);
@@ -4008,6 +4185,7 @@ int main(int argc, char **argv) {
     test_uniform_buffer();
     test_compressed_arrays();
     test_teximage3d_mipmaps();
+    if (test_texture_contents()) return 1;
     test_dsa();
     test_doom3();
     test_packed_uploads();
@@ -4031,6 +4209,7 @@ int main(int argc, char **argv) {
     test_core_gl_completeness();
     test_fate_calls();
     test_fixed_function(!cpu);
+    test_clip_control(!cpu);
     if (!cpu) {
         test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness(); test_window_surface_zero_init(); test_pixel_pack_pbo_and_unsupported_stage();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);
