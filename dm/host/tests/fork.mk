@@ -62,4 +62,5 @@ $(B)/t_vlan_net: t_vlan_net.c ../hle_net_vlan.c ../net_vlan.h $(NET_SRC) $(FORK_
 
 UPSTREAM_TESTS = account account_save audren_sv codec_opus fs language ldn mii net net_resolve nfc nro pctl save_sync save_sync_metadata session_events sf shared_font system_event time
 $(UPSTREAM_TESTS:%=$(B)/t_%): $(FORK_SF) sf_stubs.h ../session_end.h ../online.h
+$(B)/t_hid $(B)/t_hid_tsan: fork_account_stubs.h sf_stubs.h $(FORK_HLE)
 $(B)/t_sf: ../hle_npns_sv.c ../hle_app_sv.c ../hle_am_sv.c

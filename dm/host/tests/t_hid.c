@@ -25,6 +25,7 @@ static int hid_mutex_lock(pthread_mutex_t *m) {
 #include "../input_map.h"
 #include "../front.h"
 #include "../account_users.h"
+#include "fork_account_stubs.h"
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 void dm_oe_execute(int index, const void *param, size_t n) { (void)index; (void)param; (void)n; }   // DM_CTL "program", "webshot", "amiibo": not exercised here
