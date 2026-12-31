@@ -10,7 +10,7 @@ INPUT_PARTS = {}   # key -> [(label, digest)] of every fingerprint made by this 
 class Recorder:
     """A sha256 that also keeps a digest of each input: starts() names the input whose updates follow."""
     def __init__(self):
-        self.whole, self.parts, self.item = hashlib.sha256(), [], None
+        self.whole, self.parts, self.item = hashlib.sha256(), [], ('', None, hashlib.sha256(), [])
 
     def starts(self, kind, v):
         self.ends()
@@ -23,9 +23,9 @@ class Recorder:
         if kind == 'files': seen.append(data)
 
     def ends(self):
-        if not self.item: return
         kind, v, digest, seen = self.item
-        self.item = None
+        if not kind: return
+        self.item = ('', None, hashlib.sha256(), [])
         if kind == 'files' and len(seen) // 2 <= FILES_LISTED:
             self.parts += [(f'file {name[:-1].decode()}', 'missing' if content == b'missing' else content.hex()[:12]) for name, content in zip(seen[1::2], seen[2::2])]
             return
