@@ -284,7 +284,7 @@ Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     if (end_in + nrecv * 8 > size) { LOG("[RED] sf: %s: a receive list of %u does not fit %llu bytes", session->name, nrecv, (unsigned long long)size); ret = 0xe401u; goto out; }
     const uint32_t *list = (const uint32_t *)(base + end_in);
     for (unsigned k = 0; k < nrecv && q.nc < 4; k++, list += 2)
-        if (list[1] >> 16) { q.c[q.nc].p = (uint8_t *)(uintptr_t)sf_desc_addr(list[0], list[1] & 15, list[1] >> 4 & 0xfff); q.c[q.nc++].size = list[1] >> 16; }
+        if (list[1] >> 16) { q.c[q.nc].p = (uint8_t *)(uintptr_t)sf_desc_addr(list[0], list[1] & 15, list[1] >> 4 & 0xfff, list[1] >> 16); q.c[q.nc++].size = list[1] >> 16; }
     q.cmd = cmd; q.object = obj; q.in = base + hin + 16; q.in_len = end_in > hin + 16 ? end_in - hin - 16 : 0;
     sf_obj *sent[2] = {0};
     if (dom) {   // the object IDs a request carries follow its raw data
