@@ -16,12 +16,13 @@ BUILT = [job(name, 'success') for name in follow.BUILDS]
 
 class FakeGitHub:
     def __init__(self, attempts=()):
-        self.attempts, self.issues, self.calls, self.started, self.said = list(attempts), {}, [], False, ''
+        self.attempts, self.issues, self.calls, self.started, self.said, self.passed = list(attempts), {}, [], False, '', False
 
     def api(self, path):
         if path.endswith('/jobs?per_page=100'): return {'jobs': self.attempts[0]}
         if path.startswith('actions/runs/'): return {'status': 'completed'}
-        found = [{'id': 7, 'html_url': 'https://example.com/run', 'head_commit': {'tree_id': 'tree'}}]
+        if 'status=success' in path and not self.passed: return {'workflow_runs': []}
+        found = [{'id': 7, 'event': 'push', 'status': 'queued', 'html_url': 'https://example.com/run', 'head_commit': {'tree_id': 'tree'}}]
         return {'workflow_runs': found if self.started else []}
 
     def gh(self, *args):
@@ -51,7 +52,7 @@ class FollowTests(unittest.TestCase):
 
     def test_a_run_that_skipped_the_build_proves_nothing(self):
         github = self.on(FakeGitHub([[job('Build check', 'skipped'), *BUILT[1:]]]))
-        github.started = True
+        github.started = github.passed = True
         self.assertIsNone(follow.tested('tree'))
 
     def test_a_run_cancelled_before_it_had_jobs_proves_nothing(self):
@@ -64,6 +65,12 @@ class FollowTests(unittest.TestCase):
         self.assertEqual(follow.test('commit', 'branch'), 'https://example.com/run')
         self.on(FakeGitHub([lost] * 3))
         with self.assertRaises(SystemExit): follow.test('commit', 'branch')
+
+    def test_a_run_that_is_already_there_is_waited_for(self):
+        github = self.on(FakeGitHub([BUILT]))
+        github.started = True
+        self.assertEqual(follow.test('commit', 'main'), 'https://example.com/run')
+        self.assertNotIn(('workflow', 'run'), github.calls)
 
     def test_a_build_that_fails_twice_stops_the_release(self):
         github = self.on(FakeGitHub([[job('Build check', 'failure', 'success', 'failure'), *BUILT[1:]]] * 3))
