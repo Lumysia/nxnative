@@ -27,7 +27,7 @@ NOT_THE_ENGINE = ('Coverage', 'macOS GUI')
 BUILDS = ('Build check', 'Unsigned iOS app', 'Host unit tests')
 ISSUE = re.compile(r'Upstream (gui-v\S+) is not in the engine')
 REFUSED = re.compile(r'refusing to allow .* workflow')
-TRIES = 3
+TRIES = 8
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -77,6 +77,13 @@ def pushed_by_hand(tag):
     return commit if contains(commit, tag) and contains(commit, main_commit()) else None
 
 
+def left_waiting():
+    """The newest release whose merge an earlier run left on its branch, for want of a runner. Upstream can be faster than the tests: what is nearly done is finished first."""
+    start = f'refs/heads/{take_upstream.FOLLOWING}'
+    tags = [line.split(start)[1] for line in run('git', 'ls-remote', 'origin', f'{start}*').splitlines()]
+    return next((tag for tag in sorted(tags, reverse=True) if pushed_by_hand(tag)), None)
+
+
 def needs_a_push(command):
     return Stopped(f'Needs a push by hand. It has no conflict, but changes a workflow, which GitHub lets only a person\'s login push. Run this in a clone, then start this workflow again:\n\n```\n{command}\n```')
 
@@ -109,6 +116,9 @@ def unfinished(number):
     return missing + [job for job in jobs if not job['name'].startswith(NOT_THE_ENGINE) and job['conclusion'] != 'success']
 
 
+def broken(jobs): return [job for job in jobs if any(step['conclusion'] == 'failure' for step in job.get('steps', []))]
+
+
 def tested(tree):
     runs = api(f'actions/workflows/{TESTS}/runs?status=success&per_page=100')['workflow_runs']
     return next((r['html_url'] for r in runs if r['head_commit']['tree_id'] == tree and not unfinished(r['id'])), None)
@@ -120,6 +130,10 @@ def test(commit, branch):
     if passed := tested(tree): return passed
     before = runs_of(commit)
     new = [r for r in before if r['status'] != 'completed']   # a push to main starts one by itself
+    if not new and before and before[0]['conclusion'] in ('cancelled', 'failure') and not broken(unfinished(before[0]['id'])):
+        gh('run', 'rerun', str(before[0]['id']), '-R', FORK, '--failed')   # it only lacked runners: what passed in it still counts
+        time.sleep(60)
+        new = before[:1]
     if not new: gh('workflow', 'run', TESTS, '-R', FORK, '--ref', branch)
     for _ in range(30):
         if new: break
@@ -133,9 +147,8 @@ def test(commit, branch):
         failed = unfinished(number)
         if not failed: return url
         if passed := tested(tree): return passed   # another run of the same files was faster, and this one skipped them
-        broken = [job for job in failed if any(step['conclusion'] == 'failure' for step in job.get('steps', []))]
         print(f'attempt {attempt}: ' + ', '.join(f'{job["name"]}: {job["conclusion"]}' for job in failed), flush=True)
-        if broken and attempt > 1: raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in broken))
+        if attempt > 1 and (faults := broken(failed)): raise Stopped('It does not build or fails its tests: ' + ', '.join(f'[{job["name"]}]({job["html_url"]})' for job in faults))
         if attempt < TRIES:
             gh('run', 'rerun', str(number), '-R', FORK, '--failed')
             time.sleep(60)
@@ -182,7 +195,8 @@ def tell(tag, why, commit):
 
 
 def settled(tag):
-    for number in open_issues().values(): gh('issue', 'close', str(number), '-R', FORK, '--comment', f'{tag} is in the engine and released.')
+    for about, number in open_issues().items():
+        if about <= tag: gh('issue', 'close', str(number), '-R', FORK, '--comment', f'{tag} is in the engine and released.')
 
 
 def rehearse(tag):
@@ -233,6 +247,7 @@ def main():
     if options.rehearse: return rehearse(newest)
     held = take_upstream.held_release(ROOT, main_commit())
     if not is_released(held): attempt(release_main, held)
+    if not options.tag and (waiting := left_waiting()): attempt(take, waiting)
     if contains(main_commit(), newest): print(f'nothing newer: main has {newest}')
     else: attempt(take, newest)
 
