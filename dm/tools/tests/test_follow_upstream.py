@@ -30,7 +30,7 @@ class FakeGitHub:
         if args[:2] == ('workflow', 'run'): self.started = True
         if args[:2] == ('run', 'rerun'): self.attempts.pop(0)
         if args[:2] == ('issue', 'view'): return self.said
-        if '--body' in args: self.said += args[args.index('--body') + 1]
+        if '--body' in args: self.said = args[args.index('--body') + 1]
         if args[:2] == ('issue', 'create'):
             self.issues[args[args.index('--title') + 1]] = len(self.issues) + 1
             return 'https://example.com/issue'
@@ -87,8 +87,7 @@ class FollowTests(unittest.TestCase):
     def test_one_issue_for_a_release_and_only_the_newest_stays_open(self):
         github = self.on(FakeGitHub())
         def stops(tag): raise follow.Stopped('It conflicts.')
-        with mock.patch.object(follow, 'take', stops):
-            for tag in ('gui-v1.0.1', 'gui-v1.0.1', 'gui-v1.0.2'): follow.attempt(stops, tag)
+        for tag in ('gui-v1.0.1', 'gui-v1.0.1', 'gui-v1.0.2'): follow.attempt(stops, tag)
         self.assertEqual(list(github.issues), ['Upstream gui-v1.0.2 is not in the engine'])
         self.assertEqual(github.calls.count(('issue', 'create')), 2)
         follow.attempt(lambda tag: None, 'gui-v1.0.3')

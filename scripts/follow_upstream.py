@@ -6,7 +6,7 @@
   --tag <tag>                    that upstream release instead of the newest
 
 A conflict, a failing test or a pin that no longer holds opens one issue for that upstream release, and the last good engine stays the newest. An open issue keeps its release from being tried
-again; a newer upstream release is tried by itself and takes the issue's place. Exit code 0: main and the releases are up to date, or an issue says why not. 1: something else went wrong, and
+again until main moves; a newer upstream release is tried by itself and takes the issue's place. Exit code 0: main and the releases are up to date, or an issue says why not. 1: something else went wrong, and
 the next run tries again."""
 import argparse
 import json
@@ -143,16 +143,14 @@ def release(commit, *options):
     if done.returncode: sys.exit('the release failed')
 
 
-def was_tried(issue, commit): return f'main was {commit}' in gh('issue', 'view', str(issue), '-R', FORK, '--json', 'body,comments')
+def was_tried(issue, commit): return f'main was {commit}' in gh('issue', 'view', str(issue), '-R', FORK, '--json', 'body')
 
 
 def tell(tag, why, commit):
     where = f'{os.environ["GITHUB_SERVER_URL"]}/{FORK}/actions/runs/{os.environ["GITHUB_RUN_ID"]}' if 'GITHUB_RUN_ID' in os.environ else 'a run by hand'
     before = open_issues()
-    if tag in before:
-        gh('issue', 'comment', str(before[tag]), '-R', FORK, '--body', f'{why}\n\nmain was {commit}. Seen in {where}.')
-        return
-    body = f'{why}\n\nBuild hosts keep the last good engine. main was {commit}. Seen in {where}.\n\nTo settle it: `scripts/take_upstream.py --tag {tag}` (docs/decisions.md), then merge its pull request; the next run releases it. Closing this issue makes the next run try again.'
+    body = f'{why}\n\nBuild hosts keep the last good engine. main was {commit}. Seen in {where}.\n\nTo settle it: `scripts/take_upstream.py --tag {tag}` (docs/decisions.md), then merge its pull request; the next run releases it. It is tried again when main moves or this issue is closed.'
+    if tag in before: return gh('issue', 'edit', str(before[tag]), '-R', FORK, '--body', body)
     made = gh('issue', 'create', '-R', FORK, '--title', f'Upstream {tag} is not in the engine', '--body', body)
     print(made, flush=True)
     for number in before.values(): gh('issue', 'close', str(number), '-R', FORK, '--reason', 'not planned', '--comment', f'{made} is about a newer release.')
@@ -189,7 +187,7 @@ def take(tag):
 
 def attempt(step, tag):
     commit, issue = main_commit(), open_issues().get(tag)
-    if issue and (step is take or was_tried(issue, commit)): return print(f'{tag} waits for its issue')
+    if issue and was_tried(issue, commit): return print(f'{tag} waits for its issue')
     try: step(tag)
     except Stopped as stopped: tell(tag, str(stopped), commit)
     else: settled(tag)
