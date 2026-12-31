@@ -81,6 +81,80 @@ static void test_pass_color_serial_cpu(void) {
     R = rsave;
 }
 
+static void *stage_texdump_worker(void *arg) {
+    dm_gfx_texdump_next((const char *)arg);
+    return NULL;
+}
+
+static void test_texdump_next_cpu(void) {
+    const char *env_save = getenv("DM_NVN_TEXDUMP");
+    char *env_copy = env_save ? strdup(env_save) : NULL;
+    uint64_t cur_save = atomic_load(&g_cur_frame);
+
+    // 1. Live request before first td_note stages cleanly without calling td_note/td_dump on caller thread
+    //    and takes precedence over DM_NVN_TEXDUMP=0:... even when g_cur_frame > 0.
+    setenv("DM_NVN_TEXDUMP", "0:/tmp/env_%d.png", 1);
+    g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    g_td_path = NULL; g_td_list = nil;
+    atomic_store(&g_cur_frame, 5);
+    dm_gfx_texdump_next("/tmp/live_%d.png");
+    CHECK(g_td_frame == -2 && g_td_done == 0 && atomic_load(&g_td_req_pending) == 1,
+          "dm_gfx_texdump_next stages request without mutating active state or running td_note on caller");
+    td_note(nil, 0);
+    CHECK(atomic_load(&g_td_req_pending) == 0 && g_td_frame == 6 && g_td_done == 0 && g_td_layers == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/live_%d.png"),
+          "td_note applies staged live request and ignores DM_NVN_TEXDUMP=0");
+
+    // 2. Live request overrides an active DM_NVN_TEXDUMP=layers= filter and clears layer state.
+    setenv("DM_NVN_TEXDUMP", "layers=999:/tmp/layer_%d.png", 1);
+    g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    g_td_path = NULL; g_td_list = nil;
+    atomic_store(&g_cur_frame, 10);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 999 && g_td_frame == 10 && g_td_lframe == 10,
+          "DM_NVN_TEXDUMP=layers arms layer selector on first td_note");
+    dm_gfx_texdump_next("/tmp/override_%d.png");
+    CHECK(g_td_layers == 999 && g_td_frame == 10,
+          "staging live request leaves active layer state intact until replay thread consumes it");
+    atomic_store(&g_cur_frame, 11);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_lcount == 0 && g_td_lframe == -1 && g_td_frame == 11 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/override_%d.png"),
+          "td_note clears active layers= filter when applying live request");
+
+    // 3. Live request overrides an already-completed layers= dump (g_td_done=1, g_td_lcount>=g_td_layers),
+    //    and a second staged request replaces an unconsumed one cleanly.
+    g_td_layers = 5; g_td_lcount = 12; g_td_lframe = 11; g_td_frame = 11; g_td_done = 1;
+    atomic_store(&g_cur_frame, 20);
+    dm_gfx_texdump_next("/tmp/first_%d.png");
+    dm_gfx_texdump_next("/tmp/second_%d.png");
+    atomic_store(&g_cur_frame, 21);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_lcount == 0 && g_td_lframe == -1 && g_td_frame == 21 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/second_%d.png"),
+          "td_note clears completed layers= state and takes newest staged request");
+
+    // 4. Cross-thread handoff from a DM_CTL-like background pthread to the replay thread.
+    g_td_layers = 7; g_td_lcount = 3; g_td_lframe = 21; g_td_frame = 21; g_td_done = 0;
+    atomic_store(&g_cur_frame, 30);
+    pthread_t th;
+    int rc = pthread_create(&th, NULL, stage_texdump_worker, (void *)"/tmp/thread_%d.png");
+    CHECK(rc == 0, "spawn background thread to stage live texdump request");
+    if (rc == 0) pthread_join(th, NULL);
+    atomic_store(&g_cur_frame, 31);
+    td_note(nil, 0);
+    CHECK(g_td_layers == 0 && g_td_frame == 31 && g_td_done == 0 &&
+          g_td_path && !strcmp(g_td_path, "/tmp/thread_%d.png"),
+          "background-staged live texdump request applies cleanly on replay thread");
+
+    // Restore clean state for subsequent tests.
+    free(g_td_path_owned); g_td_path_owned = NULL; g_td_path = NULL;
+    g_td_list = nil; g_td_frame = -2; g_td_done = 0; g_td_layers = 0; g_td_lcount = 0; g_td_lframe = -1;
+    atomic_store(&g_cur_frame, cur_save);
+    if (env_copy) { setenv("DM_NVN_TEXDUMP", env_copy, 1); free(env_copy); }
+    else unsetenv("DM_NVN_TEXDUMP");
+}
+
 typedef struct { uint8_t p[65536]; size_t n; } chain;
 static void emit(chain *c, unsigned op, const void *a, size_t n) {
     size_t sz = (8 + n + 7) & ~7ull;
@@ -372,6 +446,20 @@ static void test_metal_texdump(void) {
     run_chain(&work);
     CHECK(g_td_lcount == 9, "DM_NVN_TEXDUMP=layers counts 6 face-split + 3 MRT slice draws identically across merge modes");
 
+    // Verify a live dm_gfx_texdump_next request overrides the active layers=999 filter and dumps frame 21.
+    char live_path[512], live_png[1024], live_raw[1048];
+    snprintf(live_path, sizeof live_path, "%s/live_%%d.png", dir);
+    dm_gfx_texdump_next(live_path);
+    atomic_store(&g_cur_frame, 21);
+    run_chain(&next);
+    atomic_store(&g_cur_frame, 22);
+    run_chain(&next);
+    snprintf(live_png, sizeof live_png, "%s/live_%d.png", dir, (int)(trig.serial * 100));
+    snprintf(live_raw, sizeof live_raw, "%s.raw", live_png);
+    const uint8_t white[4] = {255, 255, 255, 255};
+    CHECK(g_td_layers == 0 && g_td_done == 1 && file_exists(live_png) && check_raw_rgba8(live_raw, 8, white),
+          "dm_gfx_texdump_next overrides active layers= filter and dumps next frame");
+
     // Verify ks_note records joined attachment serials from pass_color_serial.
     char ks_spec[512];
     snprintf(ks_spec, sizeof ks_spec, "td_six:0:1:%s", dir);
@@ -539,12 +627,114 @@ static void test_metal_texraw(void) {
         serial_del(8204);
     }
 
+    // 5. Frame-dump DM_NVN_TEXRAW=info skips a 2x MSAA texture, still saves the single-sample target,
+    // and rounds a 1x1 BC3 texture's row up to a full 16-byte compressed block.
+    MTLTextureDescriptor *dms = [MTLTextureDescriptor new];
+    dms.textureType = MTLTextureType2DMultisample;
+    dms.pixelFormat = MTLPixelFormatRGBA8Unorm;
+    dms.width = 8; dms.height = 8; dms.sampleCount = 2;
+    dms.usage = MTLTextureUsageRenderTarget;
+    dms.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tms = [g_dev newTextureWithDescriptor:dms];
+    MTLTextureDescriptor *dr = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    dr.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tr = [g_dev newTextureWithDescriptor:dr];
+    MTLTextureDescriptor *dbc1 = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA width:1 height:1 mipmapped:NO];
+    dbc1.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tbc1 = [g_dev newTextureWithDescriptor:dbc1];
+    CHECK(tms != nil && tr != nil && tbc1 != nil, "create MSAA, resolve, and 1x1 BC3 textures for td_dump TEXRAW");
+    if (tms && tr && tbc1) {
+        uint8_t rpx[8 * 8 * 4];
+        for (int i = 0; i < 64; i++) {
+            rpx[i * 4 + 0] = (uint8_t)(0x20 + i);
+            rpx[i * 4 + 1] = (uint8_t)(0x80 + i);
+            rpx[i * 4 + 2] = 0x55;
+            rpx[i * 4 + 3] = 0xFF;
+        }
+        [tr replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:rpx bytesPerRow:32];
+        const uint8_t bc1_blk[16] = {0x10,0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xA9,0xBA,0xCB,0xDC,0xED,0xFE,0x0F};
+        [tbc1 replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:bc1_blk bytesPerRow:16];
+        NvPkg *pk1 = [NvPkg new];
+        pk1->tex = tbc1;
+        serial_put(8205, tms);
+        serial_put(8206, tr);
+        serial_put(8207, pk1);
+
+        int saved_ti_n = g_texinfo_n;
+        uint64_t saved_ti_ser[TEXINFO_MAX];
+        memcpy(saved_ti_ser, g_texinfo_ser, sizeof saved_ti_ser);
+        const char *saved_td_path = g_td_path;
+        NSMutableArray *saved_td_list = g_td_list;
+        int saved_td_done = g_td_done;
+
+        os_unfair_lock_lock(&g_texinfo_lk);
+        g_texinfo_ser[0] = 8205; g_texinfo_ser[1] = 8206; g_texinfo_ser[2] = 8207;
+        g_texinfo_n = 3;
+        os_unfair_lock_unlock(&g_texinfo_lk);
+
+        char pat[512];
+        snprintf(pat, sizeof pat, "%s/td_%%d.png", dir);
+        g_td_path = pat;
+        g_td_list = [NSMutableArray array];
+        g_td_done = 0;
+        setenv("DM_NVN_TEXRAW", "info", 1);
+        td_dump();
+        unsetenv("DM_NVN_TEXRAW");
+
+        os_unfair_lock_lock(&g_texinfo_lk);
+        g_texinfo_n = saved_ti_n;
+        memcpy(g_texinfo_ser, saved_ti_ser, sizeof saved_ti_ser);
+        os_unfair_lock_unlock(&g_texinfo_lk);
+        g_td_path = saved_td_path;
+        g_td_list = saved_td_list;
+        g_td_done = saved_td_done;
+
+        char p_ms[512], p_res[512], p_bc1[512];
+        snprintf(p_ms, sizeof p_ms, "%s/td_8205.png.raw", dir);
+        snprintf(p_res, sizeof p_res, "%s/td_8206.png.raw", dir);
+        snprintf(p_bc1, sizeof p_bc1, "%s/td_8207.png.raw", dir);
+        CHECK(!file_exists(p_ms), "DM_NVN_TEXRAW=info skips 2x MSAA texture without writing output");
+
+        FILE *fr = fopen(p_res, "rb");
+        int res_ok = 0;
+        if (fr) {
+            char hdr[128], end = 0;
+            unsigned long w = 0, h = 0, dz = 0, pf = 0; size_t row = 0;
+            uint8_t got[8 * 8 * 4] = {0};
+            res_ok = fgets(hdr, sizeof hdr, fr) &&
+                     sscanf(hdr, "%lu %lu %lu %lu %zu%c", &w, &h, &dz, &pf, &row, &end) == 6 && end == '\n' &&
+                     w == 8 && h == 8 && dz == 1 && pf == (unsigned long)MTLPixelFormatRGBA8Unorm && row == 32 &&
+                     fread(got, 1, sizeof got, fr) == sizeof got && !memcmp(got, rpx, sizeof rpx);
+            fclose(fr);
+        }
+        CHECK(res_ok, "DM_NVN_TEXRAW=info continues past MSAA and dumps single-sample resolve pixels");
+
+        FILE *fb = fopen(p_bc1, "rb");
+        int bc_ok = 0;
+        if (fb) {
+            char hdr[128], end = 0;
+            unsigned long w = 0, h = 0, dz = 0, pf = 0; size_t row = 0;
+            uint8_t got[16] = {0};
+            bc_ok = fgets(hdr, sizeof hdr, fb) &&
+                    sscanf(hdr, "%lu %lu %lu %lu %zu%c", &w, &h, &dz, &pf, &row, &end) == 6 && end == '\n' &&
+                    w == 1 && h == 1 && dz == 1 && pf == (unsigned long)MTLPixelFormatBC3_RGBA && row == 16 &&
+                    fread(got, 1, sizeof got, fb) == sizeof got && !memcmp(got, bc1_blk, sizeof bc1_blk);
+            fclose(fb);
+        }
+        CHECK(bc_ok, "DM_NVN_TEXRAW=info rounds 1x1 BC3 row up to a 16-byte block and dumps exact bytes");
+
+        serial_del(8205);
+        serial_del(8206);
+        serial_del(8207);
+    }
+
     clean_dir(dir);
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
     test_target_path_cpu();
     test_pass_color_serial_cpu();
+    test_texdump_next_cpu();
     if (argc > 1 && !strcmp(argv[1], "--metal")) {
         test_metal_texdump();
         test_metal_texraw();
