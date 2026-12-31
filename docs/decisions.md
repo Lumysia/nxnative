@@ -22,7 +22,8 @@ Where upstream has the same feature as this fork, take upstream's and drop ours;
 
 - What it can't take (a conflict, a failing build or test, a pin that no longer holds) opens an issue named after the upstream release, and the last good engine stays the newest. While the issue is open that release is not tried again; a newer one is, and its issue replaces the older. A conflict is settled by hand with `scripts/take_upstream.py`, and the next run releases what was merged.
 - An upstream version that is on `main` without a release gets one in the next run, whoever merged it. Our own changes between two upstream releases go out with the next one, or by hand with `scripts/release_engine.py`.
-- It pushes with a deploy key of this repository (secret `ENGINE_DEPLOY_KEY`), because the built-in token may not push changes to workflows.
+- It pushes as a GitHub App installed on this repository only (variable `ENGINE_APP_ID`, secret `ENGINE_APP_KEY`), because the built-in token may not push changes to workflows. An App's token lasts an hour and the builds can take longer, so `scripts/app_token.py` makes a new one for each push.
+- Upstream deletes the tags of older releases, so which release `main` holds is read from its merges (`merge: upstream gui-v…`) too: keep that message on a merge by hand. A release older than the newest engine is refused.
 - To try it without a release, start the workflow by hand with `rehearse`.
 
 ## This fork's code lives in its own files (2026-12-25)

@@ -31,22 +31,25 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # The built-in token may not push a change to a workflow, which upstream's releases bring now and then; this repository's own deploy key may
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           filter: blob:none
-          ssh-key: ${{ secrets.ENGINE_DEPLOY_KEY }}
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
       - run: python -m pip install lz4 "capstone>=5,<6" fonttools
-      - name: Commit as the repository's owner
+      - name: Commit as the repository's owner, push as its App
         run: |
           git config user.name "Lumysia"
           git config user.email "40706446+Lumysia@users.noreply.github.com"
+          cp scripts/app_token.py "$RUNNER_TEMP/"
+          git config credential.https://github.com.helper "!python3 $RUNNER_TEMP/app_token.py"
       - run: python -u scripts/follow_upstream.py ${TAG:+--tag "$TAG"} ${REHEARSE:+--rehearse}
         env:
           TAG: ${{ inputs.tag }}
+          APP_ID: ${{ vars.ENGINE_APP_ID }}
+          APP_KEY: ${{ secrets.ENGINE_APP_KEY }}
           REHEARSE: ${{ inputs.rehearse && '1' || '' }}

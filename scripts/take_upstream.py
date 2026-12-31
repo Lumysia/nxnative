@@ -43,7 +43,16 @@ def git_ok(where, *args):
 
 def newest_release(repo):
     names = re.findall(r'refs/tags/(\S+)$', git(repo, 'ls-remote', '--tags', '--refs', UPSTREAM, RELEASES), re.M)
-    return max(names, key=lambda name: [int(n) for n in re.findall(r'\d+', name)])
+    return max(names, key=release_number)
+
+
+def held_release(repo, commit):
+    """The newest upstream release a commit holds. Upstream deletes tags of older releases, so the merges name it as well."""
+    merges = re.findall(r'^merge: upstream (gui-v[\d.]+)', git(repo, 'log', '--format=%s', '--grep=^merge: upstream gui-v', commit), re.M)
+    return max(merges + git(repo, 'tag', '--merged', commit, '--list', RELEASES).splitlines(), key=release_number)
+
+
+def release_number(name): return [int(n) for n in re.findall(r'\d+', name)]
 
 
 def conflicts(work):
