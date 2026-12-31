@@ -56,10 +56,10 @@ class ReuseReasonTests(unittest.TestCase):
 
     def test_a_long_file_list_is_one_part(self):
         files = []
-        for n in range(build.FILES_LISTED + 5):
+        for n in range(build.reuse_reasons.FILES_LISTED + 5):
             f = self.dir / f'f{n}.txt'; f.write_text(str(n)); files.append(f)
         key = build.fingerprint(('files', files))
-        self.assertEqual(len(build.INPUT_PARTS[key]), 1)
+        self.assertEqual(len(build.reuse_reasons.INPUT_PARTS[key]), 1)
 
 
 if __name__ == '__main__':

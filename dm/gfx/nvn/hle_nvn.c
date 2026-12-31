@@ -199,7 +199,7 @@ static const int g_devinfo2[] = {
 };
 // The NVN API version the game's own driver would report follows its SDK: games check it and create no device on a mismatch. SDK 10 and older are API 53 (Super Mario 3D World 10.4,
 // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
-__attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
+__attribute__((weak)) int dm_sdk_major(void) { return -1; }   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
 __attribute__((weak)) int dm_sdk_nvn1_minor(void) { return -1; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
@@ -215,7 +215,8 @@ static void nvn_api(int api[2]) {
     if (dm_sdk_ounce()) { api[0] = 231; if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1]; }
     else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
     else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
-    LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+    if (m < 0) LOG("[nvn] device API %d.%d (SDK unknown%s)", api[0], api[1], dm_sdk_ounce() ? ", Switch 2" : "");
+    else LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
 }
 NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
     (void)d;
@@ -378,14 +379,15 @@ static void pool_mark_addressed(const pool_t *o) {
     static __thread const uint8_t *last; static __thread uint64_t last_gen;
     if (o->mem && (o->mem != last || gen != last_gen)) { last = o->mem; last_gen = gen; mtl_pool_addressed(o->mem, o->size); }
 }
-// A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE, 0x40; neither virtual nor compressible) is asked for to place programs: nvnProgramSetShaders takes code addresses. The GPU never reads that code,
-// as the shaders run translated and their constants are copied into the host's buffers, so it does not put the pool into the raw pool table, where it would be resident and its pages wired.
-// Ocarina of Time on the iPhone: 223 such pools, 317 MB, wired for nothing on an 8 GB device that pages the guest's files out. A buffer made in the pool still puts it in (nvnBufferInitialize).
-// A pool that also carries NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE (0x80) is not a dedicated shader-code pool (shader code is not compressible): UE 4.27 on Switch 2 (Persona 3 Reload) allocates
-// its unified GPU pools with 0xe2 (CPU_UNCACHED | GPU_CACHED | SHADER_CODE | COMPRESSIBLE) and sub-allocates GPUScene buffers via nvnMemoryPoolGetBufferAddress without nvnBufferInitialize
+// nvnMemoryPoolGetBufferAddress hands the guest a GPU virtual address for the pool, so raw global memory (gmem_map) may reach it.
+// Engines routinely set NVN_MEMORY_POOL_FLAGS_SHADER_CODE on general GPU pools and sub-allocate buffers from GetBufferAddress without
+// nvnBufferInitialize (UE 4.27 Persona 3 Reload uses 0xe2 with COMPRESSIBLE; UE 4.26 FF7 Rebirth uses 0x64 CPU_CACHED | GPU_CACHED | SHADER_CODE
+// for GI probe volumes and structured buffers read via indexed raw pointers). Dedicated shader-code-only pools (such as Ocarina of Time's 223
+// 0x62 pools, 317 MB) are kept out of gmem_map by nvnProgramSetShaders -> mtl_pool_shcode once shader code is placed in them and nothing uses
+// them for GPU data.
 NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     const pool_t *o = (const pool_t *)p;
-    if ((o->flags & (NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE)) != NVN_MEMORY_POOL_FLAGS_SHADER_CODE) pool_mark_addressed(o);
+    pool_mark_addressed(o);
     return (NVNbufferAddress)o->mem;
 }
 
@@ -544,9 +546,7 @@ static void dpool_finalize(dpool_t *pool, int tex) {
     const int n = part ? g_dpool_part[k].size : pool->n;   // the IDs past a part range are other pools'
     pthread_mutex_unlock(&g_dpool_mu);
     // NVN requires the game to finish using the pool before finalizing it. Retire its registrations before the range can be reused.
-    for (int id = b; id < b + n; id++) {
-        if (tex) mtl_reg_tex(id, NULL, NULL); else mtl_reg_samp(id, NULL);
-    }
+    if (tex) mtl_unreg_tex_range(b, n); else mtl_unreg_samp_range(b, n);
     pool->n = 0;
     pool->base = tex ? 0 : ~0;
     pthread_mutex_lock(&g_dpool_mu);
@@ -1556,6 +1556,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     prog_keys_t *k = pk_get(o->serial);   // a new serial: a new record
     k->device = device;
     for (int i = 0; i < n; i++) {
+        if (sd[i].data) mtl_pool_shcode((uint64_t)sd[i].data);
         if (sd[i].control) {
             uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
             k->ncode[i] = ncode; k->ncode_ok |= (uint8_t)(1u << i);
@@ -1646,8 +1647,11 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     if (!o->fenced) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     if (o->fenced == NVN_SYNC_GL) {
         if (dm_gl_wait_serial(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if (!timeout) return sync_expired(o, timeout, 0);
         uint64_t t0 = now_ns();
-        int ok = timeout && dm_gl_wait_serial(o->fence, timeout);
+        dm_thread_native_wait(1);
+        int ok = dm_gl_wait_serial(o->fence, timeout);
+        dm_thread_native_wait(0);
         atomic_fetch_add(&g_sync_ns, now_ns() - t0);
         return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
     }
@@ -1660,10 +1664,24 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
         if (!ok) return sync_expired(o, timeout, now_ns() - t0);
         return waited ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     }
-    if(o->fenced==3) { if(nvn_sync_wait(o,0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; uint64_t t0=now_ns(); int ok=nvn_sync_wait(o,timeout); atomic_fetch_add(&g_sync_ns,now_ns()-t0); return ok?NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED:sync_expired(o,timeout,now_ns()-t0); }
+    if (o->fenced == 3) {
+        if (nvn_sync_wait(o, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        if (!timeout) return sync_expired(o, timeout, 0);
+        uint64_t t0 = now_ns();
+        dm_thread_native_wait(1);
+        int ok = nvn_sync_wait(o, timeout);
+        dm_thread_native_wait(0);
+        atomic_fetch_add(&g_sync_ns, now_ns() - t0);
+        return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
+    }
     int (*w)(uint64_t, uint64_t) = o->fenced == 2 ? mtl_wait_acq : mtl_wait;
     if (w(o->fence, 0)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    uint64_t t0 = now_ns(); int ok = w(o->fence, timeout); atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
+    if (!timeout) return sync_expired(o, timeout, 0);
+    uint64_t t0 = now_ns();
+    dm_thread_native_wait(1);
+    int ok = w(o->fence, timeout);
+    dm_thread_native_wait(0);
+    atomic_fetch_add(&g_sync_ns, now_ns() - t0);   // the frame's blocked SyncWait time (@sync_ms)
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : sync_expired(o, timeout, now_ns() - t0);
 }
 NVN(nvnEventBuilderSetDefaults, void, NVNeventBuilder *b) { memset(b, 0, sizeof(ev_builder_t)); }
@@ -1738,7 +1756,7 @@ NVN(nvnQueueGetTotalComputeMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0;
 NVN_NOPROTO(nvnQueueGetTotalRayTracingMemoryUsed, size_t, NVNqueue *q) { (void)q; return 0; }
 NVN(nvnQueueResetMemoryUsageCounts, void, NVNqueue *q) { (void)q; }
 NVN(nvnQueueFlush, void, NVNqueue *q) { (void)q; }
-NVN(nvnQueueFinish, void, NVNqueue *q) { nvn_queue_finish((queue_t *)q); }
+NVN(nvnQueueFinish, void, NVNqueue *q) { dm_thread_native_wait(1); nvn_queue_finish((queue_t *)q); dm_thread_native_wait(0); }
 
 // ---------- Command buffer: record into the game's command memory, perform CPU-visible side effects at submit ----------
 #define CB(c) ((cmd_t *)(c))
@@ -2705,7 +2723,7 @@ NVN(nvnVertexStreamStateGetDivisor, int, const NVNvertexStreamState *s) { return
 NVN(nvnVertexAttribStateGetFormat, void, const NVNvertexAttribState *s, NVNformat *f, ptrdiff_t *off) { const va_st *o = (const va_st *)s; if (f) *f = (NVNformat)o->fmt; if (off) *off = (ptrdiff_t)o->offset; }
 NVN(nvnVertexAttribStateGetStreamIndex, int, const NVNvertexAttribState *s) { return ((const va_st *)s)->stream; }
 
-static _Atomic uint64_t g_sub_wall_ns, g_sub_cpu_ns, g_sub_instr;   // Wall clock / this thread's CPU time / this thread's retired instruction count for submit (excluding present) (taken away per frame)
+static _Atomic uint64_t g_sub_wall_ns, g_sub_cpu_ns, g_sub_instr;   // Per-frame cost of flattening submits and replaying the queue, including present replay
 static _Atomic uint64_t g_cum_sub_instr, g_cum_sub_cpu_ns;   // Cumulative versions of the above (the "translation" summary row every 300 frames takes the difference; on a real device read through the log port: instructions per draw / submit CPU per frame)
 extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thread's cumulative {instructions, cycles} (libSystem private interface, present on both Mac and iOS)
 // Supplementary readings for the submit path (on a real device Metal 4 instruction count is -18% while submit CPU time is +49%; need to tell apart kernel mode, execution efficiency, or frequency throttling):
@@ -2732,6 +2750,7 @@ static uint64_t g_drain_generation;
 static _Atomic int g_archive_handoff;
 static _Atomic(const char *) g_drain_step;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
+__attribute__((weak)) void dm_thread_native_wait(int entering) { (void)entering; }   // hle_thread.c; graphics unit tests have no guest scheduler
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
 static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
 void dm_gfx_enter(void) { gfx_enter(); }   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
@@ -3147,13 +3166,18 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
         if (aw->done == 0) break;
         if (!timeout_ns) { pthread_mutex_unlock(&acq_mu); return 0; }
         *waited = 1;
-        if (timeout_ns == UINT64_MAX) pthread_cond_wait(&acq_cv, &acq_mu);
-        else {
+        if (timeout_ns == UINT64_MAX) {
+            dm_thread_native_wait(1);
+            pthread_cond_wait(&acq_cv, &acq_mu);
+            dm_thread_native_wait(0);
+        } else {
             uint64_t now = now_ns();
             if (now >= deadline) { pthread_mutex_unlock(&acq_mu); return 0; }
             uint64_t left = deadline - now;
             struct timespec ts = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+            dm_thread_native_wait(1);
             pthread_cond_timedwait_relative_np(&acq_cv, &acq_mu, &ts);
+            dm_thread_native_wait(0);
         }
     }
     aw->done = 1;
@@ -3182,6 +3206,9 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
     }
 
     int ok = 1;
+    // Release the guest core while blocked on display pacing or GPU present completion, so a same-core lower-priority thread
+    // waiting in dm_yield_to_core_peers wakes immediately instead of spinning on the 50 us handoff backstop.
+    if (timeout_ns) dm_thread_native_wait(1);
     if (!paced) {
         uint64_t rem = acq_rem_ns(timeout_ns, deadline);
         ok = acq_pace_do(o, at, rem, deadline, waited);
@@ -3205,6 +3232,7 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited) {
         ok = nvn_queue_present_gpu_wait_timeout(nx, rem, 0);
         if (ok) atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
     }
+    if (timeout_ns) dm_thread_native_wait(0);
 
     uint64_t release_tk = 0, release_nx = 0;
     pthread_mutex_lock(&acq_mu);
@@ -3249,6 +3277,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
 
     if (!s) {
         int dummy = 0;
+        dm_thread_native_wait(1);
         acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
         if (tk) {
             uint64_t w0 = now_ns();
@@ -3262,6 +3291,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
             nvn_queue_present_release(nx);
             atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
         }
+        dm_thread_native_wait(0);
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
 
@@ -3322,7 +3352,7 @@ static void dump_frame(void) {
     }
     uint64_t total = 0; unsigned nfn = 0;
     char line[8192]; size_t o = 0; line[0] = 0;
-    if (!nvn_counting()) { if (!g_frame) LOG("[nvn] call counts off (DM_NVN_COUNT=1 turns them on)"); g_frame++; cs_dump(); goto counts_done; }
+    if (!nvn_counting()) { if (!g_frame) LOG("[nvn] call counts off (DM_NVN_COUNT=1 turns them on)"); goto counts_done; }
     for (unsigned i = 0; i < NVN_NFUNC; i++) {
         uint64_t c = atomic_load(&nvn_slot[i].cnt), d = c - g_prev[i];
         g_prev[i] = c;
@@ -3331,11 +3361,11 @@ static void dump_frame(void) {
         if (g_tsv && calls) fprintf(g_tsv, "%llu\t%s\t%llu\n", g_frame, nvn_names[i], d);
         if (g_frame <= (uint64_t)nframes && o < sizeof line - 96) o += snprintf(line + o, sizeof line - o, " %s=%llu", nvn_names[i] + 3, d);
     }
-    if (g_tsv) fflush(g_tsv);
     if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu: %u functions %llu calls |%s", g_frame ? "frame" : "init", g_frame, nfn, total, line);
     else if (g_frame % 300 == 0) LOG("[nvn] frame %llu: %u functions %llu calls", g_frame, nfn, total);
-    g_frame++; cs_dump();
 counts_done:
+    if (g_tsv) fflush(g_tsv);   // regress.py reads @t_s live even with call counts off.
+    g_frame++; cs_dump();
     // Every 300 frames read resident memory for the graphics layer's memory report (mtl_mem_stat). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own. On by default only on the Mac host (24 GB: runaway host memory
     // drags the whole machine into a kernel panic, which happened twice with other programs on the same machine), or set for tests with DM_MEM_CAP_GB=<integer>; the player's iOS app has no cap (exiting before the system kills it is pointless and only adds another kind of crash)
     if (g_frame % 300 == 0) { task_vm_info_data_t vi; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
@@ -3366,7 +3396,7 @@ static double pres_expect_ms(uint64_t n) {   // the interval between presents n 
 }
 __attribute__((weak)) double dm_brightness_now(void) { return -1; }
 __attribute__((weak)) void dm_perf_present(double iv_ms) { (void)iv_ms; }   // Default (unit tests); strong definition in the host's diag.c: always-on performance record perf.txt
-uint64_t dm_nvn_sub_cpu_ns(void) { return atomic_load(&g_cum_sub_cpu_ns); }   // Cumulative CPU nanoseconds of submit (excluding present)
+uint64_t dm_nvn_sub_cpu_ns(void) { return atomic_load(&g_cum_sub_cpu_ns); }   // Cumulative CPU nanoseconds for submit and queue replay, including present replay
 __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // Default (Mac); overridden by iOS front_ios.m   // default (Mac); the strong definition in the iOS front end front_ios.m overrides it
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }   // Low Power Mode (iOS front_ios.m); off on the Mac
 // Per-frame ring for the long-frame log (GPU time only arrives 8 frames late, so store first and judge later)
@@ -3463,6 +3493,11 @@ static void power_line(uint64_t frame) {
     else { char yt[320], rs[400], tc[400]; dm_yield_top(yt, sizeof yt); mtl_res_stats(rs, sizeof rs); dm_thread_cpu(tc, sizeof tc, 1); }   // the first call only takes the baselines
     pt = t; pe = e; pcpu = cpu; pp = p; piw = iw; ppw = idw; pg = g; pf = frame; mtl_bw(&pld, &pst, &pfu); pudc = mtl_udc_saved_bytes();
 }
+static void pkg_miss_fmt(char *buf, size_t n) {
+    uint64_t mi = 0;
+    if (mtl_pkg_miss(&mi)) snprintf(buf, n, "missed %llu (cumulative)", (unsigned long long)mi);
+    else snprintf(buf, n, "missed not checked (DM_NVN_DIRTYCHECK off)");
+}
 static void tsummary(uint64_t frame) {
     char line[1024]; size_t o = 0;
     for (int k = 0; k < 6; k++) {
@@ -3512,7 +3547,8 @@ static void tsummary(uint64_t frame) {
       pi = ci; pc = cc; pd = dr_; pf = frame; }
     uint64_t up, re, es = mtl_pkg_edge_skips(), fa, pr, op, oc, ea, eb, ep, ef, efb, wtb, wtn; mtl_pkg_stats(&up, &re); mtl_pkg_edge_stats(&ea, &eb, &ep, &ef, &efb); mtl_wt_stats(&wtb, &wtn); nvn_dirty_stats(&fa, &pr); nvn_dirty_open_stats(&op, &oc);
     { uint64_t sh, st, sm; mtl_spare_stats(&sh, &st, &sm); LOG("[nvn] packaged textures' spares: held %llu, retired idle or at memory pressure %llu, %llu MB", (unsigned long long)sh, (unsigned long long)st, (unsigned long long)sm); }
-    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, sub-region blits %llu (%llu KB), writes beside a texture only (not re-uploaded) %llu, edge snapshots %llu (%llu KB, peak %llu KB, failed %llu / %llu KB); write-protection faults %llu, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); missed %llu (cumulative); CPU-written textures alive %u", up, re, (unsigned long long)wtb, (unsigned long long)(wtn >> 10), es, (unsigned long long)ea, (unsigned long long)(eb >> 10), (unsigned long long)(ep >> 10), (unsigned long long)ef, (unsigned long long)(efb >> 10), fa, pr, op, oc, mtl_pkg_miss(), mtl_cpu_tex_count());
+    char mib[64]; pkg_miss_fmt(mib, sizeof mib);
+    LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, sub-region blits %llu (%llu KB), writes beside a texture only (not re-uploaded) %llu, edge snapshots %llu (%llu KB, peak %llu KB, failed %llu / %llu KB); write-protection faults %llu, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); %s; CPU-written textures alive %u", up, re, (unsigned long long)wtb, (unsigned long long)(wtn >> 10), es, (unsigned long long)ea, (unsigned long long)(eb >> 10), (unsigned long long)(ep >> 10), (unsigned long long)ef, (unsigned long long)(efb >> 10), fa, pr, op, oc, mib, mtl_cpu_tex_count());
     memset(g_tn, 0, sizeof g_tn);
 }
 // DM_SLOWFRAME=1 (test switch, read over the log port on a real device): per-frame timings are first stored in a ring of the last 16 frames; dropped frames are judged 8 frames late (GPU / on-screen present times are back by then),
@@ -4371,7 +4407,12 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
         trow(f, "@drawable_ms", mtl_drawable_ns_take() / 1e6);
         trow(f, "@sub_wall_ms", atomic_exchange(&g_sub_wall_ns, 0) / 1e6); trow(f, "@sub_cpu_ms", atomic_exchange(&g_sub_cpu_ns, 0) / 1e6); trow(f, "@sub_instr", (double)atomic_exchange(&g_sub_instr, 0));
-    } else { atomic_store(&g_nvn_ns, 0); atomic_store(&g_acq_wait_ns, 0); atomic_store(&g_pq_wait_ns, 0); }
+    } else {
+        atomic_store(&g_nvn_ns, 0); atomic_store(&g_sync_ns, 0);
+        atomic_store(&g_acq_wait_ns, 0); atomic_store(&g_pq_wait_ns, 0);
+        atomic_store(&g_sub_wall_ns, 0); atomic_store(&g_sub_cpu_ns, 0); atomic_store(&g_sub_instr, 0);
+        (void)mtl_upload_ns_take(); (void)mtl_upload_gpu_ns_take(); (void)mtl_drawable_ns_take();
+    }
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN]; if (g >= 0 && r->f == f - 8) mtl_ab_gpu(f - 8, g, r->fr); }   // DM_AB phases
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
