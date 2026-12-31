@@ -4,8 +4,11 @@
   release_engine.py                    release the newest commit of main
   release_engine.py --commit <commit>  that commit of main instead
   --check                              check the pins and print engine.json, without a release
+  --rehearse                           make the release as a draft nobody else sees, read it back and delete it
 
-The version is named after the newest upstream release the commit contains, with `+potoo.N` counting ours on top of it. Before anything is published, every file the pins name is
+`shaders` in engine.json is the version of the shader chain: a build host takes a release with another one at most once a week, because every game then downloads its shaders again.
+
+With --check and --rehearse the commit need not be on main. The version is named after the newest upstream release the commit contains, with `+potoo.N` counting ours on top of it. Before anything is published, every file the pins name is
 downloaded and has to match its checksum. Exit code 0: released, or the commit already has a release. 1: a check or a command failed."""
 import argparse
 import concurrent.futures
@@ -17,6 +20,8 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+
+import take_upstream
 
 FORK = 'potoo-app/nxnative'
 FORMAT = 1
@@ -31,18 +36,18 @@ def run(*args):
     return done.stdout.strip()
 
 
-def commit_on_main(name):
+def commit_of(name, anywhere):
     run('git', 'fetch', '-q', '--tags', 'https://github.com/seedds/nxnative.git', 'refs/tags/gui-v1.0.*:refs/tags/gui-v1.0.*')
     run('git', 'fetch', '-q', f'https://github.com/{FORK}.git', 'main')
     main = run('git', 'rev-parse', 'FETCH_HEAD')
     commit = run('git', 'rev-parse', '--verify', f'{name or main}^{{commit}}')
-    run('git', 'merge-base', '--is-ancestor', commit, main)
+    if not anywhere: run('git', 'merge-base', '--is-ancestor', commit, main)
     return commit
 
 
 def releases():
     pages = json.loads(run('gh', 'api', '--paginate', '--slurp', f'repos/{FORK}/releases?per_page=100'))
-    return {r['tag_name']: r['target_commitish'] for page in pages for r in page if r['tag_name'].startswith(TAG)}
+    return {r['tag_name']: r['target_commitish'] for page in pages for r in page if r['tag_name'].startswith(TAG) and not r['draft']}
 
 
 def next_name(commit, made):
@@ -78,13 +83,20 @@ def check_download(download):
     return None if f'sha256:{seen.hexdigest()}' == download['sha256'] else f'{download["url"]}: another checksum'
 
 
+def shader_note(shaders, made):
+    before = next(iter(made.values()), None)
+    same = before and take_upstream.chain(ROOT, before) == shaders
+    return f'Shader chain {shaders}, ' + ('the same as in the release before it.' if same else 'another one than in the release before it: every game gets a new shader library.')
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('--commit')
     options.add_argument('--check', action='store_true')
+    options.add_argument('--rehearse', action='store_true')
     options = options.parse_args()
-    commit, made = commit_on_main(options.commit), releases()
-    if (tag := next((tag for tag, target in made.items() if target == commit), None)) and not options.check:
+    commit, made = commit_of(options.commit, options.check or options.rehearse), releases()
+    if (tag := next((tag for tag, target in made.items() if target == commit), None)) and not (options.check or options.rehearse):
         print(f'{commit} is already released as {tag}')
         return
     upstream, number = next_name(commit, made)
@@ -93,8 +105,8 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         wrong = pool.map(check_download, programs['packages'] + [r['download'] for r in programs['releases']] + [made_of['source']['download'] for made_of in programs['libraries']])
         if wrong := [w for w in wrong if w]: sys.exit('\n'.join(wrong))
-    name = f'{upstream}+potoo.{number}'
-    manifest = json.dumps({'format': FORMAT, 'version': {'name': name, 'commit': commit}, 'python': {'version': (PINS / 'python-version').read_text().strip(), 'packages': packages},
+    name, shaders = f'{upstream}+potoo.{number}', take_upstream.chain(ROOT, commit)
+    manifest = json.dumps({'format': FORMAT, 'version': {'name': name, 'commit': commit}, 'shaders': shaders, 'python': {'version': (PINS / 'python-version').read_text().strip(), 'packages': packages},
                            'programs': programs}, indent=2) + '\n'
     if options.check:
         print(manifest, end='')
@@ -102,8 +114,16 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder) / 'engine.json'
         file.write_text(manifest)
-        notes = f'nxnative {upstream} with this fork\'s changes, as Potoo\'s build hosts use it. A build host installs it by itself; there is nothing to download by hand.'
-        print(run('gh', 'release', 'create', f'{TAG}{upstream}-potoo.{number}', str(file), '-R', FORK, '--target', commit, '--title', f'Engine {name}', '--notes', notes, '--latest'))
+        notes = f'nxnative {upstream} with this fork\'s changes, as Potoo\'s build hosts use it. A build host installs it by itself; there is nothing to download by hand.\n\n{shader_note(shaders, made)}'
+        tag = f'{TAG}{upstream}-potoo.{number}'
+        print(run('gh', 'release', 'create', tag, str(file), '-R', FORK, '--target', commit, '--title', f'Engine {name}', '--notes', notes, '--draft' if options.rehearse else '--latest'))
+        if options.rehearse:
+            back = Path(folder) / 'back'
+            run('gh', 'release', 'download', tag, '-R', FORK, '-D', str(back))
+            same = (back / file.name).read_text() == manifest
+            run('gh', 'release', 'delete', tag, '-R', FORK, '--yes')
+            if not same: sys.exit('the draft holds another engine.json')
+            print(f'rehearsed: {tag} was a draft with shader chain {shaders} and is deleted')
 
 
 if __name__ == '__main__': main()

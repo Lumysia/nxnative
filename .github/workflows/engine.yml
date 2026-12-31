@@ -1,0 +1,52 @@
+# Takes each new release of upstream: our changes on top, the Mac and iOS builds and the tests of tests.yml, then main and an engine release for Potoo's build hosts
+# (scripts/follow_upstream.py; docs/decisions.md). What it can't take opens an issue, and the last good engine stays the newest.
+name: engine
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release to take instead of the newest (gui-v1.0.…)
+      rehearse:
+        description: Leave main and the releases alone; the release is a draft that is deleted again
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+concurrency:
+  group: engine
+
+jobs:
+  follow:
+    name: Follow upstream
+    if: github.repository == 'potoo-app/nxnative'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350   # most of it waits for tests.yml, whose Mac runners can take an hour to come
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The built-in token may not push a change to a workflow, which upstream's releases bring now and then; this repository's own deploy key may
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          filter: blob:none
+          ssh-key: ${{ secrets.ENGINE_DEPLOY_KEY }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - run: python -m pip install lz4 "capstone>=5,<6" fonttools
+      - name: Commit as the repository's owner
+        run: |
+          git config user.name "Lumysia"
+          git config user.email "40706446+Lumysia@users.noreply.github.com"
+      - run: python -u scripts/follow_upstream.py ${TAG:+--tag "$TAG"} ${REHEARSE:+--rehearse}
+        env:
+          TAG: ${{ inputs.tag }}
+          REHEARSE: ${{ inputs.rehearse && '1' || '' }}
