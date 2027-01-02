@@ -4,6 +4,7 @@
 __thread _Atomic int dm_host_work;
 #include <assert.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,18 +330,28 @@ int main(int argc, char **argv) {
     h_sk_Close(eof_s); h_sk_Close(eof_l);
 
     if (!online) {
-        // Off-subnet traffic fails closed with ENETUNREACH 101 in lan mode; IGMP multicast membership is refused
+        // A peer past the subnet is reached where the device has a route to it, and refused with ENETUNREACH 101 where it has none; IGMP multicast membership is refused
         uint8_t off[16] = {0}; address(off, 0xc6336401u, 9000);   // 198.51.100.1 (TEST-NET-2)
-        CHECK(h_nsk_SendTo(u, "off", 3, 0, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet UDP send with ENETUNREACH 101");
-        int off_tcp = h_sk_Socket(2, 1, 0);
-        CHECK(h_sk_Connect(off_tcp, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet TCP connect with ENETUNREACH 101");
-        h_sk_Close(off_tcp);
+        struct sockaddr_in far = {.sin_len = sizeof far, .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(0xc6336401u)};
+        int probe = socket(AF_INET, SOCK_DGRAM, 0), routed = !connect(probe, (struct sockaddr *)&far, sizeof far);
+        struct sockaddr_in self = {0}; socklen_t selfn = sizeof self;
+        if (routed) CHECK(!getsockname(probe, (struct sockaddr *)&self, &selfn), "the route's source is known");
+        close(probe);
+        CHECK(!!dm_net_lan_peer_interface(far.sin_addr.s_addr) == routed, "a peer past the subnet has the interface its route leaves by");
+        int out = h_sk_Socket(2, 2, 0), sent = (int)h_nsk_SendTo(out, "off", 3, 0, off, 16);   // not bound to loopback, as u is
+        CHECK(routed ? sent == 3 : sent == -1 && h_sk_GetLastError() == 101, "lan mode sends where the device's routes lead");
+        h_sk_Close(out);
+        if (routed) CHECK(!dm_net_lan_peer_interface(self.sin_addr.s_addr), "this device's own address is no peer");
+        CHECK(!dm_net_lan_peer_interface(0) && !dm_net_lan_peer_interface(htonl(0xffffffffu)) && !dm_net_lan_peer_interface(htonl(0xe00000fbu)),
+              "nor are no address, broadcast and multicast");
         uint8_t mreq[8] = {0xe0, 0, 0, 251, 0, 0, 0, 0};
         CHECK(h_sk_SetSockOpt(u, 0, 12, mreq, sizeof mreq) == -1 && h_sk_GetLastError() == 92, "lan mode refuses IP_ADD_MEMBERSHIP");
-        // SO_DONTROUTE / IP_TTL keep shadow guest state while kernel TTL stays 1 hop
-        int dr = 1, ttl = 32; unsigned optn = sizeof dr;
+        // SO_DONTROUTE keeps shadow guest state; IP_TTL is the kernel's, and not cut to one hop
+        int dr = 1, ttl = 0; unsigned optn = sizeof ttl;
+        CHECK(h_sk_GetSockOpt(u, 0, 4, &ttl, &optn) == 0 && ttl > 1, "lan mode traffic may pass routers");
+        ttl = 32; optn = sizeof dr;
         CHECK(h_sk_SetSockOpt(u, 0xffff, 16, &dr, sizeof dr) == 0 && (dr = 0, h_sk_GetSockOpt(u, 0xffff, 16, &dr, &optn) == 0 && dr == 1), "lan mode shadows SO_DONTROUTE");
-        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && (ttl = 0, h_sk_GetSockOpt(u, 0, 4, &ttl, &optn) == 0 && ttl == 32), "lan mode shadows IP_TTL");
+        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && (ttl = 0, h_sk_GetSockOpt(u, 0, 4, &ttl, &optn) == 0 && ttl == 32), "lan mode sets IP_TTL");
 
         // Broadcast to 255.255.255.255: requires SO_BROADCAST and fans out via peer hook (connected & unconnected)
         uint8_t bcast[16] = {0}; address(bcast, 0xffffffffu, port_of(b));

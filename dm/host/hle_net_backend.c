@@ -1,8 +1,9 @@
 // Network-mode nn::socket transport: the guest's BSD socket calls on real Darwin IPv4 TCP/UDP sockets (net_socket.h). Off by default.
-// DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets: IP_TTL=1, off-subnet destinations fail with ENETUNREACH, egress is pinned to the peer's interface (IP_PKTINFO /
-// IP_BOUND_IF), inbound UDP datagrams and accepted TCP connections are admitted on interface/endpoints, and UDP broadcasts transmit a real IPv4 broadcast on the LAN interface
-// (preserving Mac–Switch LAN play) while also fanning out unicast copies to discovered/manual peers via optional LAN hooks (dm_net_set_lan_hooks, tolerating unentitled iOS
-// broadcast refusal). DM_NETWORK=online enables unrestricted IPv4 sockets without the on-link firewall or LAN discovery.
+// DM_NETWORK=lan is a console on its local network without the internet: the game's IPv4 sockets reach whatever the device's own routes lead to (the same Wi-Fi, a VPN of the
+// player's, a forwarded port), while nifm accepts only local-mode requests and names and TLS stay off. Each peer's traffic is pinned to the interface that leads to it (IP_PKTINFO /
+// IP_BOUND_IF), and UDP broadcasts transmit a real IPv4 broadcast on the LAN interface (preserving Mac–Switch LAN play) while also fanning out unicast copies to
+// discovered/manual peers via optional LAN hooks (dm_net_set_lan_hooks, tolerating unentitled iOS broadcast refusal). DM_NETWORK=online gives plain sockets, the internet
+// and names, without LAN discovery.
 // ABI references: Atmosphere-NX socket_types.hpp / socket_errno.hpp; switchbrew/libnx socket.c. Horizon uses the BSD sockaddr (u8 length, u8 family), Linux errno numbers
 // (nn::socket::Errno: EAGAIN 11, as Mario Kart 8 Deluxe's receive loop compares it), O_NONBLOCK 0x800, SOCK_NONBLOCK 0x20000000 and FreeBSD option numbers, some of which Darwin
 // numbers differently (SO_NOSIGPIPE is 0x800 on Horizon, 0x1022 here). Guest structures are always copied field by field, never cast to Darwin's.
@@ -12,7 +13,6 @@
 #include "hle_net.h"
 #include "net_socket.h"
 #include "net_vlan.h"
-#include "fork_net_tunnels.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -52,7 +52,7 @@ typedef struct {
     int native, used, nonblock, type, peer, efd_flags;
     uint64_t generation, count;
     int64_t send_ms, recv_ms;
-    int broadcast, dontroute, ttl, connecting, connect_error;
+    int broadcast, dontroute, connecting, connect_error;
     net_connection connection;
     uint32_t bound_addr, conn_addr;
     uint16_t conn_port;
@@ -157,7 +157,7 @@ static int net_live(const net_ref *r) {
     pthread_mutex_unlock(&g_net_lock); return live;
 }
 
-// ---------- LAN interface and on-link admission helpers (used when dm_net_lan_isolated() holds) ----------
+// ---------- LAN interface and peer route helpers (used when dm_net_lan_isolated() holds) ----------
 static int net_loopback(uint32_t addr) { return (ntohl(addr) >> 24) == 127; }
 // lo0's index never changes, and if_nametoindex walks every interface: loopback traffic looks it up once
 static unsigned net_lo0(void) {
@@ -175,7 +175,7 @@ static int net_lan_address(const struct ifaddrs *p) {
     return p->ifa_addr && p->ifa_addr->sa_family == AF_INET && (p->ifa_flags & need) == need &&
         !(p->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) && net_lan_name(p->ifa_name);
 }
-// Exact local addresses are used for bind and for revalidating a connected socket's source.
+// Exact local addresses are used for bind and for the interface a peer's traffic comes in by, and may be a tunnel's.
 // Directed broadcasts are recognized from current interfaces, including ones other than nifm's.
 static unsigned net_local_interface(uint32_t addr, int directed) {
     if (!addr) return 0;
@@ -184,7 +184,7 @@ static unsigned net_local_interface(uint32_t addr, int directed) {
     if (getifaddrs(&list)) return 0;
     unsigned index = 0;
     for (const struct ifaddrs *p = list; p && !index; p = p->ifa_next) {
-        if (!net_lan_address(p)) continue;
+        if (directed ? !net_lan_address(p) : !p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
         uint32_t ip = ((const struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr;
         if (directed) {
             if (!p->ifa_netmask || p->ifa_netmask->sa_family != AF_INET) continue;
@@ -225,13 +225,43 @@ static unsigned net_peer_interface_scan(uint32_t addr) {
     freeifaddrs(list);
     return is_self ? 0 : best;
 }
-// The interface traffic with addr uses in LAN mode: lo0 for loopback, otherwise the registered discovery hook's snapshot (or getifaddrs fallback).
-// 0 when addr is no direct LAN peer (off-subnet, own LAN address, broadcast, multicast).
+// The address the system sends from to this one: a connected UDP socket has the route's source as its own address, and connect sends nothing. 0 when no route leads there
+static uint32_t net_route_source(uint32_t addr) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
+    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = addr}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
+    if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) && me.sin_family == AF_INET) a = me.sin_addr.s_addr;
+    close(s); return a;
+}
+// The interface the device's routes lead to addr by, 0 for none, for an own address and for a broadcast or multicast one. Asked once a second for each peer: every packet needs it
+enum { NET_ROUTES = 16 };
+static unsigned net_route_interface(uint32_t addr) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint32_t addr; unsigned index; uint64_t at; } routes[NET_ROUTES];
+    if (!addr || (ntohl(addr) >> 28) >= 0xe) return 0;
+    uint64_t now = net_ms();
+    dm_host_mutex_lock(&lock);
+    int slot = 0;
+    for (int i = 0; i < NET_ROUTES; i++) {
+        if (routes[i].addr == addr) { slot = i; break; }
+        if (routes[i].at < routes[slot].at) slot = i;
+    }
+    if (routes[slot].addr != addr || now - routes[slot].at >= 1000) {
+        uint32_t source = net_local_interface(addr, 1) ? 0 : net_route_source(addr);
+        routes[slot].addr = addr;
+        routes[slot].index = source && source != addr ? net_local_interface(source, 0) : 0;
+        routes[slot].at = now;
+    }
+    unsigned index = routes[slot].index;
+    pthread_mutex_unlock(&lock);
+    return index;
+}
+// The interface traffic with addr uses in LAN mode: lo0 for loopback, the registered discovery hook's snapshot (or getifaddrs fallback) for a peer on the LAN, otherwise the
+// one the device's routes name. 0 when addr is no peer (own address, broadcast, multicast, no route).
 static unsigned net_peer_interface(uint32_t addr) {
     if (net_loopback(addr)) return net_lo0();
     const dm_lan_hooks_t *h = net_lan_hooks();
     unsigned index = h && h->peer_interface ? h->peer_interface(addr) : net_peer_interface_scan(addr);
-    return index ? index : net_tunnel_interface(addr);
+    return index ? index : net_route_interface(addr);
 }
 static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
     const dm_lan_hooks_t *h = net_lan_hooks();
@@ -266,16 +296,16 @@ static uint32_t net_source(int fd) {
     socklen_t n = sizeof local;
     return getsockname(fd, (struct sockaddr *)&local, &n) ? 0 : local.sin_addr.s_addr;
 }
-static int net_native_onlink(const net_slot *s) { return s->scope && net_peer_interface(s->conn_addr) == s->scope; }
+// A connected peer keeps the interface it came by, which needn't be the one the routes name now (a proxy app's tunnel can take the default route)
+static int net_native_routed(const net_slot *s) { return s->scope && net_peer_interface(s->conn_addr); }
 
 // The native descriptor is always non-blocking: guest blocking calls wait here, in slices, with the guest core released (dm_thread_native_wait), as main's offline waits do.
 // Every socket gets SO_NOSIGPIPE: Darwin has no MSG_NOSIGNAL, and a send to a peer that closed would otherwise raise SIGPIPE and end the process instead of returning EPIPE.
-// In LAN mode, IP_TTL=1 caps egress to a single hop and IP_RECVPKTINFO delivers each UDP datagram's arrival interface for admission.
+// In LAN mode, IP_RECVPKTINFO delivers the address each UDP datagram was sent to, for admission.
 static int net_register_slot(int fd, net_slot s) {
     int one = 1, lan = dm_net_lan_isolated();
     if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0 ||
-        (lan && s.type != NET_EVENT && setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) ||
         (lan && s.type == 2 && setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &one, sizeof one) < 0)) {
         int e = errno; close(fd); return net_error(net_errno(e));
     }
@@ -292,7 +322,7 @@ static int net_register_slot(int fd, net_slot s) {
     return DM_NET_FD_BASE + i;
 }
 static int net_register(int fd, int type, int nonblock) {
-    return net_register_slot(fd, (net_slot){.type = type, .nonblock = nonblock, .peer = -1, .ttl = 64});
+    return net_register_slot(fd, (net_slot){.type = type, .nonblock = nonblock, .peer = -1});
 }
 // Returns 0 when ready or a Horizon errno without setting the caller's errno (a partial MSG_WAITALL receive returns what it already read without clobbering errno)
 static int net_wait(const net_ref *r, short events, int64_t timeout, uint64_t start) {
@@ -307,7 +337,7 @@ static int net_wait(const net_ref *r, short events, int64_t timeout, uint64_t st
             unsigned scope = live ? s->scope : 0;
             pthread_mutex_unlock(&g_net_lock);
             if (!live) return 9;
-            if (conn == NET_NATIVE_PEER && (!scope || net_peer_interface(conn_addr) != scope)) return 101;   // ENETUNREACH
+            if (conn == NET_NATIVE_PEER && (!scope || !net_peer_interface(conn_addr))) return 101;   // ENETUNREACH
         } else if (!net_live(r)) return 9;
         int slice = NET_SLICE_MS;
         if (timeout >= 0) {
@@ -424,7 +454,7 @@ int dm_net_bind(int guest, const void *addr, unsigned len) {
     close(r.fd);
     return err ? net_error(net_errno(err)) : 0;
 }
-// LAN-mode connect: index is the destination's on-link interface, or 0 for a virtual UDP broadcast peer
+// LAN-mode connect: index is the interface that leads to the destination, or 0 for a virtual UDP broadcast peer
 static int net_connect_lan_locked(int fd, net_slot *s, const struct sockaddr_in *a, unsigned index, int broadcast, unsigned local_scope) {
     if (s->listener) return EOPNOTSUPP;
     if (s->connecting) return EALREADY;
@@ -521,7 +551,7 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
             }
             s->connecting = 0;
             pthread_mutex_unlock(&g_net_lock);
-            if (!wait_err && !err && (!scope || net_peer_interface(conn_addr) != scope)) err = ENETUNREACH;
+            if (!wait_err && !err && (!scope || !net_peer_interface(conn_addr))) err = ENETUNREACH;
             if (wait_err || err) {
                 dm_host_mutex_lock(&g_net_lock);
                 if (g_net[r.slot].used && g_net[r.slot].generation == r.generation) g_net[r.slot].connection = NET_UNCONNECTED;
@@ -552,11 +582,9 @@ int dm_net_listen(int guest, int backlog) {
     pthread_mutex_unlock(&g_net_lock);
     close(r.fd); return err ? net_error(net_errno(err)) : 0;
 }
-// Admits an accepted TCP connection in LAN mode based on its peer and local endpoints (Darwin reports no arrival interface for TCP)
+// The interface an accepted TCP connection came in by in LAN mode: its local endpoint's (Darwin reports no arrival interface for TCP). 0 for a peer nothing leads back to
 static unsigned net_inbound_interface(int fd, uint32_t peer) {
-    unsigned index = net_peer_interface(peer);
-    uint32_t local = index ? net_source(fd) : 0;
-    return local && net_local_interface(local, 0) == index ? index : 0;
+    return net_peer_interface(peer) ? net_local_interface(net_source(fd), 0) : 0;
 }
 int dm_net_accept(int guest, void *addr, unsigned *len) {
     if (addr && !len) return net_error(14);
@@ -583,7 +611,7 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         net_slot child = {.type = 1, .nonblock = s->nonblock, .peer = -1, .connection = NET_NATIVE_PEER,
-            .dontroute = s->dontroute, .ttl = s->ttl, .broadcast = s->broadcast, .no_offload = s->no_offload};
+            .dontroute = s->dontroute, .broadcast = s->broadcast, .no_offload = s->no_offload};
         pthread_mutex_unlock(&g_net_lock);
         struct sockaddr_in a = {0};
         socklen_t n = sizeof a;
@@ -665,7 +693,7 @@ static int net_message_flags(int flags, int sending) {
     int out = 0;
     if (flags & NX_MSG_OOB) out |= MSG_OOB;
     if (flags & NX_MSG_PEEK) out |= MSG_PEEK;
-    // In LAN mode, DONTROUTE is implicit (IP_TTL=1 + scoped routing); Darwin's MSG_DONTROUTE bypasses IP_BOUND_IF.
+    // In LAN mode, DONTROUTE is not passed on (the traffic is pinned to an interface); Darwin's MSG_DONTROUTE bypasses IP_BOUND_IF.
     if ((flags & NX_MSG_DONTROUTE) && !dm_net_lan_isolated()) out |= MSG_DONTROUTE;
     return out;   // DONTWAIT, WAITALL and blocking are handled around the non-blocking native call; NOSIGNAL always holds (SO_NOSIGPIPE)
 }
@@ -696,7 +724,7 @@ static int net_udp_head(int fd, const net_slot *s, struct sockaddr_in *from) {
             cmsg->cmsg_len == CMSG_LEN(sizeof(struct in_pktinfo))) {
             struct in_pktinfo info; memcpy(&info, CMSG_DATA(cmsg), sizeof info);
             uint32_t source = from->sin_addr.s_addr;
-            if (info.ipi_ifindex && info.ipi_ifindex == net_peer_interface(source) &&
+            if (info.ipi_ifindex && net_peer_interface(source) &&
                 (!s->bound_addr || s->bound_addr == info.ipi_addr.s_addr) &&
                 (s->connection != NET_NATIVE_PEER ||
                  (info.ipi_ifindex == s->scope && source == s->conn_addr && from->sin_port == s->conn_port))) return 0;
@@ -745,7 +773,7 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         int err = 0;
-        if (s->connection == NET_NATIVE_PEER && !net_native_onlink(s)) err = ENETUNREACH;
+        if (s->connection == NET_NATIVE_PEER && !net_native_routed(s)) err = ENETUNREACH;
         if (!err && r.type == 2) err = net_udp_head(r.fd, s, &a);
         eof = err < 0;
         ssize_t got = eof ? 0 : -1;
@@ -789,7 +817,7 @@ static ssize_t net_udp_output(int fd, const net_slot *s, const void *buf, size_t
 static int net_bcast_tolerable(int e) {
     return e == EACCES || e == EPERM || e == EHOSTUNREACH || e == ENETUNREACH || e == EADDRNOTAVAIL || e == ENETDOWN || e == EHOSTDOWN || e == ENOPROTOOPT;
 }
-// Additive LAN broadcast: first sends a real 1-hop IPv4 broadcast on the LAN interface (preserving Mac–Switch LAN play),
+// Additive LAN broadcast: first sends a real IPv4 broadcast on the LAN interface (preserving Mac–Switch LAN play),
 // then fans out unicast copies to discovered/manual peers (enabling unentitled iOS / LiveContainer, where real broadcast returns EACCES/EPERM).
 static ssize_t net_fanout(int fd, const net_slot *s, const void *buf, size_t len, int flags, uint32_t bcast_addr, uint16_t port,
                           unsigned bcast_if, const uint32_t *peers, size_t n) {
@@ -816,7 +844,7 @@ static ssize_t net_send_lan_locked(int fd, const net_slot *s, const void *buf, s
                                    unsigned index, int broadcast, unsigned bcast_if, const uint32_t *peers, size_t npeers) {
     if (s->connection == NET_NATIVE_PEER) {
         if (a) { errno = EISCONN; return -1; }
-        if (!net_native_onlink(s)) { errno = ENETUNREACH; return -1; }
+        if (!net_native_routed(s)) { errno = ENETUNREACH; return -1; }
         return send(fd, buf, len, flags);
     }
     if (s->type == 1) {
@@ -978,20 +1006,14 @@ int dm_net_sockopt(int guest, int level, int option, void *value, unsigned *len,
     if (!s) { close(r.fd); return -1; }
     socklen_t n = size;
     int result = 0, err = 0;
-    int *shadow = NULL;
-    if (lan) {
-        // In LAN mode keep IP_TTL=1 and IP_BOUND_IF routing intact in the kernel while letting the guest read back its requested value
-        if (hl == SOL_SOCKET && ho == SO_DONTROUTE) shadow = &s->dontroute;
-        else if (hl == IPPROTO_IP && ho == IP_TTL) shadow = &s->ttl;
-    }
-    if (shadow) {
+    if (lan && hl == SOL_SOCKET && ho == SO_DONTROUTE) {
+        // In LAN mode keep IP_BOUND_IF routing intact in the kernel while letting the guest read back its requested value
         if (set) {
             int v; memcpy(&v, value, sizeof v);
-            if (ho == IP_TTL && (unsigned)v > UINT8_MAX) { result = -1; err = EINVAL; }
-            else *shadow = ho == IP_TTL ? v : !!v;
+            s->dontroute = !!v;
         } else {
-            memcpy(value, shadow, sizeof *shadow);
-            *len = sizeof *shadow;
+            memcpy(value, &s->dontroute, sizeof s->dontroute);
+            *len = sizeof s->dontroute;
         }
     } else if (lan && !set && hl == SOL_SOCKET && ho == SO_BROADCAST) {
         memcpy(value, &s->broadcast, sizeof s->broadcast);
@@ -1171,21 +1193,12 @@ int dm_net_eventfd_write(int guest, uint64_t value) {
 // Read again at most once a second: games ask nifm in loops (Hades queries about once a millisecond), and getifaddrs walks every interface
 static pthread_mutex_t g_ip_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_ip_at; static int g_ip_found = -1; static uint32_t g_ip_address, g_ip_mask;
-// The address the system sends from to the internet: a UDP socket connected to an address past the local networks (192.0.2.1, a documentation address, so the default route
-// takes it; connect sends nothing) has the route's source as its own address. 0 when there is no IPv4 route
-static uint32_t net_route_source(void) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return 0;
-    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9)}, me = {0}; socklen_t n = sizeof me; uint32_t a = 0;
-    to.sin_addr.s_addr = htonl(0xc0000201);
-    if (!connect(s, (struct sockaddr *)&to, sizeof to) && !getsockname(s, (struct sockaddr *)&me, &n) && me.sin_family == AF_INET) a = me.sin_addr.s_addr;
-    close(s); return a;
-}
-// Of the eligible interfaces, the one the default route leaves by. getifaddrs' order is not the route's: with Wi-Fi and Ethernet both up, or an iPhone's hotspot bridge beside
+// Of the eligible interfaces, the one the default route leaves by (192.0.2.1, a documentation address past the local networks, takes it). getifaddrs' order is not the route's: with Wi-Fi and Ethernet both up, or an iPhone's hotspot bridge beside
 // its Wi-Fi, the first listed can be the other one, and a game offers the address nifm gives to other players for a direct link (Pia). The first eligible one when none
 // carries the route (no route, or it leaves by an interface that is not eligible, such as a VPN tunnel)
 static int net_ip_scan(uint32_t *address, uint32_t *mask) {
     struct ifaddrs *list = NULL; if (getifaddrs(&list)) return -1;
-    uint32_t source = net_route_source(); int found = -1;
+    uint32_t source = net_route_source(htonl(0xc0000201)); int found = -1;
     for (int pass = source ? 0 : 1; pass < 2 && found; pass++) for (struct ifaddrs *p = list; p; p = p->ifa_next) {
         if (!net_lan_address(p)) continue;
         if (!pass && ((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr != source) continue;

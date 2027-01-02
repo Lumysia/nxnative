@@ -1,5 +1,5 @@
 // Network-mode nn::socket transport (hle_net_backend.c): real Darwin IPv4 TCP/UDP sockets behind the guest's BSD ABI.
-// Off by default. DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets (+ optional LAN peer discovery/fanout); DM_NETWORK=online turns on unrestricted IPv4 sockets.
+// Off by default. DM_NETWORK=lan turns on IPv4 sockets that follow the device's routes, without internet service for the game (+ optional LAN peer discovery/fanout); DM_NETWORK=online adds names, TLS and internet requests.
 // With DM_NETWORK off/unset, hle_net.c's offline local UDP/EventFd service answers every call unchanged.
 // The guest's descriptors start above nnmusl's stdio and low file-descriptor range (0..63): offline local UDP/EventFd descriptors use DM_LOCAL_FD_BASE..DM_NET_FD_BASE-1 (64..127),
 // and network-mode descriptors use DM_NET_FD_BASE..DM_NET_FD_END-1 (128..1023), so both stay disjoint from regular POSIX files while fitting one 1024-bit fd_set. In network mode
