@@ -8,12 +8,16 @@
 
 `shaders` in engine.json is the version of the shader chain: a build host takes a release with another one at most once a week, because every game then downloads its shaders again.
 
+engine.json also says how much a build host downloads, so it can show how much is left: `bytes` beside each file, `python.sizes`, and `source` for the engine's own files as the host fetches them (`large` has the biggest by their Git
+names, because an update gets only the files it lacks). --check leaves `source` out, since the commit may not be on GitHub yet.
+
 With --check and --rehearse the commit need not be on main. The version is named after the newest upstream release the commit contains, with `+potoo.N` counting ours on top of it. Before anything is published, every file the pins name is
 downloaded and has to match its checksum. Exit code 0: released, or the commit already has a release. 1: a check or a command failed."""
 import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -26,6 +30,9 @@ import take_upstream
 FORK = 'potoo-app/nxnative'
 FORMAT = 1
 TAG = 'engine-'
+MAC = 'macosx_26_0_arm64'
+BATCH = 200
+LARGE = 128 << 10
 ROOT = Path(__file__).resolve().parent.parent
 PINS = ROOT / 'potoo'
 
@@ -77,12 +84,43 @@ def check_requirements(pinned):
 
 
 def check_download(download):
-    seen = hashlib.sha256()
+    """Writes its size into `download`; returns what is wrong with it."""
+    seen, size = hashlib.sha256(), 0
     try:
         with urllib.request.urlopen(download['url'], timeout=60) as file:
-            while block := file.read(1 << 20): seen.update(block)
+            while block := file.read(1 << 20):
+                seen.update(block)
+                size += len(block)
     except OSError as error: return f'{download["url"]}: {error}'
+    download['bytes'] = size
     return None if f'sha256:{seen.hexdigest()}' == download['sha256'] else f'{download["url"]}: another checksum'
+
+
+def python_sizes(version, pinned):
+    """The interpreter uv installs on a Mac, and each package as the file it takes there."""
+    build = re.compile(rf'cpython-{re.escape(version)}\.\d+\+\d+-aarch64-apple-darwin-install_only_stripped\.tar\.gz')
+    sizes = [a['size'] for a in json.loads(run('gh', 'api', 'repos/astral-sh/python-build-standalone/releases/latest'))['assets'] if build.fullmatch(a['name'])]
+    if not sizes: sys.exit(f'no Python {version} for a Mac in python-build-standalone')
+    with tempfile.TemporaryDirectory() as folder:
+        pins = Path(folder) / 'requirements.txt'
+        pins.write_text('\n'.join(pinned) + '\n')
+        run(sys.executable, '-m', 'pip', 'download', '--quiet', '--no-deps', '--require-hashes', '--only-binary=:all:', '--implementation', 'cp', '--python-version', version, '--platform', MAC, '--dest', folder, '--requirement', str(pins))
+        files = {package(f.name.split('-')[0]): f.stat().st_size for f in Path(folder).glob('*.whl')}
+    return {'interpreter': sizes[0], 'packages': {name: files[package(name)] for name in (p.split('==')[0] for p in pinned)}}
+
+
+def source_sizes(commit):
+    """What the engine's files weigh in Git's packs, fetched the way Potoo's EngineRepository does: the commit without files or history, then its files in batches."""
+    with tempfile.TemporaryDirectory() as clone:
+        def git(*args, **options): return subprocess.run(['git', '-C', clone, *args], check=True, capture_output=True, text=True, env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, **options).stdout
+        for step in (['init', '-q'], ['remote', 'add', 'origin', f'https://github.com/{FORK}.git'], ['config', 'remote.origin.promisor', 'true'], ['config', 'remote.origin.partialclonefilter', 'blob:none']): git(*step)
+        fetch = ['-c', 'fetch.negotiationAlgorithm=noop', 'fetch', '-q', '--no-tags', '--no-auto-maintenance', '--filter=blob:none', 'origin']
+        git(*fetch, '--depth', '1', commit)
+        names = [line[1:] for line in git('rev-list', '--objects', '--missing=print', f'{commit}^{{tree}}').splitlines() if line.startswith('?')]
+        for start in range(0, len(names), BATCH): git(*fetch, *names[start:start + BATCH])
+        sizes = dict(line.split() for line in git('cat-file', '--batch-check=%(objectname) %(objectsize:disk)', input='\n'.join(names)).splitlines())
+    sizes = {name: int(size) for name, size in sizes.items()}
+    return {'files': len(sizes), 'bytes': sum(sizes.values()), 'large': {name: size for name, size in sizes.items() if size >= LARGE}}
 
 
 def shader_note(shaders, made):
@@ -108,8 +146,10 @@ def main():
         wrong = pool.map(check_download, programs['packages'] + [r['download'] for r in programs['releases']] + [made_of['source']['download'] for made_of in programs['libraries']])
         if wrong := [w for w in wrong if w]: sys.exit('\n'.join(wrong))
     name, shaders = f'{upstream}+potoo.{number}', take_upstream.chain(ROOT, commit)
-    manifest = json.dumps({'format': FORMAT, 'version': {'name': name, 'commit': commit}, 'shaders': shaders, 'python': {'version': (PINS / 'python-version').read_text().strip(), 'packages': packages},
-                           'programs': programs}, indent=2) + '\n'
+    version = (PINS / 'python-version').read_text().strip()
+    engine = {'format': FORMAT, 'version': {'name': name, 'commit': commit}, 'shaders': shaders, 'python': {'version': version, 'packages': packages, 'sizes': python_sizes(version, packages)}, 'programs': programs}
+    if not options.check: engine['source'] = source_sizes(commit)
+    manifest = json.dumps(engine, indent=2) + '\n'
     if options.check:
         print(manifest, end='')
         return

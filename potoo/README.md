@@ -1,6 +1,6 @@
 # What Potoo builds this engine with
 
-A [Potoo](https://github.com/potoo-app/potoo) build host has no engine version of its own: it takes the newest release here whose tag starts with `engine-`, and reads what to install from the release's `engine.json`. `scripts/release_engine.py` writes that file from this folder. Its `shaders` is the version of the shader chain: a release with the same one is taken at once, one with another at most once a week.
+A [Potoo](https://github.com/potoo-app/potoo) build host has no engine version of its own: it takes the newest release here whose tag starts with `engine-`, and reads what to install from the release's `engine.json`. `scripts/release_engine.py` writes that file from this folder. Its `shaders` is the version of the shader chain: a release with the same one is taken at once, one with another at most once a week. It also holds what each part of a fresh install weighs, which the script measures, so a build host can say how much is left.
 
 | File | What it holds |
 |---|---|
