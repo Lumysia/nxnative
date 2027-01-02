@@ -46,7 +46,7 @@ void dm_nifm_set_local_mode(int on) {
     if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
 }
 // Horizon's SetLocalNetworkMode(true) sets ConnectionConfirmationOption=1 (no internet confirmation; Mario Kart 8 Deluxe LAN play, Animal Crossing local play), while false/default
-// sets 4 (internet required). DM_NETWORK=lan provides LAN without internet (DNS, TLS and off-subnet traffic are blocked), so only local-mode requests settle as available there;
+// sets 4 (internet required). DM_NETWORK=lan provides LAN without internet (DNS and TLS are off; sockets follow the device's routes), so only local-mode requests settle as available there;
 // DM_NETWORK=online accepts both, and offline rejects both. SetLocalNetworkMode configures the request and does not satisfy IsNetworkAvailable without a submitted request.
 static int nifm_ready(void) {
     if (!dm_net_enabled()) return 0;

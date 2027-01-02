@@ -96,7 +96,7 @@ static int net_vlan_accept(const net_ref *r, void *addr, unsigned *len) {
         if (fd >= 0) {
             uint32_t from = 0; uint16_t port = 0;
             if (dm_vlan_accepted(fd, &from, &port) < 0) { close(fd); continue; }
-            net_slot child = {.type = 1, .nonblock = r->nonblock, .peer = -1, .ttl = 64, .connection = NET_NATIVE_PEER,
+            net_slot child = {.type = 1, .nonblock = r->nonblock, .peer = -1, .connection = NET_NATIVE_PEER,
                 .conn_addr = from, .conn_port = port};
             int result = net_register_slot(fd, child);
             if (result >= 0) net_vlan_out(addr, len, from, port);
